@@ -1,0 +1,44 @@
+# 第三方依赖与许可
+
+本文件说明 Toolbox 源码如何使用第三方组件。许可证列以所用版本的上游文件为准。依赖的传递组件与本地构建生成的 Windows 二进制也可能附有独立的版权和许可声明。
+
+## Python 依赖
+
+三份 `requirements*.txt` 分别列出日常运行、可选桌面启动和语音识别依赖。以下为直接依赖。
+
+| 组件 | 主要用途 | 上游许可证 |
+| --- | --- | --- |
+| Flask | 本机 HTTP 服务和页面 | [BSD-3-Clause](https://github.com/pallets/flask/blob/main/LICENSE.txt) |
+| pypdf | PDF 合并、拆分和压缩 | [BSD-3-Clause](https://github.com/py-pdf/pypdf/blob/main/LICENSE) |
+| pdfplumber | PDF 文本提取 | [MIT](https://github.com/jsvine/pdfplumber/blob/stable/LICENSE.txt) |
+| Pillow | 图片及动图处理 | [MIT-CMU](https://pillow.readthedocs.io/en/stable/about.html#license) |
+| pytesseract | 调用 Tesseract OCR | [Apache-2.0](https://github.com/madmaze/pytesseract/blob/master/LICENSE) |
+| Python-Markdown | Markdown 预览 | [BSD-3-Clause](https://github.com/Python-Markdown/markdown/blob/master/LICENSE.md) |
+| openpyxl | 项目运行依赖清单中的电子表格库 | [MIT](https://openpyxl.readthedocs.io/en/stable/) |
+| qrcode | 生成二维码 | [BSD-3-Clause](https://github.com/lincolnloop/python-qrcode/blob/main/LICENSE) |
+| Waitress | 可选桌面启动器的 WSGI 服务 | [ZPL-2.1](https://github.com/Pylons/waitress/blob/main/LICENSE.txt) |
+| pystray | Python 启动器的可选托盘功能 | [LGPL 3.0](https://github.com/moses-palmer/pystray) |
+| OpenAI Whisper | 可选本地转写库和模型 | [MIT，含上游模型权重](https://github.com/openai/whisper#license) |
+
+开发测试使用 [Playwright](https://github.com/microsoft/playwright-python/blob/main/LICENSE)。一键测试脚本使用 [Node.js](https://github.com/nodejs/node/blob/main/LICENSE) 检查 JavaScript 语法。
+
+## 外部引擎与 Windows 构建
+
+| 组件 | 集成方式 | 许可证与条款 |
+| --- | --- | --- |
+| FFmpeg 与 FFprobe | 作为独立命令行进程运行 | 上游基础许可证为 LGPL，具体发行构建可能适用 GPL 和额外组件条款。参见 [FFmpeg 许可说明](https://ffmpeg.org/legal.html) |
+| Pandoc | 作为独立命令行进程运行 | [GPL-2.0-or-later](https://pandoc.org/MANUAL.html#authors) |
+| Tesseract 和 OCR 语言数据 | 作为外部程序和本地数据使用 | [Tesseract Apache-2.0](https://github.com/tesseract-ocr/tesseract/blob/main/LICENSE) · [tessdata_fast Apache-2.0](https://github.com/tesseract-ocr/tessdata_fast/blob/main/LICENSE) |
+| CPython | 源码解释器，或者本地打包时的运行时 | [Python 官方许可说明](https://docs.python.org/3/license.html) · [python-build-standalone](https://github.com/astral-sh/python-build-standalone) |
+| WebView2 | Windows 桌面窗口，构建时获取 SDK，运行时使用 Microsoft WebView2 Runtime | [SDK 包](https://www.nuget.org/packages/Microsoft.Web.WebView2)和 [Runtime 分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。构建脚本随本地 Windows 包附带 SDK 的 `LICENSE.txt` 和 `NOTICE.txt` |
+| Inno Setup | 生成 Windows 安装包 | [Inno Setup 许可证](https://jrsoftware.org/files/is/license.txt) |
+
+## 仓库随附的简体中文翻译
+
+[`installer/ChineseSimplified.isl`](installer/ChineseSimplified.isl) 随源码分发，保留原文件头中的著作权信息和上游地址。维护者为 Zhenghan Yang，随附 [翻译项目的 MIT 声明](installer/ChineseSimplified.LICENSE.txt)。[上游翻译项目](https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation) · [Inno Setup 官方翻译列表](https://jrsoftware.org/inno-setup/translations)
+
+## 源码与二进制发布范围
+
+首次 GitHub 发布范围为 Toolbox 源码及其文档。引擎可执行文件、Python 和 WebView2 二进制、Whisper 权重、测试夹具、用户文件以及安装包均通过上游获取或在本地生成。
+
+如需公开发布 Windows 安装包或便携包，应按实际构建清点文件，保留应附带的许可和版权声明，并提供适用许可证要求的对应源码。当前本地打包的 FFmpeg 启用了 GPL 和 version3，应以该构建的确切版本、编译选项和随附第三方库为准。详见[发布准备](docs/OPEN_SOURCE.md)。

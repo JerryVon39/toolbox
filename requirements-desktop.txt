@@ -1,0 +1,5 @@
+# 桌面启动器 / 打包版：waitress 生产服务器 + 系统托盘（源码运行 `py app.py` 不需要）
+# 安装：py -m pip install -r requirements-desktop.txt
+waitress>=3.0
+pystray>=0.19
+Pillow

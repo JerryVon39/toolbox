@@ -1,0 +1,228 @@
+"""Whisper 惰性模型加载/切换/缓存检测。
+
+顶层绝不 import whisper（或 torch）：所有重依赖都在函数内部导入，
+缺库时返回「能力不可用」而不是启动崩溃。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from . import config
+from .helpers import ToolError
+
+
+_state_lock = threading.RLock()
+_use_lock = threading.RLock()  # 序列化「模型加载 + 转写」，切换模型时非阻塞获取失败 → 409
+# 只保护「当前模型名」快照：加载进程/线程数分钟内持 _state_lock 时，
+# capabilities 的 current_model() 仍能立即返回（审计修复 B2）。
+_name_lock = threading.Lock()
+
+_model = None
+_model_name: str | None = None
+_current_name: str | None = None
+
+
+# ── 包探测（不 import whisper）─────────────────────────────
+
+
+def package_available() -> bool:
+    try:
+        from importlib import metadata
+
+        metadata.version("openai-whisper")
+        return True
+    except Exception:  # noqa: BLE001 - 包缺失/元数据损坏都算不可用
+        return False
+
+
+def package_version() -> str:
+    try:
+        from importlib import metadata
+
+        return metadata.version("openai-whisper")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _import_whisper():
+    """惰性导入 whisper；失败抛中文 503。"""
+    try:
+        import whisper  # noqa: PLC0415 - 必须惰性导入，避免拖慢启动
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError(
+            "未检测到 Whisper 运行库，语音识别暂不可用。"
+            "请运行 pip install openai-whisper 后重启工具箱。",
+            "whisper_unavailable",
+            503,
+        ) from exc
+    return whisper
+
+
+def model_is_cached(name: str) -> bool:
+    """检查 ~/.cache/whisper/<model 文件名> 是否存在（不 import whisper）。"""
+    filename = config.MODEL_FILENAMES.get(str(name or ""))
+    if not filename:
+        return False
+    try:
+        return (config.WHISPER_CACHE_DIR / filename).is_file()
+    except OSError:
+        return False
+
+
+def models_info() -> list[dict]:
+    """模型列表：{name, cached, size_mb}"""
+    return [
+        {
+            "name": name,
+            "cached": model_is_cached(name),
+            "size_mb": config.MODEL_SIZES_MB.get(name, 0),
+        }
+        for name in config.WHISPER_MODELS
+    ]
+
+
+def _publish_current_name(name: str) -> None:
+    """更新「当前模型名」快照（独立短锁，不参与模型加载锁）。"""
+    global _current_name
+    with _name_lock:
+        _current_name = name
+
+
+def current_model() -> str | None:
+    """当前已加载模型名；只读独立快照，绝不等待模型加载。"""
+    with _name_lock:
+        return _current_name
+
+
+def is_loaded(name: str) -> bool:
+    with _state_lock:
+        return _model is not None and _model_name == name
+
+
+# ── 加载 / 切换 ────────────────────────────────────────────
+
+
+def ensure_model(name: str):
+    """确保指定模型已加载并返回模型对象（调用方应持有 _use_lock）。"""
+    with _state_lock:
+        if _model is not None and _model_name == name:
+            return _model
+        if name not in config.WHISPER_MODELS:
+            raise ToolError(
+                f"未知的 Whisper 模型「{name}」。可选模型："
+                + "、".join(config.WHISPER_MODELS)
+                + "。",
+                "unknown_model",
+                400,
+            )
+        whisper = _import_whisper()
+        try:
+            model = whisper.load_model(name)
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(
+                f"加载 Whisper 模型「{name}」失败：{exc}。"
+                "请检查磁盘空间与网络连接后重试。",
+                "model_load_failed",
+                500,
+            ) from exc
+        globals()["_model"] = model
+        globals()["_model_name"] = name
+        _publish_current_name(name)
+        return model
+
+
+def switch_model(name: str) -> dict:
+    """同步加载/切换模型；正在转写时返回 409 model_busy。"""
+    name = str(name or "").strip()
+    if not name:
+        raise ToolError("请提供要切换的模型名称。", "missing_field", 400)
+    if name not in config.WHISPER_MODELS:
+        raise ToolError(
+            f"未知的 Whisper 模型「{name}」。可选模型："
+            + "、".join(config.WHISPER_MODELS)
+            + "。",
+            "unknown_model",
+            400,
+        )
+    if not _use_lock.acquire(blocking=False):
+        raise ToolError(
+            "模型正在使用中，请等待当前转写完成后再切换。",
+            "model_busy",
+            409,
+        )
+    try:
+        already = is_loaded(name)
+        started = time.perf_counter()
+        ensure_model(name)
+        elapsed = 0.0 if already else round(time.perf_counter() - started, 2)
+        return {
+            "model": name,
+            "cached": model_is_cached(name),
+            "load_seconds": elapsed,
+        }
+    finally:
+        _use_lock.release()
+
+
+# ── 转写 ───────────────────────────────────────────────────
+
+
+def transcribe_file(
+    audio_path,
+    model_name: str,
+    language: str | None = None,
+    stage_callback=None,
+) -> dict:
+    """执行一次转写（串行使用全局模型）；返回 text/language/segments/model。"""
+    if model_name not in config.WHISPER_MODELS:
+        model_name = config.WHISPER_MODELS[1]  # base
+
+    def stage(value: str) -> None:
+        if stage_callback is not None:
+            try:
+                stage_callback(value)
+            except Exception:  # noqa: BLE001 - 进度回调失败不影响转写
+                pass
+
+    with _use_lock:
+        stage("loading_model")
+        model = ensure_model(model_name)
+        stage("transcribing")
+        whisper = _import_whisper()
+
+        kwargs: dict = {"verbose": False}
+        cleaned_language = str(language or "").strip()
+        if cleaned_language and cleaned_language.lower() not in ("auto", "detect", "自动"):
+            kwargs["language"] = cleaned_language
+
+        try:
+            result = model.transcribe(str(audio_path), **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(
+                f"转写失败：{exc}。请确认文件是有效的音频/视频，或换一个文件重试。",
+                "transcribe_failed",
+                500,
+            ) from exc
+
+        segments = []
+        for segment in result.get("segments", []) or []:
+            try:
+                segments.append(
+                    {
+                        "start": round(float(segment.get("start", 0.0)), 2),
+                        "end": round(float(segment.get("end", 0.0)), 2),
+                        "text": str(segment.get("text", "")).strip(),
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+
+        return {
+            "text": str(result.get("text", "")).strip(),
+            "language": str(result.get("language", "") or ""),
+            "segments": segments,
+            "model": model_name,
+            "sample_rate": getattr(getattr(whisper, "audio", None), "SAMPLE_RATE", 16000),
+        }

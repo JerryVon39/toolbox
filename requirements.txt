@@ -1,0 +1,9 @@
+# 核心依赖（22 个工具可用；语音识别依赖见 requirements-whisper.txt）
+flask>=3.0,<4.0
+pypdf
+pdfplumber
+Pillow
+pytesseract
+markdown
+openpyxl
+qrcode[pil]

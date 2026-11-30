@@ -1,0 +1,289 @@
+"""引擎探测（ffmpeg / pandoc / tesseract / whisper）：带超时与内存缓存。"""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+from . import config, whisper_service
+from .helpers import ToolError
+
+_CACHE_TTL = 60.0
+_cache_lock = threading.Lock()          # 只保护缓存快照，绝不在持锁时跑探测/加载模型
+_probe_lock = threading.Lock()          # 串行化「冷缓存刷新」，避免并发请求重复 spawn
+_cache: dict = {"ts": 0.0, "data": None}
+
+_lang_lock = threading.Lock()
+_lang_cache: dict = {"ts": 0.0, "languages": None}
+
+_VERSION_RE = re.compile(r"(\d+(?:\.\d+){0,3})")
+
+
+# ── 内部工具 ───────────────────────────────────────────────
+
+
+def _which(*names: str) -> str | None:
+    """查找引擎可执行文件：内置 bin/ → 用户组件目录 → 系统 PATH。"""
+    for name in names:
+        for directory in config.BIN_DIRS:
+            for candidate in (directory / name, directory / f"{name}.exe"):
+                try:
+                    if candidate.is_file():
+                        return str(candidate)
+                except OSError:
+                    continue
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _run_version(exe: str | None, args: list[str]) -> str:
+    """运行 `--version` 类命令，返回匹配到的第一行第一个版本号。"""
+    if not exe:
+        return ""
+    try:
+        result = subprocess.run(
+            [exe, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=config.TIMEOUT_PROBE,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+    if not output:
+        return ""
+    first_line = output.splitlines()[0]
+    match = _VERSION_RE.search(first_line)
+    if match:
+        return match.group(1)
+    match = _VERSION_RE.search(output)
+    return match.group(1) if match else ""
+
+
+def _engine(
+    engine_id: str,
+    name: str,
+    available: bool,
+    version: str = "",
+    detail: str = "",
+    hint: str = "",
+) -> dict:
+    return {
+        "id": engine_id,
+        "name": name,
+        "available": bool(available),
+        "version": version or "",
+        "detail": detail or "",
+        "hint": hint or "",
+    }
+
+
+# ── 各引擎 ─────────────────────────────────────────────────
+
+
+def _probe_ffmpeg() -> dict:
+    exe = _which("ffmpeg")
+    if not exe:
+        return _engine(
+            "ffmpeg", "FFmpeg", False,
+            hint="安装 FFmpeg 并加入系统 PATH 后，音视频功能即可使用。",
+        )
+    return _engine("ffmpeg", "FFmpeg", True, _run_version(exe, ["-version"]))
+
+
+def _probe_pandoc() -> dict:
+    exe = _which("pandoc")
+    if not exe:
+        return _engine(
+            "pandoc", "Pandoc", False,
+            hint="安装 Pandoc 并加入系统 PATH 后，文档转换功能即可使用。",
+        )
+    return _engine("pandoc", "Pandoc", True, _run_version(exe, ["--version"]))
+
+
+def _probe_tesseract() -> dict:
+    exe = _which("tesseract")
+    if not exe:
+        return _engine(
+            "tesseract", "Tesseract", False,
+            hint="安装 Tesseract OCR 并加入系统 PATH 后，图片转文字功能即可使用。",
+        )
+    return _engine("tesseract", "Tesseract", True, _run_version(exe, ["--version"]))
+
+
+def _probe_whisper() -> dict:
+    available = whisper_service.package_available()
+    model = whisper_service.current_model()
+    detail = model or "模型未加载"
+    if not available:
+        return _engine(
+            "whisper", "Whisper", False,
+            detail="",
+            hint="运行 pip install openai-whisper 后可使用语音识别。",
+        )
+    return _engine(
+        "whisper", "Whisper", True,
+        version=whisper_service.package_version(),
+        detail=detail,
+    )
+
+
+def _whisper_block() -> dict:
+    return {
+        "package_available": whisper_service.package_available(),
+        "current_model": whisper_service.current_model(),
+        "models": whisper_service.models_info(),
+    }
+
+
+# ── 对外接口 ───────────────────────────────────────────────
+
+
+def _refresh_live_fields(data: dict) -> dict:
+    """缓存命中时刷新「当前模型」等实时字段（命令探测结果才缓存 60s）。"""
+    model = whisper_service.current_model()
+    whisper_block = data.get("whisper")
+    if isinstance(whisper_block, dict):
+        whisper_block["current_model"] = model
+    for engine in data.get("engines", []):
+        if engine.get("id") == "whisper":
+            engine["detail"] = model or "模型未加载"
+    return data
+
+
+def _collect_probe_data() -> dict:
+    """实际执行全部引擎探测（可能 spawn 子进程，绝不在持 _cache_lock 时调用）。"""
+    return {
+        "engines": [
+            _probe_whisper(),
+            _probe_ffmpeg(),
+            _probe_pandoc(),
+            _probe_tesseract(),
+        ],
+        "whisper": _whisper_block(),
+        "app": {
+            "version": config.VERSION,
+            "python": platform.python_version(),
+        },
+    }
+
+
+def _cached_snapshot() -> dict | None:
+    """短锁读取缓存快照（不刷新实时字段）。"""
+    with _cache_lock:
+        data = _cache.get("data")
+        ts = float(_cache.get("ts") or 0)
+    if data is None or time.time() - ts >= _CACHE_TTL:
+        return None
+    return data
+
+
+def probe(force: bool = False) -> dict:
+    """返回 /api/capabilities 的完整 data（命令探测缓存 60s）。
+
+    修复 B2：探测/模型状态读取全部在锁外执行，缓存只在短临界区读写；
+    因此 Whisper 正在加载大模型（ensure_model 持 _state_lock 数分钟）时，
+    /api/capabilities 仍能立即返回缓存快照。
+    """
+    if not force:
+        cached = _cached_snapshot()
+        if cached is not None:
+            return _refresh_live_fields(cached)
+
+    # 冷缓存/强制刷新：串行化探测，避免并发请求重复 spawn 引擎探测进程
+    with _probe_lock:
+        if not force:
+            cached = _cached_snapshot()
+            if cached is not None:
+                return _refresh_live_fields(cached)
+        data = _collect_probe_data()
+        with _cache_lock:
+            _cache["data"] = data
+            _cache["ts"] = time.time()
+        return _refresh_live_fields(data)
+
+
+def get_engine(engine_id: str, force: bool = False) -> dict | None:
+    """取单个引擎信息。"""
+    for engine in probe(force=force).get("engines", []):
+        if engine.get("id") == engine_id:
+            return engine
+    return None
+
+
+def require_engine(engine_id: str, message: str, code: str = "engine_missing") -> None:
+    """引擎不可用时抛出中文 503。"""
+    engine = get_engine(engine_id)
+    if engine is None or not engine.get("available"):
+        hint = (engine or {}).get("hint") or ""
+        raise ToolError(f"{message}{(' ' + hint) if hint else ''}", code, 503)
+
+
+def invalidate() -> None:
+    """清空探测缓存（测试/切换环境时使用）。"""
+    with _cache_lock:
+        _cache["ts"] = 0.0
+        _cache["data"] = None
+    with _lang_lock:
+        _lang_cache["ts"] = 0.0
+        _lang_cache["languages"] = None
+
+
+def tesseract_languages(force: bool = False) -> list[str]:
+    """列出 Tesseract 已安装语言（缓存 60s）。"""
+    now = time.time()
+    with _lang_lock:
+        cached = _lang_cache.get("languages")
+        if not force and cached is not None and now - float(_lang_cache.get("ts") or 0) < _CACHE_TTL:
+            return list(cached)
+        exe = _which("tesseract")
+        languages: list[str] = []
+        if exe:
+            # 打包模式下 _configure_environment() 会写 TESSDATA_PREFIX；这里再兜底一次，
+            # 保证直接调用 capabilities（测试/脚本/未经过 create_app 的场景）也能列出
+            # 数据目录或内置目录中的语言包。缓存机制不变。
+            env = None
+            tessdata = config.TESSDATA_DIR
+            if tessdata is not None and not os.environ.get("TESSDATA_PREFIX"):
+                env = dict(os.environ)
+                env["TESSDATA_PREFIX"] = str(tessdata)
+            try:
+                result = subprocess.run(
+                    [exe, "--list-langs"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=config.TIMEOUT_PROBE,
+                    env=env,
+                )
+                output = "\n".join(
+                    part for part in (result.stdout, result.stderr) if part
+                )
+                for line in output.splitlines():
+                    line = line.strip()
+                    if not line or line.lower().startswith("list of available"):
+                        continue
+                    if re.fullmatch(r"[a-z][a-z0-9_+\-]{1,20}", line):
+                        languages.append(line)
+            except (OSError, subprocess.TimeoutExpired):
+                languages = []
+        if not languages:
+            languages = ["eng"]
+        _lang_cache["languages"] = languages
+        _lang_cache["ts"] = now
+        return list(languages)
+
+
+def ffprobe_executable() -> str | None:
+    """返回 ffprobe 可执行文件路径（找不到时 None）。"""
+    return _which("ffprobe")

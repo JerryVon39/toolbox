@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="工具箱 — 本机媒体工作台。语音识别、音视频转换、文档、PDF、图片与文本工具，全部在本机运行。">
+  <meta name="theme-color" content="#F2F4F7">
+  <title>工具箱 · 本机媒体工作台</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/style.css">
+  <script type="application/json" id="workbenchPreferences">{{ preferences | tojson }}</script>
+  <script>
+    // 提前应用主题，避免闪白
+    (function () {
+      try {
+        var saved = localStorage.getItem("toolbox.theme");
+        if (saved !== "dark" && saved !== "light") {
+          saved = JSON.parse(document.getElementById("workbenchPreferences").textContent).theme;
+        }
+        var theme = saved === "dark" || saved === "light"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+        document.querySelector('meta[name="theme-color"]').setAttribute("content", theme === "dark" ? "#10141B" : "#F2F4F7");
+      } catch (e) { /* noop */ }
+    })();
+  </script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="工具导航">
+      <a class="brand" href="#/" data-nav-home aria-label="工具箱首页">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-text">
+          <span class="brand-name">工具箱</span>
+          <span class="brand-sub">LOCAL WORKBENCH</span>
+        </span>
+      </a>
+
+      <button class="search-trigger" id="searchTrigger" type="button">
+        <span class="search-trigger-icon" data-icon="search" aria-hidden="true"></span>
+        <span class="search-trigger-label">搜索工具</span>
+        <kbd class="kbd">Ctrl K</kbd>
+      </button>
+
+      <nav class="side-nav" id="sideNav" aria-label="全部工具"></nav>
+
+      <div class="side-foot">
+        <div class="engine-rail" id="engineRail" aria-label="引擎状态"></div>
+        <div class="side-actions">
+          <button class="icon-btn" type="button" data-theme-toggle title="切换主题" aria-label="切换主题">
+            <span data-icon="moon" aria-hidden="true"></span>
+          </button>
+          <button class="icon-btn side-storage-btn" type="button" data-storage-open title="存储管理" aria-label="打开存储管理">
+            <span data-icon="drive" aria-hidden="true"></span>
+            <span class="side-storage-label">存储</span>
+          </button>
+        </div>
+        <p class="side-note">全部处理均在本机完成</p>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="topbar">
+        <button class="icon-btn nav-toggle" id="navToggle" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="sidebar">
+          <span data-icon="menu" aria-hidden="true"></span>
+        </button>
+        <nav class="crumb" id="crumb" aria-label="当前位置"></nav>
+        <div class="topbar-actions">
+          <button class="icon-btn topbar-search" type="button" data-open-palette title="搜索工具（Ctrl K）" aria-label="搜索工具">
+            <span data-icon="search" aria-hidden="true"></span>
+          </button>
+          <button class="icon-btn" id="historyBtn" type="button" title="历史记录" aria-label="打开历史记录">
+            <span data-icon="history" aria-hidden="true"></span>
+          </button>
+          <button class="icon-btn" type="button" data-theme-toggle title="切换主题" aria-label="切换主题">
+            <span data-icon="sun" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <div class="progress-rail" id="globalProgress" hidden aria-hidden="true">
+        <div class="progress-rail-bar"></div>
+      </div>
+
+      <main class="view" id="view" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div class="scrim" id="scrim" hidden></div>
+
+  <!-- 历史抽屉 -->
+  <aside class="drawer" id="historyDrawer" aria-hidden="true" aria-label="历史记录" inert>
+    <div class="drawer-panel">
+      <header class="drawer-head">
+        <div>
+          <h2 class="drawer-title">历史记录</h2>
+          <p class="drawer-sub" id="historySub">最近的处理结果</p>
+        </div>
+        <button class="icon-btn" id="historyClose" type="button" aria-label="关闭历史记录">
+          <span data-icon="x" aria-hidden="true"></span>
+        </button>
+      </header>
+      <div class="drawer-body" id="historyBody"></div>
+      <footer class="drawer-foot">
+        <div class="drawer-foot-actions">
+          <button class="btn btn-ghost btn-sm" type="button" data-storage-open>
+            <span data-icon="drive" aria-hidden="true"></span>管理存储
+          </button>
+          <button class="btn btn-ghost btn-sm" id="historyClear" type="button">
+            <span data-icon="trash" aria-hidden="true"></span>清空历史
+          </button>
+        </div>
+        <span class="drawer-foot-note">文件保存在 output/ 目录</span>
+      </footer>
+    </div>
+  </aside>
+
+  <!-- 命令面板 -->
+  <div class="palette" id="palette" hidden role="dialog" aria-modal="true" aria-label="搜索工具">
+    <div class="palette-box">
+      <div class="palette-search">
+        <span class="palette-search-icon" data-icon="search" aria-hidden="true"></span>
+        <input class="palette-input" id="paletteInput" type="text" autocomplete="off" spellcheck="false"
+               placeholder="搜索工具、格式或功能…" aria-label="搜索工具" aria-controls="paletteList">
+        <kbd class="kbd">Esc</kbd>
+      </div>
+      <div class="palette-list" id="paletteList" role="listbox" aria-label="搜索结果"></div>
+      <div class="palette-empty" id="paletteEmpty" hidden>
+        <p>没有匹配的工具</p>
+        <p class="muted">试试「视频」「PDF」「二维码」或格式名，如 mp4、webp。</p>
+      </div>
+      <footer class="palette-foot">
+        <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> 选择</span>
+        <span><kbd class="kbd">Enter</kbd> 打开</span>
+        <span><kbd class="kbd">Esc</kbd> 关闭</span>
+      </footer>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+  <div class="sr-only" id="srLive" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>
