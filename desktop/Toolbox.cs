@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -39,13 +38,12 @@ namespace ToolboxDesktop
                     return HasWebView() ? 0 : 1;
 
                 dataDir = GetDataDirectory(args);
+                if (Array.IndexOf(args, "--verify-backend") >= 0)
+                    return VerifyBackend(dataDir);
                 var instance = InstanceName(dataDir);
                 var stop = Array.IndexOf(args, "--stop") >= 0;
-                if (!stop && Array.IndexOf(args, "--no-window") >= 0)
-                {
-                    using (var process = StartBackend(dataDir, "--no-window --no-tray" + PortArgument(args)))
-                        return process == null ? 1 : 0;
-                }
+                if (!stop && (Array.IndexOf(args, "--no-window") >= 0 || ReadArgument(args, "--port") != null))
+                    throw new ArgumentException("Toolbox.exe 使用独立桌面窗口。开发者可通过 app.py 启动浏览器调试模式。");
 
                 bool first;
                 using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".activate"))
@@ -85,9 +83,28 @@ namespace ToolboxDesktop
             catch (Exception error)
             {
                 WriteDiagnostic(dataDir, error);
-                if (Array.IndexOf(args, "--stop") < 0 && Array.IndexOf(args, "--runtime-check") < 0)
+                if (Array.IndexOf(args, "--stop") < 0 && Array.IndexOf(args, "--runtime-check") < 0
+                    && Array.IndexOf(args, "--verify-backend") < 0)
                     MessageBox.Show("无法启动 Toolbox。\r\n\r\n" + error.Message, "Toolbox", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
+            }
+        }
+
+        private static int VerifyBackend(string dataDir)
+        {
+            var connection = new DesktopConnection(CancellationToken.None);
+            using (var backend = connection.Start(dataDir))
+            using (var job = BackendJob.Attach(backend))
+            {
+                connection.WaitForBackend(backend);
+                using (var response = connection.Request("GET", "/api/capabilities", new List<string[]>(), null))
+                using (var reader = new StreamReader(response.stream))
+                {
+                    var payload = Encoding.UTF8.GetBytes(reader.ReadToEnd());
+                    using (var console = Console.OpenStandardOutput())
+                        console.Write(payload, 0, payload.Length);
+                    return response.status == 200 ? 0 : 1;
+                }
             }
         }
 
@@ -137,18 +154,7 @@ namespace ToolboxDesktop
             return null;
         }
 
-        internal static string PortArgument(string[] args)
-        {
-            var value = ReadArgument(args, "--port");
-            int port;
-            if (value == null)
-                return "";
-            if (!int.TryParse(value, out port) || port < 1 || port > 65535)
-                throw new ArgumentException("端口必须介于 1 和 65535。");
-            return " --port " + port;
-        }
-
-        internal static Process StartBackend(string dataDir, string arguments)
+        internal static Process StartBackend(string dataDir, string arguments, string desktopToken = null)
         {
             var info = new ProcessStartInfo
             {
@@ -159,9 +165,8 @@ namespace ToolboxDesktop
                 CreateNoWindow = true
             };
             info.EnvironmentVariables["TOOLBOX_DATA_DIR"] = dataDir;
-            var whisper = Path.Combine(AppDir, "models", "whisper");
-            if (Directory.Exists(whisper))
-                info.EnvironmentVariables["TOOLBOX_WHISPER_DIR"] = whisper;
+            if (desktopToken != null)
+                info.EnvironmentVariables["TOOLBOX_DESKTOP_TOKEN"] = desktopToken;
             return Process.Start(info);
         }
 
@@ -183,17 +188,23 @@ namespace ToolboxDesktop
         private static bool InstallWebView()
         {
             const string product = "Microsoft Edge WebView2 Runtime";
-            var bootstrapper = Path.Combine(AppDir, "prerequisites", "MicrosoftEdgeWebview2Setup.exe");
-            if (File.Exists(bootstrapper) && MessageBox.Show(
-                "首次启动需要 " + product + "。现在通过 Microsoft 安装程序下载并安装？",
+            var prerequisites = Path.Combine(AppDir, "prerequisites");
+            var installer = Path.Combine(prerequisites, "MicrosoftEdgeWebView2RuntimeInstallerX64.exe");
+            var offline = File.Exists(installer);
+            if (!offline)
+                installer = Path.Combine(prerequisites, "MicrosoftEdgeWebview2Setup.exe");
+            if (File.Exists(installer) && MessageBox.Show(
+                "首次启动需要 " + product + "。" + (offline
+                    ? "\r\n现在使用随包附带的离线安装程序？"
+                    : "\r\n现在联网安装？离线电脑可先运行 Microsoft 的 Evergreen Standalone Installer（x64）。"),
                 "Toolbox", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
             {
-                using (var setup = Process.Start(new ProcessStartInfo(bootstrapper, "/silent /install") { UseShellExecute = false }))
+                using (var setup = Process.Start(new ProcessStartInfo(installer, "/silent /install") { UseShellExecute = false, CreateNoWindow = true }))
                     if (setup != null)
                         setup.WaitForExit();
                 if (HasWebView())
                     return true;
-                MessageBox.Show("未能安装 WebView2。请检查网络连接后重试，或使用 Microsoft 提供的离线安装程序。",
+                MessageBox.Show("未能安装 WebView2。请先运行 Microsoft 的 Evergreen Standalone Installer（x64），再启动 Toolbox。",
                     "Toolbox", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             return false;
@@ -213,7 +224,9 @@ namespace ToolboxDesktop
         private readonly NotifyIcon tray;
         private readonly CancellationTokenSource cancellation = new CancellationTokenSource();
         private Process backend;
-        private Uri origin;
+        private BackendJob backendJob;
+        private DesktopConnection connection;
+        private readonly Dictionary<string, NativeUpload> nativeUploads = new Dictionary<string, NativeUpload>();
         private bool exiting;
         private bool startupFailed;
         private bool disposed;
@@ -275,11 +288,11 @@ namespace ToolboxDesktop
             try
             {
                 Directory.CreateDirectory(dataDir);
-                var statePath = Path.Combine(dataDir, "runtime.json");
                 var token = cancellation.Token;
-                backend = Program.StartBackend(dataDir, "--no-window --no-tray --desktop-parent "
-                    + Process.GetCurrentProcess().Id + Program.PortArgument(args));
-                origin = await Task.Run(() => WaitForBackend(statePath, token), token);
+                connection = new DesktopConnection(token);
+                backend = connection.Start(dataDir);
+                backendJob = BackendJob.Attach(backend);
+                await Task.Run(() => connection.WaitForBackend(backend), token);
                 if (token.IsCancellationRequested)
                     return;
 
@@ -290,8 +303,16 @@ namespace ToolboxDesktop
                 if (token.IsCancellationRequested)
                     return;
                 var view = web.CoreWebView2;
-                view.Settings.IsWebMessageEnabled = false;
+                view.Settings.IsWebMessageEnabled = true;
                 view.Settings.AreHostObjectsAllowed = false;
+                view.WebMessageReceived += OnWebMessageReceived;
+                view.ProcessFailed += delegate(object _, CoreWebView2ProcessFailedEventArgs failure)
+                {
+                    Program.WriteDiagnostic(dataDir, new IOException("WebView2: " + failure.ProcessFailedKind));
+                };
+                view.AddWebResourceRequestedFilter(DesktopConnection.Origin.AbsoluteUri + "*",
+                    CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
+                view.WebResourceRequested += OnWebResourceRequested;
                 view.NavigationStarting += delegate(object _, CoreWebView2NavigationStartingEventArgs nav)
                 {
                     if (!IsWorkbenchUri(nav.Uri))
@@ -318,7 +339,7 @@ namespace ToolboxDesktop
                     else if (!web.Visible && nav.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
                         ShowFailure("无法打开工作台页面（" + nav.WebErrorStatus + "）。");
                 };
-                view.Navigate(origin.AbsoluteUri);
+                view.Navigate(DesktopConnection.Origin.AbsoluteUri);
                 if (Array.IndexOf(args, "--open-output") >= 0)
                     OpenFolder(Path.Combine(dataDir, "output"));
             }
@@ -333,58 +354,135 @@ namespace ToolboxDesktop
             }
         }
 
-        private static Uri WaitForBackend(string statePath, CancellationToken token)
+        private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs args)
         {
-            var deadline = Stopwatch.StartNew();
-            var json = new JavaScriptSerializer();
-            while (deadline.Elapsed < TimeSpan.FromSeconds(35))
+            if (!IsWorkbenchUri(args.Source) || exiting)
+                return;
+            try
             {
-                token.ThrowIfCancellationRequested();
+                var json = new JavaScriptSerializer();
+                var message = json.Deserialize<NativeUploadMessage>(args.WebMessageAsJson);
+                Guid key;
+                if (message == null || message.kind != "toolbox-upload" || !Guid.TryParseExact(message.key, "N", out key))
+                    return;
+                foreach (var previous in new List<string>(nativeUploads.Keys))
+                    if (nativeUploads[previous].ExpiresAt < DateTime.UtcNow)
+                        nativeUploads.Remove(previous);
+                var accepted = false;
                 try
                 {
-                    if (File.Exists(statePath))
+                    if (nativeUploads.Count < 32)
                     {
-                        var state = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(statePath));
-                        Uri url;
-                        if (state != null && state.ContainsKey("url") && state.ContainsKey("pid")
-                            && Uri.TryCreate(state["url"] as string, UriKind.Absolute, out url)
-                            && url.Scheme == Uri.UriSchemeHttp && url.Host == "127.0.0.1"
-                            && url.AbsolutePath == "/" && url.UserInfo.Length == 0)
-                        {
-                            var request = (HttpWebRequest)WebRequest.Create(new Uri(url, "/api/health"));
-                            request.Proxy = null;
-                            request.AllowAutoRedirect = false;
-                            request.Timeout = 800;
-                            request.ReadWriteTimeout = 800;
-                            using (var response = (HttpWebResponse)request.GetResponse())
-                            using (var reader = new StreamReader(response.GetResponseStream()))
-                            {
-                                var health = json.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
-                                object data;
-                                if (health.TryGetValue("data", out data))
-                                {
-                                    var details = data as Dictionary<string, object>;
-                                    object pid;
-                                    if (details != null && details.TryGetValue("pid", out pid) && Equals(state["pid"], pid))
-                                        return url;
-                                }
-                            }
-                        }
+                        nativeUploads.Add(message.key, new NativeUpload(message, args.AdditionalObjects));
+                        accepted = true;
                     }
                 }
                 catch (IOException) { }
-                catch (WebException) { }
-                catch (ArgumentException) { }
-                catch (InvalidOperationException) { }
-                token.WaitHandle.WaitOne(200);
+                catch (UnauthorizedAccessException) { }
+                ((CoreWebView2)sender).PostWebMessageAsJson(json.Serialize(new {
+                    kind = "toolbox-upload-registered", key = message.key, accepted,
+                }));
             }
-            throw new IOException("本机服务未能在 35 秒内启动。");
+            catch (Exception error)
+            {
+                Program.WriteDiagnostic(dataDir, error);
+            }
         }
 
-        private bool IsWorkbenchUri(string value)
+        private async void OnWebResourceRequested(object sender, CoreWebView2WebResourceRequestedEventArgs args)
+        {
+            if (!IsWorkbenchUri(args.Request.Uri))
+                return;
+            var environment = web.CoreWebView2.Environment;
+            var deferral = args.GetDeferral();
+            PipeResponse response = null;
+            try
+            {
+                var url = new Uri(args.Request.Uri);
+                var method = args.Request.Method;
+                var headers = new List<string[]>();
+                string uploadKey = null;
+                foreach (var header in args.Request.Headers)
+                {
+                    if (header.Key.Equals("X-Toolbox-Native-Upload", StringComparison.OrdinalIgnoreCase))
+                        uploadKey = header.Value;
+                    else
+                        headers.Add(new[] { header.Key, header.Value });
+                }
+                NativeUpload native = null;
+                Action<long, bool> progress = null;
+                if (uploadKey != null)
+                {
+                    if (method != "POST" || !url.AbsolutePath.StartsWith("/api/", StringComparison.Ordinal)
+                        || !nativeUploads.TryGetValue(uploadKey, out native) || native.ExpiresAt < DateTime.UtcNow)
+                    {
+                        SetRequestError(args, environment, 409, "Conflict", "本机文件已失效，请重新选择。", "native_upload_missing");
+                        return;
+                    }
+                    nativeUploads.Remove(uploadKey);
+                    headers.RemoveAll(header => header[0].Equals("Content-Type", StringComparison.OrdinalIgnoreCase));
+                    headers.Add(new[] { "Content-Type", native.ContentType });
+                    var key = uploadKey;
+                    long previous = 0;
+                    progress = (bytes, done) =>
+                    {
+                        if (!done && bytes - previous < 4 * 1024 * 1024)
+                            return;
+                        previous = bytes;
+                        if (!exiting)
+                            BeginInvoke((Action)(() =>
+                            {
+                                if (!exiting && IsWorkbenchUri(web.CoreWebView2.Source))
+                                    web.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {
+                                        kind = "toolbox-upload-progress", key, bytes, done,
+                                    }));
+                            }));
+                    };
+                }
+                var body = native == null ? args.Request.Content : null;
+                response = await Task.Run(() => connection.Request(method, url.PathAndQuery, headers, body,
+                    native: native, progress: progress));
+                if (exiting)
+                    return;
+                args.Response = environment.CreateWebResourceResponse(
+                    response.stream, response.status, response.reason, response.HeaderBlock());
+                response = null; // WebView2 owns the stream until EOF.
+            }
+            catch (UploadLimitException)
+            {
+                if (!exiting)
+                    SetRequestError(args, environment, 413, "Payload Too Large", "所选文件超过工具箱允许的大小。", "file_too_large");
+            }
+            catch (Exception error)
+            {
+                if (!exiting)
+                {
+                    Program.WriteDiagnostic(dataDir, error);
+                    SetRequestError(args, environment, 503, "Service Unavailable", "桌面后端暂不可用，请重新启动工具箱。", "desktop_unavailable");
+                }
+            }
+            finally
+            {
+                if (response != null)
+                    response.Dispose();
+                deferral.Complete();
+            }
+        }
+
+        private static void SetRequestError(CoreWebView2WebResourceRequestedEventArgs args,
+            CoreWebView2Environment environment, int status, string reason, string message, string code)
+        {
+            var json = new JavaScriptSerializer();
+            var bytes = Encoding.UTF8.GetBytes(json.Serialize(new { ok = false, error = message, code }));
+            args.Response = environment.CreateWebResourceResponse(new MemoryStream(bytes, false),
+                status, reason, "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store");
+        }
+
+        private static bool IsWorkbenchUri(string value)
         {
             Uri url;
-            return origin != null && Uri.TryCreate(value, UriKind.Absolute, out url)
+            var origin = DesktopConnection.Origin;
+            return Uri.TryCreate(value, UriKind.Absolute, out url)
                 && url.Scheme == origin.Scheme && url.Host == origin.Host && url.Port == origin.Port
                 && url.UserInfo.Length == 0;
         }
@@ -466,7 +564,13 @@ namespace ToolboxDesktop
                         menu.Dispose();
                 }
                 if (backend != null)
+                {
+                    if (backendJob != null)
+                        backendJob.Dispose();
+                    else if (!backend.HasExited)
+                        backend.Kill();
                     backend.Dispose();
+                }
             }
             base.Dispose(disposing);
         }

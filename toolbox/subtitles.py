@@ -1,4 +1,4 @@
-"""Convert ASS/SSA dialogue to plain UTF-8 SubRip subtitles."""
+"""Subtitle conversion, encoding and timeline adjustment."""
 
 from __future__ import annotations
 
@@ -26,17 +26,20 @@ _BOMS = {
 _DEFAULT_FIELDS = "layer start end style name marginl marginr marginv effect text".split()
 _SECTION = re.compile(r"\s*\[([^\]]+)\]\s*")
 _TIMESTAMP = re.compile(r"([0-9]{1,5}):([0-5]?[0-9]):([0-5]?[0-9])\.([0-9]{1,3})")
+_SRT_TIMING = re.compile(r"\s*([\d:]+[,.][0-9]{1,3})\s*-->\s*([\d:]+[,.][0-9]{1,3})([ \t].*)?\s*")
+_SRT_STYLE = re.compile(r"<(/?)([bius])\s*>", re.IGNORECASE)
 _TEXT_PART = re.compile(r"\\[Nnh{}]|\{[^{}]*\}|[^\\{]+|[\\{]")
 _OVERRIDE = re.compile(r"\\(?:p\s*(?P<drawing>[0-9]+)|q\s*(?P<wrap>[0-3])|(?P<reset>r[^\\}]*))")
 _ESCAPE_TEXT = {"\\N": "\n", "\\h": "\u00a0", "\\{": "{", "\\}": "}"}
 _PREVIEW_CUES = 5
 _PREVIEW_CHARS = 2400
 _WINDOWS_INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+SUPPORTED_FORMATS = frozenset({"srt", "ass", "ssa"})
 
 
-def valid_srt_name(name: str) -> bool:
-    stem, _, extension = name.rpartition(".")
-    return bool(stem and extension == "srt" and not _WINDOWS_INVALID_FILENAME.search(name))
+def valid_download_name(name: str, extension: str) -> bool:
+    stem, _, suffix = name.rpartition(".")
+    return bool(stem and suffix == extension and not _WINDOWS_INVALID_FILENAME.search(name))
 
 
 def set_download_name(file: dict[str, Any]) -> None:
@@ -44,9 +47,11 @@ def set_download_name(file: dict[str, Any]) -> None:
     source_name = file.get("source_name")
     if not isinstance(source_name, str):
         return
-    stem, _, extension = source_name.rpartition(".")
-    name = f"{stem}.srt"
-    if extension.lower() not in {"ass", "ssa"} or not valid_srt_name(name):
+    stem, _, source_extension = source_name.rpartition(".")
+    extension = str(file.get("name", "")).rpartition(".")[2].lower()
+    allowed = {"srt": {"ass", "ssa"}, "ass": {"srt"}}
+    name = f"{stem}.{extension}"
+    if source_extension.lower() not in allowed.get(extension, ()) or not valid_download_name(name, extension):
         return
     file["download_name"] = name
     query = urlencode({"download": 1, "download_name": name})
@@ -55,7 +60,7 @@ def set_download_name(file: dict[str, Any]) -> None:
 
 @dataclass(frozen=True)
 class SubtitleResult:
-    srt: str
+    text: str
     preview: str
     count: int
     invalid: int
@@ -106,16 +111,21 @@ def _srt_time(value: int) -> str:
     return f"{hours:02}:{minutes:02}:{seconds:02},{milliseconds:03}"
 
 
-def _event_fields(payload: str, fields: list[str]) -> dict[str, str]:
+def _event_values(payload: str, fields: list[str]) -> list[str]:
     if not {"start", "end", "text"}.issubset(fields):
-        return {}
+        return []
     text_index = fields.index("text")
     left = payload.split(",", text_index)
     after_text = len(fields) - text_index - 1
     right = left[-1].rsplit(",", after_text)
     if len(left) != text_index + 1 or len(right) != after_text + 1:
-        return {}
-    return dict(zip(fields, left[:-1] + right))
+        return []
+    return left[:-1] + right
+
+
+def _event_format(value: str) -> list[str]:
+    columns = value.split(",", 64)
+    return [field.strip().lower() for field in columns] if len(columns) <= 64 else []
 
 
 def _visible_text(value: str, default_wrap: int) -> str:
@@ -174,10 +184,9 @@ def convert_ass(data: bytes, encoding: str) -> SubtitleResult:
         if section != "events":
             continue
         if key == "format":
-            columns = value.split(",", 64)
-            fields = [field.strip().lower() for field in columns] if len(columns) <= 64 else []
+            fields = _event_format(value)
         elif key == "dialogue":
-            event = _event_fields(value, fields)
+            event = dict(zip(fields, _event_values(value, fields)))
             start = _milliseconds(event.get("start", ""))
             end = _milliseconds(event.get("end", ""))
             if start is None or end is None or end <= start:
@@ -208,3 +217,123 @@ def convert_ass(data: bytes, encoding: str) -> SubtitleResult:
         preview = preview[:_PREVIEW_CHARS].rstrip() + "\n…"
     srt = ("\n\n".join(blocks) + "\n").replace("\n", "\r\n")
     return SubtitleResult(srt, preview, len(cues), invalid, empty, detected_encoding)
+
+
+def _read_srt(text: str):
+    cues = []
+    invalid = 0
+    for block in re.split(r"\n[ \t]*\n+", text.replace("\r\n", "\n").replace("\r", "\n").strip()):
+        lines = block.split("\n")
+        timing = lines.pop(0)
+        if timing.strip().isdigit() and lines:
+            timing = lines.pop(0)
+        match = _SRT_TIMING.fullmatch(timing)
+        start = _milliseconds(match[1].replace(",", ".")) if match else None
+        end = _milliseconds(match[2].replace(",", ".")) if match else None
+        if start is None or end is None or end <= start or not lines:
+            invalid += 1
+            continue
+        cues.append((start, end, match[3] or "", lines))
+    return cues, invalid
+
+
+def _ass_time(value: int, *, round_up=False) -> str:
+    seconds, centiseconds = divmod((value + (9 if round_up else 0)) // 10, 100)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}.{centiseconds:02}"
+
+
+def _srt_style_text(lines: list[str]) -> str:
+    pieces = []
+    for line in lines:
+        # Break literal ASS escapes and quote braces before inserting any style overrides.
+        escaped = re.sub(r"\\(?=[Nnh])", lambda _: "\\\u2060", line)
+        escaped = escaped.replace("{", r"\{").replace("}", r"\}")
+        pieces.append(_SRT_STYLE.sub(
+            lambda match: "{\\" + match[2].lower() + ("0" if match[1] else "1") + "}", escaped
+        ))
+    return r"\N".join(pieces)
+
+
+def convert_srt(data: bytes, encoding: str, font_size: int) -> SubtitleResult:
+    source, detected_encoding = _decode(data, encoding)
+    cues, invalid = _read_srt(source)
+    if not cues:
+        raise ToolError("没有可转换的 SRT 字幕，请检查时间轴。", "invalid_subtitle", 400)
+    cues.sort(key=lambda cue: cue[0])
+    dialogues = [
+        f"Dialogue: 0,{_ass_time(start)},{_ass_time(end, round_up=True)},Default,,0,0,0,,{_srt_style_text(lines)}"
+        for start, end, _, lines in cues
+    ]
+    header = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,Arial,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,1,2,30,30,32,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    preview = "\n\n".join(
+        "\n".join([f"{_ass_time(start)} → {_ass_time(end, round_up=True)}", *lines])
+        for start, end, _, lines in cues[:_PREVIEW_CUES]
+    )
+    if len(preview) > _PREVIEW_CHARS:
+        preview = preview[:_PREVIEW_CHARS].rstrip() + "\n…"
+    ass = (header + "\n".join(dialogues) + "\n").replace("\n", "\r\n")
+    return SubtitleResult(ass, preview, len(cues), invalid, 0, detected_encoding)
+
+
+def prepare_burn_subtitles(data: bytes, extension: str, offset_ms: int) -> str:
+    source, _ = _decode(data, "auto")
+    if not offset_ms:
+        return source
+    if extension == "srt":
+        cues, invalid = _read_srt(source)
+        kept = [(max(0, start + offset_ms), end + offset_ms, settings, lines)
+                for start, end, settings, lines in cues if end + offset_ms > 0]
+        if invalid:
+            raise ToolError("SRT 包含无效时间轴，无法应用偏移。", "invalid_subtitle", 400)
+        if kept:
+            blocks = ["\n".join([str(index), f"{_srt_time(start)} --> {_srt_time(end)}{settings}", *lines])
+                      for index, (start, end, settings, lines) in enumerate(kept, 1)]
+            return "\n\n".join(blocks) + "\n"
+    else:
+        shifted = _shift_ass(source, offset_ms)
+        if shifted is not None:
+            return shifted
+    raise ToolError("偏移后没有可显示的字幕，请调整偏移量。", "empty_subtitle_timeline", 400)
+
+
+def _shift_ass(source: str, offset_ms: int) -> str | None:
+    section = ""
+    fields = _DEFAULT_FIELDS
+    lines = []
+    visible = False
+    for line in source.splitlines():
+        if match := _SECTION.fullmatch(line):
+            section = match[1].strip().lower()
+            fields = _DEFAULT_FIELDS
+        key, sep, payload = line.partition(":")
+        kind = key.strip().lower()
+        if section == "events":
+            if kind == "format":
+                fields = _event_format(payload)
+            if kind == "dialogue":
+                values = _event_values(payload, fields)
+                times = dict(zip(fields, values))
+                start = _milliseconds(times.get("start", ""))
+                end = _milliseconds(times.get("end", ""))
+                if start is None or end is None or end <= start:
+                    raise ToolError("ASS 或 SSA 包含无效时间轴，无法应用偏移。", "invalid_subtitle", 400)
+                if end + offset_ms <= 0:
+                    continue
+                values[fields.index("start")] = _ass_time(max(0, start + offset_ms))
+                values[fields.index("end")] = _ass_time(end + offset_ms, round_up=True)
+                line = key + sep + ",".join(values)
+                visible = True
+        lines.append(line)
+    return "\n".join(lines) + "\n" if visible else None

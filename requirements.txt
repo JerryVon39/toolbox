@@ -1,7 +1,8 @@
-# 核心依赖（22 个工具可用；语音识别依赖见 requirements-whisper.txt）
+# 核心依赖。语音识别依赖见 requirements-whisper.txt。
 flask>=3.0,<4.0
 pypdf
 pdfplumber
+pypdfium2
 Pillow
 pytesseract
 markdown

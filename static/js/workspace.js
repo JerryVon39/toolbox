@@ -2,8 +2,7 @@
  * workspace.js — the generic tool workbench: dropzone + file queue +
  * registry-driven fields + run button + result rendering.
  *
- * Everything is driven by one registry entry (docs/TOOLS.md); no per-tool
- * page code except the transcription polling flow (`custom: "transcribe"`).
+ * Tool inputs and results share the registry (docs/TOOLS.md).
  */
 
 import { getTool, getGroup } from "./registry.js";
@@ -32,6 +31,7 @@ import {
 import { closeHistory, getHistoryItems, renderHistoryList, invalidateHistory, refreshHistoryDrawer } from "./history.js";
 import { sanitizeHtml } from "./sanitize.js";
 import { getPreference, savePreference } from "./preferences.js";
+import { buildPdfPages } from "./pdf-pages.js";
 import { SUBTITLE_SELECTED_EVENT, subtitleBurnButton, subtitleDisplayName, takeSelectedSubtitle } from "./subtitle-handoff.js";
 
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
@@ -40,6 +40,54 @@ const RESULT_MEMORY_LIMIT = 20;
 
 /** 工具页结果在一次页面会话内保留，路由来回切换后仍可见（P2-14）。 */
 const resultMemory = new Map();
+const imageQueueMemory = new Map();
+let activeWorkspace = null;
+const CONVERSION_SESSION_KEY = "toolbox.conversion-task";
+let conversionStart = null;
+let conversionTaskId = null;
+try { conversionTaskId = window.sessionStorage.getItem(CONVERSION_SESSION_KEY); } catch { /* session only */ }
+
+function rememberConversion(taskId) {
+  conversionTaskId = taskId;
+  try {
+    if (taskId) window.sessionStorage.setItem(CONVERSION_SESSION_KEY, taskId);
+    else window.sessionStorage.removeItem(CONVERSION_SESSION_KEY);
+  } catch { /* in-memory fallback */ }
+}
+
+function removeDeletedFiles(data, deleted) {
+  let changed = false;
+  for (let index = (data.files?.length || 0) - 1; index >= 0; index -= 1) {
+    const file = data.files[index];
+    if (!file || !deleted.has(file.category + "/" + file.name)) continue;
+    data.files.splice(index, 1);
+    if (data.preview?.url === (file.inline_url || file.url)) data.preview = null;
+    changed = true;
+  }
+  return changed;
+}
+
+function isEmptyFileResult(data) {
+  return (data.kind === "file" || data.kind === "files") && !data.files?.length;
+}
+
+window.addEventListener(api.OUTPUT_FILES_DELETED, ({ detail }) => {
+  const deleted = new Set(detail.map(({ category, name }) => category + "/" + name));
+  if (activeWorkspace?.submitting) {
+    for (const key of deleted) activeWorkspace.deletedDuringRun.add(key);
+  }
+  let refreshActive = false;
+  for (const [id, { data }] of resultMemory) {
+    if (!removeDeletedFiles(data, deleted)) continue;
+    if (activeWorkspace?.tool.id === id) refreshActive = true;
+    if (isEmptyFileResult(data)) resultMemory.delete(id);
+  }
+  if (refreshActive && !activeWorkspace.submitting) {
+    const entry = resultMemory.get(activeWorkspace.tool.id);
+    if (entry) renderResult(activeWorkspace, entry.data, entry.elapsed, { focus: false });
+    else renderEmptyResult(activeWorkspace);
+  }
+});
 
 /* ------------------------------------------------------------------ *
  * Small pure helpers
@@ -123,7 +171,9 @@ function rememberResult(ws, data, elapsed) {
   if (resultMemory.has(id)) resultMemory.delete(id);
   resultMemory.set(id, { data, elapsed });
   while (resultMemory.size > RESULT_MEMORY_LIMIT) {
-    resultMemory.delete(resultMemory.keys().next().value);
+    const oldest = [...resultMemory.keys()].find((key) => !imageQueueMemory.has(key));
+    if (oldest === undefined) break;
+    resultMemory.delete(oldest);
   }
 }
 
@@ -137,12 +187,17 @@ export function renderWorkspace(container, toolId) {
   if (!tool) return null;
 
   const subtitle = takeSelectedSubtitle(toolId);
+  const rememberedQueue = imageQueueMemory.get(toolId);
+  imageQueueMemory.delete(toolId);
   const ws = {
     tool,
     group: getGroup(tool.group),
-    files: [],
+    files: rememberedQueue?.files || [],
     extra: subtitle ? { srt: subtitle } : {},
     values: {},
+    imageBatch: rememberedQueue?.batch || null,
+    archivePending: false,
+    deletedDuringRun: new Set(),
     controls: new Map(),
     extraSlots: new Map(),
     submitting: false,
@@ -155,6 +210,7 @@ export function renderWorkspace(container, toolId) {
     elapsedTimer: 0,
     els: {},
   };
+  activeWorkspace = ws;
 
   for (const field of tool.fields || []) {
     if (field.type === "note" || field.type === "file") continue;
@@ -183,6 +239,9 @@ export function renderWorkspace(container, toolId) {
 
   renderFileState(ws);
   syncRun(ws);
+  if (rememberedQueue?.paused) {
+    setStatusLine(ws.els.status, "队列已暂停，可继续处理。正在处理的文件可能已存入历史。", "info");
+  }
 
   if (tool.fields && tool.fields.some((field) => field.optionsSource === "models")) {
     loadModelOptions(ws);
@@ -193,6 +252,7 @@ export function renderWorkspace(container, toolId) {
   if (remembered) {
     renderResult(ws, remembered.data, remembered.elapsed, { focus: false });
   }
+  if (toolId === "convert" && (conversionTaskId || conversionStart)) run(ws);
 
   return () => cleanupWorkspace(ws);
 }
@@ -262,6 +322,11 @@ function buildInputPanel(ws) {
   if (tool.fields && tool.fields.length) {
     body.appendChild(buildFields(ws));
   }
+  if (tool.custom === "pdf-pages") {
+    ws.pdfPages = buildPdfPages(() => syncRun(ws));
+    ws.stopFns.push(ws.pdfPages.dispose);
+    body.appendChild(ws.pdfPages.panel);
+  }
 
   const runBtn = h("button",
     { class: "btn btn-primary", type: "button", "data-run": "" },
@@ -278,7 +343,7 @@ function buildInputPanel(ws) {
       hidden: true,
       onClick: () => cancelRun(ws),
     },
-    "取消");
+    tool.id === "convert" ? "取消转换" : tool.upload?.sequential ? "停止队列" : "取消");
 
   const runHint = h("span", { class: "run-hint" },
     (tool.outputHint ? "输出到 " + tool.outputHint : "结果不写入磁盘") +
@@ -428,7 +493,9 @@ function buildDropzone(ws) {
 
   const queue = h("ul", { class: "file-queue", "aria-label": "待处理文件" });
   const note = h("p", { class: "dropzone-note", hidden: true },
-    "还可继续添加文件，或拖拽排序");
+    tool.upload.sequential
+      ? "每批最多 " + tool.upload.maxFiles + " 张。拖拽或用上移、下移按钮排序。"
+      : "还可继续添加文件，或拖拽排序");
   ws.els.queue = queue;
   ws.els.queueNote = note;
   ws.els.multiple = true;
@@ -464,10 +531,11 @@ function handleFiles(ws, list) {
       toast("该工具一次只处理一个文件，已使用第一个文件。", { type: "info" });
     }
   } else {
-    ws.files.push(...accepted);
-    if (ws.files.length > maxFiles) {
-      ws.files = ws.files.slice(0, maxFiles);
-      toast("一次最多添加 " + maxFiles + " 个文件，多余文件已忽略。", { type: "error" });
+    const completed = ws.imageBatch?.files?.length || 0;
+    const remaining = Math.max(0, maxFiles - completed - ws.files.length);
+    ws.files.push(...accepted.slice(0, remaining));
+    if (accepted.length > remaining) {
+      toast("每批最多处理 " + maxFiles + " 个文件，多余文件已忽略。", { type: "error" });
     }
   }
 
@@ -528,20 +596,50 @@ function renderFileState(ws) {
     if (ws.els.queueNote) ws.els.queueNote.hidden = files.length === 0;
   }
 
+  ws.pdfPages?.setFile(files[0] || null);
   syncRun(ws);
 }
 
+function moveQueueFile(ws, from, to, direction) {
+  if (ws.submitting || from === to || !ws.files[from] || !ws.files[to]) return;
+  const [file] = ws.files.splice(from, 1);
+  ws.files.splice(to, 0, file);
+  renderFileState(ws);
+  if (direction) {
+    const row = ws.els.queue.children[to];
+    const next = row.querySelector(`[data-move="${direction}"]:not(:disabled)`) ||
+      row.querySelector("[data-move]:not(:disabled)");
+    next?.focus();
+    announce(file.name + " 已移到第 " + (to + 1) + " 位");
+  }
+}
+
 function buildQueueItem(ws, file, index) {
+  const failure = ws.imageBatch?.errors.get(file);
+  const sortable = ws.tool.upload.sequential;
+  const position = index + 1;
+  const moveButton = (direction, offset, label, arrow) => h("button", {
+    class: "icon-btn file-queue-move",
+    type: "button",
+    title: label,
+    "aria-label": label + " " + file.name + "（位置 " + position + "）",
+    "data-move": direction,
+    disabled: ws.submitting || !ws.files[index + offset],
+    onClick: () => moveQueueFile(ws, index, index + offset, direction),
+  }, h("span", { "aria-hidden": "true" }, arrow));
   const remove = h("button",
     {
       class: "file-queue-remove icon-btn",
       type: "button",
+      disabled: ws.submitting,
       title: "移除 " + file.name,
       "aria-label": "移除 " + file.name,
       onClick: (event) => {
         event.stopPropagation();
         if (ws.submitting) return;
         ws.files.splice(index, 1);
+        ws.imageBatch?.errors.delete(file);
+        if (!ws.files.length) ws.imageBatch = null;
         renderFileState(ws);
       },
     },
@@ -549,7 +647,7 @@ function buildQueueItem(ws, file, index) {
 
   const item = h("li",
     {
-      class: "file-queue-item",
+      class: "file-queue-item" + (sortable ? " is-sortable" : "") + (failure ? " has-error" : ""),
       draggable: "true",
       dataset: { index: String(index) },
       title: "拖拽可以调整顺序",
@@ -578,14 +676,24 @@ function buildQueueItem(ws, file, index) {
         item.classList.remove("is-dragover");
         const from = ws.dragIndex;
         ws.dragIndex = null;
-        if (ws.submitting || from === null || from === undefined || from === index) return;
-        const [moved] = ws.files.splice(from, 1);
-        ws.files.splice(index, 0, moved);
-        renderFileState(ws);
+        moveQueueFile(ws, from, index);
       },
     },
-    h("span", { class: "file-queue-name" }, file.name),
+    failure ? h("div", { class: "file-queue-failed" },
+      h("span", { class: "file-queue-name" }, file.name),
+      h("span", { class: "file-queue-error" }, failure)) : h("span", { class: "file-queue-name" }, file.name),
     h("span", { class: "file-queue-size" }, fmtBytes(file.size)),
+    failure ? h("button", {
+      class: "btn btn-secondary btn-sm file-queue-retry",
+      type: "button",
+      disabled: ws.submitting,
+      "aria-label": "重试 " + file.name,
+      onClick: () => run(ws, file),
+    }, "重试") : null,
+    sortable ? h("div", { class: "file-queue-sort" },
+      moveButton("up", -1, "上移", "↑"),
+      moveButton("down", 1, "下移", "↓")
+    ) : null,
     remove
   );
   return item;
@@ -684,6 +792,8 @@ function buildField(ws, field) {
       select.appendChild(h("option", { value: "" }, "正在读取模型…"));
       select.disabled = true;
       ws.els.modelSelect = select;
+      ws.els.modelDetails = h("p", { class: "field-note", id: "whisper-model-details", hidden: true });
+      select.setAttribute("aria-describedby", "whisper-model-details");
     } else if (field.groups) {
       field.groups.forEach((group) => {
         const optgroup = h("optgroup", { label: group.label });
@@ -706,7 +816,8 @@ function buildField(ws, field) {
     return h("div", { class: "field" },
       h("label", { class: "field-label", for: id }, field.label),
       select,
-      fieldNote(field)
+      fieldNote(field),
+      field.optionsSource === "models" ? ws.els.modelDetails : null
     );
   }
 
@@ -975,9 +1086,12 @@ function validateNumericFields(ws) {
 
 function missingRequirement(ws) {
   const { tool } = ws;
+  if (tool.id === "convert" && (conversionTaskId || conversionStart)) return "";
   if (tool.upload && !ws.files.length) {
     return "请先选择要处理的文件。";
   }
+  if (ws.pdfPages && !ws.pdfPages.ready()) return "请等待 PDF 页码加载。";
+  if (ws.whisperUnavailable) return "缺少 Whisper 运行库。";
   for (const field of tool.fields || []) {
     if (field.type === "file" && field.required && !ws.extra[field.name]) {
       return "请先选择「" + field.label + "」。";
@@ -1026,6 +1140,10 @@ function setRunBusy(ws, busy) {
   const button = ws.els.runBtn;
   const cancel = ws.els.cancelBtn;
   if (!button) return;
+  if (ws.tool.upload?.sequential) {
+    ws.controls.forEach(({ el }) => { el.disabled = busy; });
+    if (busy) ws.els.queue?.querySelectorAll("button").forEach((item) => { item.disabled = true; });
+  }
   if (busy) {
     button.dataset.originalLabel = ws.tool.primary;
     button.classList.add("is-busy");
@@ -1064,12 +1182,31 @@ function bindRunHotkeys(ws, root) {
 
 function cancelRun(ws) {
   if (!ws.submitting || !ws.abort) return;
+  if (ws.tool.id === "convert") {
+    cancelConversionRun(ws);
+    return;
+  }
   ws.cancelled = true;
   if (ws.els.cancelBtn) ws.els.cancelBtn.disabled = true;
   try {
     ws.abort.abort();
   } catch {
     /* 已经结束的请求无需处理。 */
+  }
+}
+
+async function cancelConversionRun(ws) {
+  if (ws.conversionCancelling) return;
+  ws.conversionCancelling = true;
+  ws.els.cancelBtn.disabled = true;
+  updateBusy(ws, { text: "正在请求取消…" });
+  try {
+    const taskId = conversionTaskId || await conversionStart;
+    if (taskId) await api.stopConversion(taskId);
+  } catch (error) {
+    if (!ws.destroyed) toast(error.message || "取消失败，请重试。", { type: "error" });
+  } finally {
+    ws.conversionCancelling = false;
   }
 }
 
@@ -1092,14 +1229,14 @@ function stopElapsedTimer(ws) {
  * Submit
  * ------------------------------------------------------------------ */
 
-function buildMultipart(ws) {
+function buildMultipart(ws, files = ws.files, values = ws.values) {
   const { tool } = ws;
   const form = new FormData();
   const fieldName = tool.upload.field;
   if (tool.upload.multiple) {
-    ws.files.forEach((file) => form.append(fieldName, file, file.name));
-  } else if (ws.files[0]) {
-    form.append(fieldName, ws.files[0], ws.files[0].name);
+    files.forEach((file) => form.append(fieldName, file));
+  } else if (files[0]) {
+    form.append(fieldName, files[0]);
   }
 
   for (const field of tool.fields || []) {
@@ -1107,14 +1244,14 @@ function buildMultipart(ws) {
     if (field.type === "file") {
       const extra = ws.extra[field.name];
       if (extra instanceof File) {
-        form.append(field.name, extra, extra.name);
+        form.append(field.name, extra);
       } else if (extra) {
         form.append(field.name + "_category", extra.category);
         form.append(field.name + "_name", extra.name);
       }
       continue;
     }
-    const value = ws.values[field.name];
+    const value = values[field.name];
     if (value !== undefined && String(value).trim() !== "") {
       form.append(field.name, String(value));
     }
@@ -1122,6 +1259,7 @@ function buildMultipart(ws) {
 
   form.append("tool", tool.id);
   form.append("tool_name", tool.name);
+  ws.pdfPages?.appendEdits(form);
   return form;
 }
 
@@ -1138,27 +1276,73 @@ function buildJsonPayload(ws) {
   return payload;
 }
 
-async function submitMultipart(ws) {
-  return api.uploadXHR(ws.tool.endpoint, buildMultipart(ws), {
-    signal: ws.abort ? ws.abort.signal : undefined,
+async function submitMultipart(ws, form = buildMultipart(ws), label = "", {
+  endpoint = ws.tool.endpoint, signal = ws.abort?.signal,
+} = {}) {
+  return api.uploadXHR(endpoint, form, {
+    signal,
     onProgress: (fraction) => {
-      if (ws.destroyed) return;
+      if (ws.destroyed || ws.conversionCancelling) return;
       const percent = Math.round(fraction * 100);
-      setStatusLine(ws.els.status, "正在上传文件… " + percent + "%", "busy");
-      updateBusy(ws, { text: "正在上传文件… " + percent + "%" });
+      const text = label + "正在上传文件… " + percent + "%";
+      setStatusLine(ws.els.status, text, "busy");
+      updateBusy(ws, { text });
     },
     onUploaded: () => {
-      if (ws.destroyed) return;
-      setStatusLine(ws.els.status, "文件已上传，正在处理…", "busy");
-      updateBusy(ws, { text: "文件已上传，正在处理…" });
+      if (ws.destroyed || ws.conversionCancelling) return;
+      const text = label + "文件已上传，正在处理…";
+      setStatusLine(ws.els.status, text, "busy");
+      updateBusy(ws, { text });
     },
   });
+}
+
+async function runConversion(ws) {
+  if (!conversionTaskId && !conversionStart) {
+    conversionStart = submitMultipart(ws, buildMultipart(ws), "", { endpoint: api.CONVERSION_JOBS, signal: null })
+      .then(({ task_id: taskId }) => {
+        if (!taskId) throw new Error("转换服务没有返回任务编号。");
+        rememberConversion(taskId);
+        return taskId;
+      }).finally(() => { conversionStart = null; });
+  }
+  const taskId = conversionTaskId || await conversionStart;
+  while (!ws.destroyed) {
+    let task;
+    try {
+      task = await api.getConversion(taskId, ws.abort.signal);
+    } catch (error) {
+      if (!ws.destroyed && error.status === 404) rememberConversion(null);
+      throw error;
+    }
+    if (ws.destroyed) return null;
+    ws.conversionElapsed = task.elapsed_seconds;
+    if (["done", "cancelled", "error"].includes(task.status)) {
+      rememberConversion(null);
+      if (task.status === "done") return task.result;
+      if (task.status === "error") throw new Error(task.error || "转换失败，请重试。");
+      ws.cancelled = true;
+      throw new DOMException("Cancelled", "AbortError");
+    }
+    const progress = task.progress == null ? null : Math.floor(task.progress * 100);
+    const text = task.status === "cancelling" || ws.conversionCancelling ? "正在取消转换…"
+      : task.status === "publishing" ? "正在保存结果…"
+      : task.stage === "preparing" ? "正在读取媒体信息…"
+      : progress === null ? "正在转换 · 已处理 " + fmtSeconds(task.processed_seconds)
+      : "正在转换… " + progress + "%";
+    ws.els.cancelBtn.disabled = ws.conversionCancelling || task.status !== "processing";
+    ws.els.busyElapsed.textContent = "已用 " + fmtSeconds(task.elapsed_seconds);
+    updateBusy(ws, { text, progress, hint: "切换工具后转换仍会继续，返回此页可查看任务。" });
+    setStatusLine(ws.els.status, text, "busy");
+    await api.sleep(500, ws.abort.signal);
+  }
+  return null;
 }
 
 async function runTranscribe(ws) {
   const { tool } = ws;
   const form = new FormData();
-  form.append(tool.upload.field, ws.files[0], ws.files[0].name);
+  form.append(tool.upload.field, ws.files[0]);
   const model = ws.values.model;
   if (model && String(model).trim()) form.append("model", String(model));
   form.append("tool", tool.id);
@@ -1197,16 +1381,29 @@ async function runTranscribe(ws) {
       if (ws.destroyed) return;
       const progress = Number(data.progress) || 0;
       const percent = Math.max(0, Math.min(100, progress * 100));
-      if (data.stage === "loading_model") {
+      if (data.stage === "downloading_model") {
+        const downloaded = data.download_bytes;
+        const total = data.download_total_bytes;
+        const amount = total > 0 ? fmtBytes(downloaded) + " / " + fmtBytes(total)
+          : downloaded > 0 ? fmtBytes(downloaded) : "";
+        const text = "正在下载 Whisper 模型" + (amount ? " · " + amount : "…");
         updateBusy(ws, {
-          text: "正在准备 Whisper 模型（首次使用需下载）…",
-          progress: 0,
+          text, progress: total > 0 ? Math.min(100, downloaded / total * 100) : null,
+          hint: "模型下载完成后会自动开始转写。",
+        });
+        setStatusLine(ws.els.status, text, "busy");
+      } else if (data.stage === "loading_model") {
+        updateBusy(ws, {
+          text: "正在加载 Whisper 模型…",
+          progress: null,
+          hint: "模型加载完成后会自动开始转写。",
         });
         setStatusLine(ws.els.status, "正在准备模型…", "busy");
       } else {
         updateBusy(ws, {
           text: "正在转写音频… " + Math.round(percent) + "%",
           progress: percent,
+          hint: estimate ? "预计转写时间约 " + fmtSeconds(estimate) + "，实际用时取决于设备。" : "",
         });
         setStatusLine(ws.els.status, "正在转写… " + Math.round(percent) + "%", "busy");
       }
@@ -1214,7 +1411,58 @@ async function runTranscribe(ws) {
   });
 }
 
-async function run(ws) {
+async function runImageQueue(ws, files, startedAt) {
+  const batch = ws.imageBatch ||= { files: [], errors: new Map() };
+  const single = files.length === 1 && ws.files.length === 1 && !batch.files.length;
+  const values = { ...ws.values };
+  let lastOutput = null;
+  let completed = 0;
+  for (const [index, file] of files.entries()) {
+    if (ws.abort.signal.aborted || ws.destroyed) break;
+    const label = single ? "" : (index + 1) + "/" + files.length + " · ";
+    updateBusy(ws, { text: label + file.name, progress: index * 100 / files.length });
+    try {
+      const data = await submitMultipart(ws, buildMultipart(ws, [file], values), label);
+      if (ws.destroyed) return;
+      if (!data?.files?.length) throw new Error("没有生成输出文件。");
+      batch.files.push(...data.files.map((output) => ({ ...output, batchSourceName: file.name })));
+      batch.errors.delete(file);
+      ws.files = ws.files.filter((queued) => queued !== file);
+      lastOutput = data;
+      completed += 1;
+    } catch (error) {
+      if (ws.destroyed) return;
+      if (ws.abort.signal.aborted) break;
+      batch.errors.set(file, error.message || "处理失败，请重试。");
+    }
+  }
+
+  if (ws.destroyed) return;
+  const elapsed = (performance.now() - startedAt) / 1000;
+  if (single && lastOutput) {
+    renderResult(ws, lastOutput, elapsed);
+  } else if (batch.files.length) {
+    renderResult(ws, { kind: "files", files: batch.files, imageBatch: true }, elapsed);
+  } else if (ws.cancelled) {
+    renderCancelled(ws, elapsed);
+  } else {
+    renderError(ws, new Error([...batch.errors.values()][0] || "没有生成输出文件。"), elapsed);
+  }
+
+  const remaining = ws.files.length;
+  const counts = "本轮成功 " + completed + " 张" + (remaining ? " · 队列剩余 " + remaining + " 张" : "");
+  const summary = ws.cancelled ? "队列已停止，服务器可能仍在处理当前文件。" + counts : counts;
+  setStatusLine(ws.els.status, summary, completed ? "ok" : "error");
+  if (ws.cancelled) toast("队列已停止，当前文件可能仍在处理。", { type: "info" });
+  announce(summary);
+  if (!remaining) ws.imageBatch = null;
+  if (completed) {
+    invalidateHistory();
+    loadToolRecent(ws, { force: true });
+  }
+}
+
+async function run(ws, retryFile = null) {
   if (ws.submitting || ws.destroyed) return;
 
   const missing = missingRequirement(ws);
@@ -1228,24 +1476,34 @@ async function run(ws) {
 
   const { tool } = ws;
   ws.submitting = true;
+  ws.conversionElapsed = null;
+  ws.deletedDuringRun.clear();
   ws.cancelled = false;
   ws.abort = new AbortController();
-  const startedAt = performance.now();
+  const startedAt = ws.startedAt = performance.now();
 
   if (ws.els.dropzone) ws.els.dropzone.classList.add("is-disabled");
+  if (ws.pdfPages) ws.pdfPages.panel.inert = true;
   setRunBusy(ws, true);
   setGlobalProgress(true);
   setStatusLine(ws.els.status, tool.upload ? "正在上传文件…" : "正在处理…", "busy");
   renderBusy(ws, {
-    text: tool.upload ? "正在上传文件…" : "正在处理…",
+    text: tool.id === "convert" && (conversionTaskId || conversionStart)
+      ? "正在恢复转换任务…" : tool.upload ? "正在上传文件…" : "正在处理…",
     hint: "处理在本机完成，请保持页面打开。",
     progress: tool.custom === "transcribe" ? 0 : null,
   });
-  startElapsedTimer(ws, startedAt);
+  if (tool.id !== "convert") startElapsedTimer(ws, startedAt);
 
   try {
+    if (tool.upload?.sequential) {
+      await runImageQueue(ws, retryFile ? [retryFile] : ws.files.slice(), startedAt);
+      return;
+    }
     let data;
-    if (tool.custom === "transcribe") {
+    if (tool.id === "convert") {
+      data = await runConversion(ws);
+    } else if (tool.custom === "transcribe") {
       data = await runTranscribe(ws);
     } else if (tool.body === "json") {
       data = await api.postJSON(tool.endpoint, buildJsonPayload(ws), {
@@ -1256,7 +1514,7 @@ async function run(ws) {
     }
     if (ws.destroyed) return;
 
-    const elapsed = (performance.now() - startedAt) / 1000;
+    const elapsed = ws.conversionElapsed ?? (performance.now() - startedAt) / 1000;
     let remaining = 0;
     if (tool.id === "subtitle-convert" && Array.isArray(data.converted_indices)) {
       const converted = new Set(data.converted_indices);
@@ -1277,12 +1535,14 @@ async function run(ws) {
     if (ws.destroyed) return;
     const cancelled = error && error.name === "AbortError" && ws.cancelled;
     if (error && error.name === "AbortError" && !cancelled) return;
-    const elapsed = (performance.now() - startedAt) / 1000;
+    const elapsed = ws.conversionElapsed ?? (performance.now() - startedAt) / 1000;
     if (cancelled) {
-      renderCancelled(ws, elapsed);
-      setStatusLine(ws.els.status, "已取消等待，服务器可能仍在处理。", "error");
-      toast("已取消等待，服务器可能仍在处理。", { type: "info" });
-      announce("已取消等待");
+      const stopped = tool.id === "convert";
+      const message = stopped ? "转换已取消，未完成文件已清理。" : "已取消等待，服务器可能仍在处理。";
+      renderCancelled(ws, elapsed, { stopped });
+      setStatusLine(ws.els.status, message, "error");
+      toast(message, { type: "info" });
+      announce(message);
     } else {
       renderError(ws, error, elapsed);
       setStatusLine(ws.els.status, error.message || "处理失败", "error");
@@ -1291,12 +1551,15 @@ async function run(ws) {
   } finally {
     if (!ws.destroyed) {
       ws.submitting = false;
+      ws.deletedDuringRun.clear();
       ws.cancelled = false;
       ws.abort = null;
       setRunBusy(ws, false);
       setGlobalProgress(false);
       stopElapsedTimer(ws);
       if (ws.els.dropzone) ws.els.dropzone.classList.remove("is-disabled");
+      if (ws.pdfPages) ws.pdfPages.panel.inert = false;
+      if (tool.upload?.sequential) renderFileState(ws);
       syncRun(ws);
     }
   }
@@ -1428,7 +1691,7 @@ function buildResultFiles(files, { toolId, onDelete }) {
     const row = h("div", { class: "file-row" },
       h("span", { class: "file-row-icon", "aria-hidden": "true" },
         iconEl(iconForFile(file), 18)),
-      h("span", { class: "file-row-name", title: name }, name),
+      h("span", { class: "file-row-name", title: name }, file.batchSourceName || name),
       Number.isFinite(file.size_bytes)
         ? h("span", { class: "file-row-size" }, fmtBytes(file.size_bytes))
         : null,
@@ -1497,6 +1760,41 @@ function buildToolbar(ws, data) {
       "下载 SRT"));
   }
 
+  if (data.imageBatch && data.files?.length) {
+    const download = h("button", {
+      class: "btn btn-secondary btn-sm",
+      type: "button",
+      "data-image-archive": "",
+      disabled: ws.archivePending,
+      onClick: async () => {
+        if (ws.archivePending) return;
+        ws.archivePending = true;
+        download.disabled = true;
+        download.textContent = "正在打包…";
+        try {
+          const result = await api.archiveImageBatch(ws.tool.id, data.files);
+          const file = result.files[0];
+          const link = h("a", { href: file.url, download: file.name, hidden: true });
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          invalidateHistory();
+          if (!ws.destroyed) loadToolRecent(ws, { force: true });
+        } catch (error) {
+          toast(error.message || "打包失败，请重试。", { type: "error" });
+        } finally {
+          ws.archivePending = false;
+          const current = ws.els.resultBody.querySelector("[data-image-archive]");
+          if (current) {
+            current.disabled = false;
+            current.replaceChildren(iconEl("download", 14), "下载 ZIP");
+          }
+        }
+      },
+    }, iconEl("download", 14), ws.archivePending ? "正在打包…" : "下载 ZIP");
+    toolbar.appendChild(download);
+  }
+
   return toolbar.children.length ? toolbar : null;
 }
 
@@ -1557,6 +1855,11 @@ function buildFieldRows(fields) {
 function renderResult(ws, data, elapsed, { focus = true } = {}) {
   const body = ws.els.resultBody;
   if (!body) return;
+  if (removeDeletedFiles(data, ws.deletedDuringRun) && isEmptyFileResult(data)) {
+    resultMemory.delete(ws.tool.id);
+    renderEmptyResult(ws);
+    return;
+  }
   clear(body);
 
   const kind = data && data.kind ? data.kind : "file";
@@ -1575,7 +1878,7 @@ function renderResult(ws, data, elapsed, { focus = true } = {}) {
     )
   );
 
-  const preview = resolvePreview(data);
+  const preview = data.imageBatch ? null : resolvePreview(data);
   if (preview) card.appendChild(preview);
 
   const meta = Array.isArray(data.meta) && data.meta.length ? data.meta : synthMeta(data);
@@ -1607,14 +1910,7 @@ function renderResult(ws, data, elapsed, { focus = true } = {}) {
       return;
     }
     if (ws.destroyed) return;
-    const list = Array.isArray(data.files) ? data.files : [];
-    const index = list.indexOf(file);
-    if (index > -1) list.splice(index, 1);
-    data.files = list;
-    const deletedUrl = file.inline_url || file.url || "";
-    if (data.preview && deletedUrl && data.preview.url === deletedUrl) data.preview = null;
     refreshHistoryDrawer();
-    renderResult(ws, data, elapsed, { focus: false });
     toast("已删除文件：" + name, { type: "ok" });
   }
 
@@ -1734,7 +2030,7 @@ function renderError(ws, error, elapsed) {
   });
 }
 
-function renderCancelled(ws, elapsed) {
+function renderCancelled(ws, elapsed, { stopped = false } = {}) {
   const body = ws.els.resultBody;
   if (!body) return;
   clear(body);
@@ -1742,11 +2038,12 @@ function renderCancelled(ws, elapsed) {
     { class: "result-card is-cancelled", tabindex: "-1", role: "status" },
     h("div", { class: "result-head" },
       h("span", { class: "result-badge is-cancelled" }, "已取消"),
-      h("span", { class: "result-title" }, "已取消等待"),
+      h("span", { class: "result-title" }, stopped ? "转换已取消" : "已取消等待"),
       h("span", { class: "result-time" }, fmtSeconds(elapsed))
     ),
     h("p", { class: "result-cancelled" },
-      "已停止等待，服务器可能仍在后台处理本次请求。输入与文件已保留，可以直接重试。"),
+      stopped ? "未完成文件已清理，可以重新提交。" :
+        "已停止等待，服务器可能仍在后台处理本次请求。输入与文件已保留，可以直接重试。"),
     h("div", { class: "result-actions" },
       h("button",
         {
@@ -1767,6 +2064,7 @@ function renderCancelled(ws, elapsed) {
 function resetForAnotherRun(ws) {
   if (ws.submitting) return;
   ws.files = [];
+  ws.imageBatch = null;
   ws.extra = {};
   ws.extraSlots.forEach((slot) => {
     slot.input.value = "";
@@ -1849,7 +2147,20 @@ async function loadModelOptions(ws) {
     if (ws.destroyed || !select.isConnected) return;
     const models = Array.isArray(data && data.models) ? data.models : [];
     const current = data && data.current ? data.current : "";
+    ws.whisperUnavailable = data?.package_available === false;
     select.replaceChildren();
+    if (ws.whisperUnavailable) {
+      select.appendChild(h("option", { value: "" }, "缺少 Whisper 运行库"));
+      ws.els.modelDetails.hidden = false;
+      ws.els.modelDetails.textContent = "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。";
+      syncRun(ws);
+      return;
+    }
+    if (data?.cache_directory) {
+      ws.els.modelDetails.hidden = false;
+      const free = Number.isFinite(data.free_bytes) ? "，可用空间 " + fmtBytes(data.free_bytes) : "";
+      ws.els.modelDetails.textContent = "模型目录 " + data.cache_directory + free + "。";
+    }
     select.appendChild(h("option", { value: "" },
       current ? "自动（当前 " + current + "）" : "自动（首次转写时加载）"));
     models.forEach((model) => {
@@ -1878,7 +2189,17 @@ async function loadModelOptions(ws) {
 }
 
 function cleanupWorkspace(ws) {
+  if (ws.tool.upload?.sequential && ws.files.length) {
+    imageQueueMemory.set(ws.tool.id, { files: ws.files, batch: ws.imageBatch, paused: ws.submitting });
+    const files = ws.imageBatch?.files;
+    if (ws.submitting && files?.length) {
+      const data = { kind: "files", files, imageBatch: true };
+      removeDeletedFiles(data, ws.deletedDuringRun);
+      if (files.length) rememberResult(ws, data, (performance.now() - ws.startedAt) / 1000);
+    }
+  }
   ws.destroyed = true;
+  if (activeWorkspace === ws) activeWorkspace = null;
   if (ws.abort) {
     try { ws.abort.abort(); } catch { /* noop */ }
     ws.abort = null;

@@ -6,6 +6,7 @@ import codecs
 import csv
 import io
 import json
+import math
 
 from flask import Blueprint, request
 
@@ -165,6 +166,54 @@ def convert_encoding():
 
 # ── CSV → JSON ─────────────────────────────────────────────
 
+_CSV_DELIMITERS = {"comma": ",", "semicolon": ";", "tab": "\t", "pipe": "|"}
+
+
+def _csv_options() -> tuple[str, bool]:
+    delimiter = _CSV_DELIMITERS.get(request.form.get("delimiter", "comma"))
+    values = request.form.get("values", "text")
+    if delimiter is None or values not in ("text", "json"):
+        raise ToolError("请选择支持的 CSV 分隔符和单元格格式。", "invalid_csv_options", 400)
+    return delimiter, values == "json"
+
+
+def _reject_json_constant(token):
+    raise ValueError(token)
+
+
+def _finite_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(token)
+    return value
+
+
+def _parse_json_value(text):
+    return json.loads(text, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
+
+
+def _typed_csv_row(row: dict, extra_column: str, line: int) -> dict:
+    result = {}
+    for name, value in row.items():
+        try:
+            if name == extra_column:
+                result[name] = [None if cell == "" else _parse_json_value(cell) for cell in value]
+            elif value not in (None, ""):
+                result[name] = _parse_json_value(value)
+        except (ValueError, RecursionError) as exc:
+            raise ToolError(
+                f"CSV 第 {line} 行的「{name}」列包含无效 JSON 值。",
+                "invalid_csv_cell",
+                400,
+            ) from exc
+    return result
+
+
+def _csv_cell(value, typed: bool):
+    if typed or isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return value
+
 
 @bp.post("/api/text/csv-to-json")
 @tool_route
@@ -172,9 +221,10 @@ def csv_to_json():
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         raise ToolError("请选择要转换的 CSV 文件。", "missing_file", 400)
+    delimiter, typed = _csv_options()
     text, encoding = read_text_file(upload, "CSV 文件")
     try:
-        reader = csv.DictReader(io.StringIO(text))
+        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
         columns = list(reader.fieldnames or [])
         # Reserve original headers so a generated name cannot overwrite a real column.
         reserved = set(columns)
@@ -199,10 +249,10 @@ def csv_to_json():
             extra_column = f"_extra_columns_{suffix}"
             suffix += 1
         reader.restkey = extra_column
-        rows = [dict(row) for row in reader]
-    except Exception as exc:  # noqa: BLE001
+        rows = [_typed_csv_row(row, extra_column, reader.line_num) if typed else row for row in reader]
+    except csv.Error as exc:
         raise ToolError(
-            f"无法解析该 CSV：{exc}。请确认文件是逗号分隔的表格后重试。",
+            f"无法解析该 CSV：{exc}。请核对分隔符和文件内容后重试。",
             "invalid_csv",
             400,
         )
@@ -256,9 +306,13 @@ def json_to_csv():
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         raise ToolError("请选择要转换的 JSON 文件。", "missing_file", 400)
+    delimiter, typed = _csv_options()
+    encoding = request.form.get("encoding", "utf-8")
+    if encoding not in ("utf-8", "utf-8-sig"):
+        raise ToolError("CSV 输出编码请选择 UTF-8 或 UTF-8 BOM。", "invalid_csv_options", 400)
     text, _encoding = read_text_file(upload, "JSON 文件")
     try:
-        parsed = json.loads(text)
+        parsed = _parse_json_value(text)
     except json.JSONDecodeError as exc:
         raise ToolError(
             f"JSON 解析失败（第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}。"
@@ -266,6 +320,8 @@ def json_to_csv():
             "invalid_json",
             400,
         )
+    except (ValueError, RecursionError) as exc:
+        raise ToolError("JSON 包含无法导出的数值或嵌套结构。", "invalid_json", 400) from exc
     if isinstance(parsed, dict):
         parsed = [parsed]
     if not isinstance(parsed, list) or not parsed:
@@ -281,19 +337,20 @@ def json_to_csv():
             400,
         )
 
-    fieldnames: list[str] = []
-    for row in parsed:
-        for key in row:
-            if key not in fieldnames:
-                fieldnames.append(str(key))
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames, extrasaction="ignore")
+    fieldnames = list(dict.fromkeys(key for row in parsed for key in row))
+    if not fieldnames:
+        raise ToolError("JSON 对象没有可用的列名。", "empty_csv_columns", 400)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, delimiter=delimiter)
     writer.writeheader()
-    writer.writerows(parsed)
+    try:
+        writer.writerows({name: _csv_cell(value, typed) for name, value in row.items()} for row in parsed)
+    except (ValueError, RecursionError, csv.Error) as exc:
+        raise ToolError("JSON 包含无法导出的单元格值，请检查文件内容。", "invalid_json", 400) from exc
 
     out_name = f"{safe_stem(upload.filename)}_csv_{make_id()}.csv"
     out_path = storage.pending_output_path("documents", out_name)
-    out_path.write_text(buffer.getvalue(), encoding="utf-8")
+    out_path.write_text(buffer.getvalue(), encoding=encoding, newline="")
 
     entry = storage.publish_output("documents", out_path)
     meta = [

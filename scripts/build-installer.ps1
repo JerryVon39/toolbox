@@ -30,6 +30,7 @@ if (-not $Version) {
     if ($configText -match 'VERSION\s*=\s*"([0-9][0-9.]*)"') { $Version = $Matches[1] } else { Fail "无法读取版本号" }
 }
 
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "版本号必须为三段数字，例如 2.3.0" }
 $outputDirectory = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
 $outputDirectory = [IO.Path]::GetFullPath($outputDirectory)
 $stage = Join-Path $outputDirectory "Toolbox-Portable-$Version-x64"

@@ -12,6 +12,7 @@
 param(
     [string]$Base = "",
     [int]$Port = 5099,
+    [string]$Python = $(if ($env:VIRTUAL_ENV) { Join-Path $env:VIRTUAL_ENV 'Scripts\python.exe' } else { 'py' }),
     [switch]$SkipFixtures,
     [switch]$SkipUnit,
     [switch]$SkipUi
@@ -38,7 +39,7 @@ $uiExit = 0
 if (-not $SkipFixtures) {
     Write-Host ""
     Write-Host "=== [1/4] 生成测试夹具 ===" -ForegroundColor Yellow
-    py tests/make_fixtures.py
+    & $Python tests/make_fixtures.py
     $fixturesExit = $LASTEXITCODE
 }
 else {
@@ -48,26 +49,24 @@ else {
 
 Write-Host ""
 Write-Host "=== [2/4] 静态检查与单元测试 ===" -ForegroundColor Yellow
-py -m compileall -q toolbox app.py launcher.py
+& $Python -m compileall -q toolbox app.py launcher.py
 $staticExit = $LASTEXITCODE
 if ($staticExit -ne 0) { Write-Host "[FAIL] Python 编译检查失败" -ForegroundColor Red }
 
-foreach ($js in @('static/js/main.js', 'static/js/workspace.js', 'static/js/registry.js')) {
-    if (Test-Path $js) {
-        # ES Module 用 stdin + --input-type=module 做语法检查
-        $tmp = Get-Content -Raw -Encoding UTF8 $js
-        $tmp | node --input-type=module --check
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "[FAIL] JS 语法检查失败：$js" -ForegroundColor Red
-            $staticExit = 1
-        }
+foreach ($js in Get-ChildItem -Path 'static/js' -Filter '*.js' -File) {
+    # ES Module 用 stdin + --input-type=module 做语法检查
+    $tmp = Get-Content -Raw -Encoding UTF8 -LiteralPath $js.FullName
+    $tmp | node --input-type=module --check
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] JS 语法检查失败：$($js.Name)" -ForegroundColor Red
+        $staticExit = 1
     }
 }
 
 if (-not $SkipUnit) {
     if (Test-Path 'tests/test_unit_hardening.py') {
         Write-Host "--- 单元测试：tests/test_unit_hardening.py" -ForegroundColor DarkGray
-        py tests/test_unit_hardening.py
+        & $Python tests/test_unit_hardening.py
         $unitExit = $LASTEXITCODE
     }
     else {
@@ -78,10 +77,10 @@ if (-not $SkipUnit) {
 Write-Host ""
 Write-Host "=== [3/4] API 冒烟 ===" -ForegroundColor Yellow
 if ($Base -ne "") {
-    py tests/test_api.py --base $Base
+    & $Python tests/test_api.py --base $Base
 }
 else {
-    py tests/test_api.py --port $Port
+    & $Python tests/test_api.py --port $Port
 }
 $apiExit = $LASTEXITCODE
 
@@ -95,10 +94,10 @@ else {
     Write-Host ""
     Write-Host "=== [4/4] UI 巡检（Playwright chromium headless） ===" -ForegroundColor Yellow
     if ($Base -ne "") {
-        py tests/ui_check.py --base $Base
+        & $Python tests/ui_check.py --base $Base
     }
     else {
-        py tests/ui_check.py --port $Port
+        & $Python tests/ui_check.py --port $Port
     }
     $uiExit = $LASTEXITCODE
 }

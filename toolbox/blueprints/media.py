@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import shutil
 import zipfile
 
 from flask import Blueprint, request
+from werkzeug.datastructures import FileStorage
 
 from .. import capabilities, config, storage, subtitles
 from ..helpers import (
@@ -393,7 +393,7 @@ def subtitle_convert():
         (index, item) for index, item in enumerate(request.files.getlist("file")) if item.filename
     ]
     if not uploads:
-        raise ToolError("请至少选择一个 ASS 或 SSA 字幕文件。", "missing_file", 400)
+        raise ToolError("请至少选择一个 ASS、SSA 或 SRT 字幕文件。", "missing_file", 400)
     if len(uploads) > config.SUBTITLE_BATCH_LIMIT:
         raise ToolError(
             f"一次最多转换 {config.SUBTITLE_BATCH_LIMIT} 个字幕文件，请分批处理。",
@@ -403,6 +403,7 @@ def subtitle_convert():
     encoding = (request.form.get("encoding") or "auto").strip().lower()
     if encoding not in subtitles.ENCODINGS:
         raise ToolError("请选择支持的字幕编码。", "invalid_encoding", 400)
+    font_size = parse_int(request.form.get("font_size"), "ASS 字号", default=48, minimum=16, maximum=120)
 
     files = []
     converted_indices = []
@@ -412,11 +413,17 @@ def subtitle_convert():
     try:
         for index, upload in uploads:
             name = upload.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            extension = safe_ext(name, "")
             try:
-                if safe_ext(name, "") not in ("ass", "ssa"):
-                    raise ToolError("请选择 .ass 或 .ssa 字幕。", "unsupported_format", 400)
+                if extension not in subtitles.SUPPORTED_FORMATS:
+                    raise ToolError("请选择 .ass、.ssa 或 .srt 字幕。", "unsupported_format", 400)
                 raw = read_upload_bytes(upload, limit=config.SUBTITLE_FILE_LIMIT)
-                result = subtitles.convert_ass(raw, encoding)
+                if extension == "srt":
+                    result = subtitles.convert_srt(raw, encoding, font_size)
+                    output_format = "ass"
+                else:
+                    result = subtitles.convert_ass(raw, encoding)
+                    output_format = "srt"
             except ToolError as exc:
                 if exc.status >= 500:
                     raise
@@ -424,10 +431,10 @@ def subtitle_convert():
                 warnings.append(f"「{name}」{exc.message}")
                 continue
 
-            out_name = f"{safe_stem(name, 'subtitle')}_{make_id()}.srt"
+            out_name = f"{safe_stem(name, 'subtitle')}_{make_id()}.{output_format}"
             path = storage.pending_output_path("media", out_name)
             output_paths.append(path)
-            path.write_text(result.srt, encoding="utf-8-sig", newline="")
+            path.write_text(result.text, encoding="utf-8-sig", newline="")
             file = storage.publish_output("media", path)
             output_paths.append(storage.output_path("media", out_name))
             file["source_name"] = name
@@ -479,48 +486,53 @@ def burn_subtitles():
     if has_upload and has_reference:
         raise ToolError("请选择一个字幕来源。", "invalid_subtitle_source", 400)
     if not has_upload and not has_reference:
-        raise ToolError("请选择要烧录的 SRT 字幕文件。", "missing_file", 400)
+        raise ToolError("请选择要烧录的 SRT、ASS 或 SSA 字幕。", "missing_file", 400)
 
     subtitle_name = upload.filename if has_upload else stored_name
-    if safe_ext(subtitle_name, "") != "srt":
-        raise ToolError("字幕文件必须是 .srt 格式，请重新选择。", "unsupported_format", 400)
+    extension = safe_ext(subtitle_name, "")
+    if extension not in subtitles.SUPPORTED_FORMATS:
+        raise ToolError("请选择 .srt、.ass 或 .ssa 字幕。", "unsupported_format", 400)
+    offset = parse_int(request.form.get("offset_ms"), "字幕偏移", default=0, minimum=-86_400_000, maximum=86_400_000)
     stored_path = None
     if has_reference:
         if stored_category not in {"media", "transcriptions"}:
-            raise ToolError("请选择工具箱生成的 SRT 字幕文件。", "invalid_subtitle_source", 400)
+            raise ToolError("请选择工具箱生成的字幕文件。", "invalid_subtitle_source", 400)
         stored_path = storage.resolve_output_file(stored_category, stored_name)
-        if stored_path.suffix.lower() != ".srt":
-            raise ToolError("字幕文件必须是 .srt 格式，请重新选择。", "unsupported_format", 400)
+        if stored_path.suffix.lower() != "." + extension:
+            raise ToolError("请选择 .srt、.ass 或 .ssa 字幕。", "unsupported_format", 400)
         if not stored_path.is_file():
             raise ToolError("选中的字幕已不存在，请重新选择字幕。", "file_not_found", 404)
     _require_ffmpeg()
 
     video_path = out_path = None
     # Copy to private working storage with a filter-safe ASCII filename.
-    srt_path = storage.temporary_upload_path(f"subtitle_{make_id()}.srt")
+    subtitle_path = storage.temporary_upload_path(f"subtitle_{make_id()}.{extension}")
     try:
         if stored_path is None:
-            upload.save(str(srt_path))
+            raw = read_upload_bytes(upload, "字幕文件")
         else:
             try:
-                shutil.copyfile(stored_path, srt_path)
+                with stored_path.open("rb") as source:
+                    raw = read_upload_bytes(FileStorage(source), "字幕文件")
             except FileNotFoundError as exc:
                 raise ToolError("选中的字幕已不存在，请重新选择字幕。", "file_not_found", 404) from exc
+        subtitle_path.write_text(subtitles.prepare_burn_subtitles(raw, extension, offset), encoding="utf-8-sig", newline="")
         video_path = storage.save_upload(video, safe_ext(video.filename, "mp4"))
         out_name = f"{safe_stem(video.filename)}_subtitled_{make_id()}.mp4"
         out_path = storage.pending_output_path("media", out_name)
 
         cmd = [
-            "ffmpeg", "-y", "-i", str(video_path.resolve()), "-vf", f"subtitles={srt_path.name}",
+            "ffmpeg", "-y", "-i", str(video_path.resolve()),
+            "-map", "0:V:0", "-map", "0:a?", "-vf", f"subtitles={subtitle_path.name}",
             "-c:v", "libx264", "-preset", "fast", "-crf", "23",
             "-c:a", "aac", "-b:a", "192k", str(out_path.resolve()),
         ]
-        result = run(cmd, timeout=config.TIMEOUT_FFMPEG, cwd=str(srt_path.parent))
+        result = run(cmd, timeout=config.TIMEOUT_FFMPEG, cwd=str(subtitle_path.parent))
         ensure_success(result, "字幕烧录")
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
             raise ToolError(
-                "字幕烧录没有生成有效输出，请确认视频可播放、SRT 时间轴正确后重试。",
+                "字幕烧录没有生成有效输出，请确认视频可播放、字幕时间轴正确后重试。",
                 "output_missing",
                 500,
             )
@@ -530,6 +542,8 @@ def burn_subtitles():
             {"label": "字幕", "value": clean_basename(subtitle_name)},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
         ]
+        if offset:
+            meta.append({"label": "字幕偏移", "value": f"{offset:+d} ms"})
         data = storage.result_data(
             "file", files=[entry], meta=meta, preview=storage.preview_for_file(entry)
         )
@@ -541,4 +555,4 @@ def burn_subtitles():
         storage.cleanup_paths(out_path)
         raise
     finally:
-        storage.remove_quietly(video_path, srt_path)
+        storage.remove_quietly(video_path, subtitle_path)

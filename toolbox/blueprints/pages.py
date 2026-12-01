@@ -73,7 +73,19 @@ def history_list():
         limit = 30
     history = storage.history_store.list(limit)
     for item in history["items"]:
-        if item.get("tool") != "subtitle-convert" or not isinstance(item.get("files"), list):
+        files = item.get("files")
+        if not isinstance(files, list):
+            continue
+        for file in files:
+            if not isinstance(file, dict) or not file.get("category") or not file.get("name"):
+                continue
+            try:
+                path = storage.resolve_output_file(file.get("category", ""), file.get("name", ""))
+                if not path.is_file():
+                    file["available"] = False
+            except (ToolError, OSError):
+                file["available"] = False
+        if item.get("tool") != "subtitle-convert":
             continue
         converted = [
             file for file in item["files"]
@@ -157,8 +169,9 @@ def files(category: str, name: str):
     download = str(request.args.get("download", "")).lower() in ("1", "true", "yes", "on")
     suggested = request.args.get("download_name", "")
     download_name = None
-    if download and category == "media" and Path(name).suffix.lower() == ".srt":
-        if subtitles.valid_srt_name(suggested):
+    extension = Path(name).suffix.lower().lstrip(".")
+    if download and category == "media" and extension in {"srt", "ass"}:
+        if subtitles.valid_download_name(suggested, extension):
             download_name = suggested
     return storage.file_response(category, name, download=download, download_name=download_name)
 

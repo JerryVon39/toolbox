@@ -73,6 +73,7 @@ TOOL_NAMES = {
     "ocr": "图片转文字",
     "pdf-merge": "PDF 合并",
     "pdf-split": "PDF 拆分",
+    "pdf-pages": "PDF 页面管理",
     "pdf-extract": "提取文本",
     "pdf-compress": "PDF 压缩",
     "image-convert": "图片格式转换",
@@ -566,6 +567,8 @@ def check_models(ctx: Ctx):
 
 
 def check_model_switch(ctx: Ctx):
+    if _engine_status(ctx, "whisper").get("available") is False:
+        raise H.SkipTest("当前环境缺少 Whisper 运行库")
     models = ctx.models.get("models") or []
     base = next((m for m in models if m.get("name") == "base"), None)
     if not base:
@@ -680,6 +683,41 @@ def check_convert(ctx: Ctx):
         raise AssertionError("mp3 输出 mime 应为 audio/mpeg，实际 %r" % first["mime"])
 
 
+def check_conversion_job(ctx: Ctx):
+    route = "/api/ffmpeg/convert/jobs"
+    response = ctx.post(
+        route, fields=tool_fields("convert", format="mkv"),
+        files=[H.file_part("file", fixture("sample.mp4"))],
+    )
+    assert response.status == 202, H.resp_detail(response)
+    task_id = response.json()["data"]["task_id"]
+    path = f"{route}/{task_id}"
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        task = jdata(ctx.get(path), "转换任务")
+        if task["status"] in ("done", "cancelled", "error"):
+            break
+        time.sleep(0.15)
+    assert task["status"] == "done" and task["progress"] == 1, task
+    _, output = expect_file_result(ctx, "后台视频转码", task["result"], category="conversions")
+    assert output.body.startswith(b"\x1a\x45\xdf\xa3")
+    assert jdata(ctx.delete(path), "完成后请求取消")["status"] == "done"
+    assert jdata(ctx.get(path), "再次查询已完成的任务")["result"] == task["result"]
+    assert jerr(ctx.get(f"/api/transcribe/{task_id}"), "转换与转写任务隔离", allowed=(404,))["code"] == "task_not_found"
+
+
+def _assert_audio_frequency(ffmpeg: str, path: Path, index: int, expected: int):
+    pcm = subprocess.run([
+        ffmpeg, "-v", "error", "-i", str(path), "-map", f"0:a:{index}",
+        "-ss", "0.15", "-t", "0.4", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+    ], check=True, capture_output=True, timeout=10)
+    samples = [sample for (sample,) in struct.iter_unpack("<h", pcm.stdout)]
+    assert len(samples) >= 2500, (path.name, index)
+    crossings = sum(left < 0 <= right for left, right in zip(samples, samples[1:]))
+    frequency = crossings * 8000 / (len(samples) - 1)
+    assert abs(frequency - expected) < 20, (path.name, index, frequency)
+
+
 def check_convert_multi_audio(ctx: Ctx):
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
@@ -687,14 +725,18 @@ def check_convert_multi_audio(ctx: Ctx):
         raise H.SkipTest("测试环境缺少 ffmpeg 或 ffprobe")
     with tempfile.TemporaryDirectory(prefix="toolbox-qa-multi-audio-") as tmp:
         root = Path(tmp)
-        (root / "sub.srt").write_text(
-            "1\n00:00:00,000 --> 00:00:00,800\nDual audio caption\n", encoding="utf-8",
-        )
+        for index in (1, 2):
+            (root / f"sub{index}.srt").write_text(
+                f"1\n00:00:00,000 --> 00:00:00,800\nCaption track {index}\n", encoding="utf-8",
+            )
         subprocess.run([
             ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=96x64:d=1",
             "-f", "lavfi", "-i", "sine=f=440:d=1", "-f", "lavfi", "-i", "sine=f=660:d=1",
-            "-i", "sub.srt", "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s",
+            "-i", "sub1.srt", "-i", "sub2.srt",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-map", "4:s",
             "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=jpn",
+            "-disposition:s:0", "0", "-disposition:s:1", "default",
             "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt", "source.mkv",
         ], cwd=root, check=True, capture_output=True, timeout=30)
 
@@ -708,27 +750,29 @@ def check_convert_multi_audio(ctx: Ctx):
             converted = root / f"converted.{target}"
             converted.write_bytes(inline.body)
             probe = subprocess.run([
-                ffprobe, "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language",
+                ffprobe, "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language:stream_disposition=default",
                 "-of", "json", str(converted),
             ], check=True, capture_output=True, timeout=10)
             streams = json.loads(probe.stdout)["streams"]
             audio = [stream for stream in streams if stream["codec_type"] == "audio"]
             assert len(audio) == 2, (target, streams)
             assert any(stream["codec_type"] == "video" for stream in streams), target
-            if target in {"mkv", "webm"}:
-                assert any(stream["codec_type"] == "subtitle" for stream in streams), target
+            subtitles = [stream for stream in streams if stream["codec_type"] == "subtitle"]
+            if target in {"mkv", "mp4", "mov", "webm"}:
+                assert [stream["tags"]["language"] for stream in subtitles] == ["eng", "jpn"], target
+                assert [stream["disposition"]["default"] for stream in subtitles] == [0, 1], target
+                for index in range(2):
+                    content = subprocess.check_output([
+                        ffmpeg, "-v", "error", "-i", str(converted), "-map", f"0:s:{index}",
+                        "-c:s", "srt", "-f", "srt", "pipe:1",
+                    ], timeout=10)
+                    assert f"Caption track {index + 1}".encode() in content, (target, index)
+            else:
+                assert not subtitles and any("2 条" in warning for warning in data["warnings"]), target
             if target in {"mkv", "mp4"}:
                 assert [stream["tags"]["language"] for stream in audio] == ["eng", "jpn"], target
             for index, expected_frequency in enumerate((440, 660)):
-                pcm = subprocess.run([
-                    ffmpeg, "-v", "error", "-i", str(converted), "-map", f"0:a:{index}",
-                    "-ss", "0.15", "-t", "0.4", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
-                ], check=True, capture_output=True, timeout=10)
-                samples = [sample for (sample,) in struct.iter_unpack("<h", pcm.stdout)]
-                assert len(samples) >= 2500, (target, index)
-                crossings = sum(left < 0 <= right for left, right in zip(samples, samples[1:]))
-                frequency = crossings * 8000 / (len(samples) - 1)
-                assert abs(frequency - expected_frequency) < 20, (target, index, frequency)
+                _assert_audio_frequency(ffmpeg, converted, index, expected_frequency)
 
 
 def check_image_convert(ctx: Ctx):
@@ -822,6 +866,35 @@ def check_resize_apng_and_animated_webp(ctx: Ctx):
                     assert frame.getpixel((8, 6)) == color, (suffix, index)
                     assert frame.getpixel((15 if index == 0 else 0, 6))[3] == 0, (suffix, index)
 
+        files = [("file", f"animated.{suffix}", source.getvalue(), f"image/{suffix}")]
+        targets = ("png",) if poster else ("png", "gif", "webp")
+        for target in targets:
+            response = ctx.post(
+                "/api/image/convert", fields=tool_fields("image-convert", format=target), files=files,
+            )
+            label = f"{suffix} 动图转 {target}"
+            _, inline = expect_file_result(ctx, label, jdata(response, label), preview="image")
+            with Image.open(io.BytesIO(inline.body)) as output:
+                assert output.size == (32, 24) and output.format == target.upper(), label
+                assert output.n_frames == 2 + poster, label
+                assert output.info["loop"] == (2 if target == "gif" else 3), label
+                assert bool(output.info.get("default_image")) == poster, label
+                if poster:
+                    assert output.convert("RGBA").getpixel((16, 12)) == (0, 255, 0, 255), label
+                for index, duration in enumerate((120, 230)):
+                    output.seek(index + poster)
+                    with output.convert("RGBA") as frame:
+                        assert output.info["duration"] == duration, (label, index)
+                        rgba = frame.getpixel((16, 12))
+                        assert rgba[index * 2] > 220 and rgba[2 - index * 2] < 30, (label, index, rgba)
+                        assert frame.getpixel((31 if index == 0 else 0, 12))[3] == 0, (label, index)
+        target = "webp" if poster else "jpg"
+        response = ctx.post(
+            "/api/image/convert", fields=tool_fields("image-convert", format=target), files=files,
+        )
+        expected_error = "animation_cover_requires_png" if poster else "animation_format_required"
+        assert jerr(response, f"拒绝丢失 {suffix} 动画内容")["code"] == expected_error
+
 
 def check_image_alpha_to_jpeg(ctx: Ctx):
     resp = ctx.post(
@@ -863,6 +936,83 @@ def check_image_resize(ctx: Ctx):
     first = files[0]
     if not first["name"].lower().endswith(".png"):
         raise AssertionError("缩放输出应保持 png，实际 %r" % first["name"])
+
+
+def check_image_batch_archive(ctx: Ctx):
+    originals = []
+    outputs = []
+    for name in ("alpha.png", "sample.png"):
+        response = ctx.post(
+            "/api/image/resize", fields=tool_fields("image-resize", percent="50"),
+            files=[H.file_part("file", fixture(name))],
+        )
+        entries, inline = expect_file_result(ctx, "批量图片", jdata(response, "批量图片"))
+        outputs.append({"name": entries[0]["name"], "source_name": "同名.png"})
+        originals.append(inline.body)
+
+    body = {"tool": "image-resize", "files": outputs}
+    response = ctx.post_json("/api/image/batch-archive", body)
+    data = jdata(response, "图片 ZIP")
+    entries, inline = expect_file_result(ctx, "图片 ZIP", data, category="documents")
+    assert entries[0]["name"].endswith(".zip")
+    with zipfile.ZipFile(io.BytesIO(inline.body)) as archive:
+        assert archive.namelist() == ["同名.png", "同名 (2).png"]
+        assert [archive.read(name) for name in archive.namelist()] == originals
+
+    missing = ctx.post_json("/api/image/batch-archive", {**body, "files": [{"name": "missing.png"}]})
+    assert jerr(missing, "图片已被清理", allowed=(404,))["code"] == "archive_file_missing"
+    wrong_type = ctx.post_json("/api/image/batch-archive", {**body, "files": [{"name": entries[0]["name"]}]})
+    assert jerr(wrong_type, "只打包图片", allowed=(400,))["code"] == "invalid_archive_type"
+
+
+def check_image_orientation_and_tiff(ctx: Ctx):
+    from PIL import Image
+    from pypdf import PdfReader
+
+    jpeg = io.BytesIO()
+    tiff = io.BytesIO()
+    with Image.new("RGB", (40, 20), "red") as first, Image.new("RGB", (28, 16), "blue") as second:
+        first.paste("white", (0, 0, 20, 20))
+        exif = first.getexif()
+        exif[274] = 6
+        first.save(jpeg, format="JPEG", exif=exif)
+        del exif[274]
+        first.save(tiff, format="TIFF", save_all=True, append_images=[second])
+    photo = ("file", "phone.jpg", jpeg.getvalue(), "image/jpeg")
+    scan = ("file", "scan.tiff", tiff.getvalue(), "image/tiff")
+
+    for tool, endpoint, options, expected_size in (
+        ("image-convert", "convert", {"format": "png"}, (20, 40)),
+        ("image-resize", "resize", {"percent": "50"}, (10, 20)),
+    ):
+        response = ctx.post(f"/api/image/{endpoint}", fields=tool_fields(tool, **options), files=[photo])
+        _, output = expect_file_result(ctx, tool, jdata(response, tool))
+        with pil_open(output.body, tool) as image:
+            assert image.size == expected_size and image.getexif().get(274, 1) == 1
+            assert image.getpixel((image.width // 2, 2))[1] > 220
+            assert image.getpixel((image.width // 2, image.height - 3))[1] < 40
+
+    for tool, endpoint, options, sizes in (
+        ("image-convert", "convert", {"format": "tiff"}, [(40, 20), (28, 16)]),
+        ("image-resize", "resize", {"percent": "50"}, [(20, 10), (14, 8)]),
+    ):
+        response = ctx.post(f"/api/image/{endpoint}", fields=tool_fields(tool, **options), files=[scan])
+        _, output = expect_file_result(ctx, tool, jdata(response, tool))
+        with pil_open(output.body, tool) as image:
+            assert image.n_frames == 2
+            for index, size in enumerate(sizes):
+                image.seek(index)
+                assert image.size == size and image.getpixel((size[0] - 2, 2))[index * 2] == 255
+
+    response = ctx.post("/api/image/convert", fields=tool_fields("image-convert", format="png"), files=[scan])
+    assert jerr(response, "拒绝舍弃 TIFF 页面")["code"] == "multipage_tiff_requires_tiff"
+    response = ctx.post("/api/image/to-pdf", fields=tool_fields("image-to-pdf"), files=[scan, photo])
+    _, output = expect_file_result(ctx, "图片转 PDF", jdata(response, "图片转 PDF"))
+    reader = PdfReader(io.BytesIO(output.body))
+    assert len(reader.pages) == 3
+    images = [page.images[0].image for page in reader.pages]
+    assert [image.size for image in images] == [(40, 20), (28, 16), (20, 40)]
+    assert images[1].getpixel((5, 5))[2] > 230
 
 
 def check_image_to_pdf(ctx: Ctx):
@@ -970,6 +1120,118 @@ def check_pdf_merge(ctx: Ctx):
     pages_value = meta_value(data, "pdf-merge", "页数")
     if digits_of(pages_value) != 4:
         raise AssertionError("合并后页数应为 4（1+3），meta 实际 %r" % pages_value)
+
+
+def check_pdf_document_structure(ctx: Ctx):
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.annotations import Link
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, RectangleObject, TextStringObject
+
+    def make_pdf(label):
+        writer = PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(width=150, height=200)
+        writer.add_outline_item(label, 2)
+        link = writer.add_annotation(1, Link(rect=(10, 10, 30, 30), target_page_index=2))
+        link["/Dest"][0] = writer.pages[2].indirect_reference
+        widget = writer.add_annotation(1, DictionaryObject({
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Tx"),
+            NameObject("/T"): TextStringObject("Name"),
+            NameObject("/V"): TextStringObject(label),
+            NameObject("/Rect"): RectangleObject((40, 40, 90, 60)),
+        }))
+        writer.root_object[NameObject("/AcroForm")] = DictionaryObject({
+            NameObject("/Fields"): ArrayObject([widget.indirect_reference]),
+        })
+        writer.add_attachment("notes.txt", label.encode())
+        stream = io.BytesIO()
+        writer.write(stream)
+        return stream.getvalue()
+
+    def assert_page_link(reader, source, target):
+        links = [annotation.get_object() for annotation in reader.pages[source]["/Annots"]
+                 if annotation.get_object()["/Subtype"] == "/Link"]
+        assert len(links) == 1
+        assert links[0]["/Dest"][0] == reader.pages[target].indirect_reference
+
+    first = make_pdf("Alpha")
+    response = ctx.post("/api/pdf/merge", fields=tool_fields("pdf-merge"), files=[
+        ("files", "alpha.pdf", first, "application/pdf"),
+        ("files", "beta.pdf", make_pdf("Beta"), "application/pdf"),
+    ])
+    _, output = expect_file_result(ctx, "合并 PDF 结构", jdata(response, "合并 PDF 结构"))
+    result = PdfReader(io.BytesIO(output.body))
+    assert [(item.title, result.get_destination_page_number(item)) for item in result.outline] == [
+        ("Alpha", 2), ("Beta", 5),
+    ]
+    assert result.attachments["notes.txt"] == [b"Alpha"]
+    assert result.attachments["notes (2).txt"] == [b"Beta"]
+    fields = result.get_fields()
+    assert fields["document_1_Name"]["/V"] == "Alpha" and fields["document_2_Name"]["/V"] == "Beta"
+    assert_page_link(result, 1, 2)
+    assert_page_link(result, 4, 5)
+
+    for pages, target in (("2-3", 1), ("1-3", 2)):
+        response = ctx.post(
+            "/api/pdf/split", fields=tool_fields("pdf-split", mode="range", pages=pages),
+            files=[("file", "alpha.pdf", first, "application/pdf")],
+        )
+        data = jdata(response, "拆分 PDF 结构")
+        _, output = expect_file_result(ctx, "拆分 PDF 结构", data, data_kind="files")
+        result = PdfReader(io.BytesIO(output.body))
+        assert len(result.outline) == 1 and result.get_destination_page_number(result.outline[0]) == target
+        assert result.get_fields()["Name"]["/V"] == "Alpha"
+        assert_page_link(result, target - 1, target)
+        if target == 2:
+            assert result.attachments["notes.txt"] == [b"Alpha"]
+        else:
+            assert any("附件" in warning for warning in data["warnings"])
+
+
+def check_pdf_page_management(ctx: Ctx):
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.annotations import Link
+
+    writer = PdfWriter()
+    for width in (100, 150, 200):
+        writer.add_blank_page(width=width, height=250)
+    writer.add_outline_item("keep", 2)
+    writer.add_outline_item("remove", 0)
+    for target in (2, 0):
+        link = writer.add_annotation(1, Link(rect=(10, 10, 30, 30), target_page_index=target))
+        link["/Dest"][0] = writer.pages[target].indirect_reference
+    writer.add_metadata({"/Title": "Original"})
+    writer.add_attachment("notes.txt", b"untouched")
+    stream = io.BytesIO()
+    writer.write(stream)
+    source = stream.getvalue()
+    part = ("file", "original.pdf", source, "application/pdf")
+
+    response = ctx.post("/api/pdf/pages/preview", files=[part])
+    assert response.status == 200, H.resp_detail(response)
+    records = [json.loads(line) for line in response.body.splitlines()]
+    assert records[0] == {"total": 3}
+    assert [record["page"] for record in records[1:]] == [1, 2, 3]
+    for record in records[1:]:
+        with Image.open(io.BytesIO(base64.b64decode(record["jpeg"]))) as thumbnail:
+            assert thumbnail.format == "JPEG" and max(thumbnail.size) == 200
+
+    route = "/api/pdf/pages"
+    edits = [{"page": 3, "rotation": 90}, {"page": 2, "rotation": 270}]
+    response = ctx.post(route, fields=tool_fields("pdf-pages", pages=json.dumps(edits)), files=[part])
+    entries, output = expect_file_result(ctx, "PDF 页面管理", jdata(response, "PDF 页面管理"))
+    result = PdfReader(io.BytesIO(output.body))
+    assert [(int(page.mediabox.width), page.rotation) for page in result.pages] == [(200, 90), (150, 270)]
+    assert [(item.title, result.get_destination_page_number(item)) for item in result.outline] == [("keep", 0)]
+    links = [annotation.get_object() for annotation in result.pages[1]["/Annots"]]
+    assert len(links) == 1 and links[0]["/Dest"][0] == result.pages[0].indirect_reference
+    assert result.metadata.title == "Original" and result.attachments["notes.txt"] == [b"untouched"]
+    assert len(PdfReader(io.BytesIO(source)).pages) == 3 and entries[0]["name"] != "original.pdf"
+    for invalid in ([], [{"page": 1}, {"page": 1}], [{"page": 0}], [{"page": True}], [{"page": 2, "rotation": 91}]):
+        response = ctx.post(route, fields={"pages": json.dumps(invalid)}, files=[part])
+        assert jerr(response, "拒绝非法页面编辑", allowed=(400,))["code"] == "invalid_pages"
 
 
 def check_pdf_split_range(ctx: Ctx):
@@ -1141,6 +1403,44 @@ def check_csv_extra_cells(ctx: Ctx):
     assert any("_extra_columns_3" in warning for warning in data["warnings"])
 
 
+def check_csv_options(ctx: Ctx):
+    source = [
+        {"文本": "中文;第二行\n引号 \"", "空值": None, "可选": "", "嵌套": {"页": [1, True, None]}},
+        {"文本": "第二条", "嵌套": ["值;2", False]},
+        {},
+    ]
+    part = ("file", "values.json", json.dumps(source, ensure_ascii=False).encode(), "application/json")
+    export = "/api/text/json-to-csv"
+    response = ctx.post(
+        export, fields=tool_fields("json-to-csv", delimiter="semicolon", encoding="utf-8-sig", values="json"),
+        files=[part],
+    )
+    _, output = expect_file_result(ctx, "CSV 分号及 BOM", jdata(response, "CSV 分号及 BOM"))
+    assert output.body.startswith(b"\xef\xbb\xbf")
+    rows = list(csv.DictReader(io.StringIO(output.body.decode("utf-8-sig"), newline=""), delimiter=";"))
+    assert rows[0]["空值"] == "null" and rows[0]["可选"] == '""' and rows[1]["可选"] == ""
+    assert json.loads(rows[0]["嵌套"]) == source[0]["嵌套"]
+
+    route = "/api/text/csv-to-json"
+    response = ctx.post(route, fields=tool_fields("csv-to-json", delimiter="semicolon", values="json"),
+                        files=[("file", "values.csv", output.body, "text/csv")])
+    _, restored = expect_file_result(ctx, "CSV 类型往返", jdata(response, "CSV 类型往返"))
+    assert json.loads(restored.body) == source
+
+    response = ctx.post(export, fields=tool_fields("json-to-csv", delimiter="tab"), files=[part])
+    _, output = expect_file_result(ctx, "普通表格中的嵌套 JSON", jdata(response, "普通表格中的嵌套 JSON"))
+    plain = list(csv.DictReader(io.StringIO(output.text, newline=""), delimiter="\t"))
+    assert plain[0]["文本"] == source[0]["文本"] and json.loads(plain[0]["嵌套"]) == source[0]["嵌套"]
+
+    for fields, body, code in (
+        ({"delimiter": "custom"}, b"x\n1\n", "invalid_csv_options"),
+        ({"values": "json"}, b"x\nnot_json\n", "invalid_csv_cell"),
+        ({"values": "json"}, b"x\n1e9999\n", "invalid_csv_cell"),
+    ):
+        response = ctx.post(route, fields=fields, files=[("file", "invalid.csv", body, "text/csv")])
+        assert jerr(response, "无效 CSV 参数或单元格", allowed=(400,))["code"] == code
+
+
 def check_json_to_csv(ctx: Ctx):
     resp = ctx.post(
         "/api/text/json-to-csv",
@@ -1159,6 +1459,14 @@ def check_json_to_csv(ctx: Ctx):
     if "name" not in rows[0]:
         raise AssertionError("CSV 表头缺少 name：%r" % rows[0])
     expect_meta(data, "json-to-csv", ("行数",))
+    assert b"\r\r\n" not in inline.body
+    values = [{"text": '中文,"引号"\n第二行'}, {"text": "末行"}]
+    response = ctx.post(
+        "/api/text/json-to-csv", fields=tool_fields("json-to-csv"),
+        files=[("file", "quoted.json", json.dumps(values, ensure_ascii=False).encode("utf-8"), "application/json")],
+    )
+    _, output = expect_file_result(ctx, "CSV 引号与换行", jdata(response, "CSV 引号与换行"))
+    assert list(csv.DictReader(io.StringIO(output.body.decode("utf-8"), newline=""))) == values
 
 
 def check_doc_convert_md_to_docx(ctx: Ctx):
@@ -1456,6 +1764,67 @@ def check_burn_subtitles(ctx: Ctx):
         raise AssertionError("烧录输出 mime 应为 video/mp4，实际 %r" % first["mime"])
 
 
+def check_burn_audio_tracks(ctx: Ctx):
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe or ctx.meta.get("ffmpeg_subtitles_ok") is False:
+        raise H.SkipTest("测试环境需要 FFmpeg 字幕滤镜和 FFprobe")
+
+    def audio_metadata(path: Path) -> list[tuple[str, int]]:
+        result = subprocess.run([
+            ffprobe, "-v", "error", "-select_streams", "a",
+            "-show_entries", "stream_tags=language:stream_disposition=default",
+            "-of", "json", str(path),
+        ], check=True, capture_output=True, timeout=10)
+        return [
+            (track["tags"]["language"], track["disposition"]["default"])
+            for track in json.loads(result.stdout)["streams"]
+        ]
+
+    cases = {
+        "dual": (("eng", 440, 0), ("jpn", 660, 1)),
+        "dual_without_default": (("eng", 440, 0), ("jpn", 660, 0)),
+        "single": (("jpn", 660, 1),),
+        "silent": (),
+    }
+    with tempfile.TemporaryDirectory(prefix="toolbox-qa-burn-audio-") as tmp:
+        root = Path(tmp)
+        for name, tracks in cases.items():
+            source = root / f"{name}.mkv"
+            output = root / f"{name}.mp4"
+            command = [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=96x64:d=1"]
+            for _, frequency, _ in tracks:
+                command += ["-f", "lavfi", "-i", f"sine=f={frequency}:d=1"]
+            command += ["-map", "0:v", "-c:v", "libx264", "-c:a", "aac"]
+            for index, (language, _, default) in enumerate(tracks):
+                command += [
+                    "-map", f"{index + 1}:a", f"-metadata:s:a:{index}", f"language={language}",
+                    f"-disposition:a:{index}", "default" if default else "0",
+                ]
+            subprocess.run([*command, str(source)], check=True, capture_output=True, timeout=30)
+            expected = [(language, default) for language, _, default in tracks]
+            assert audio_metadata(source) == expected, (name, "unexpected fixture audio")
+
+            response = ctx.post(
+                "/api/media/burn-subtitles", fields=tool_fields("burn-subtitles"),
+                files=[H.file_part("file", source), H.file_part("srt", fixture("sample.srt"))],
+                timeout=60,
+            )
+            label = f"字幕烧录 {name}"
+            _, inline = expect_file_result(
+                ctx, label, jdata(response, label), category="media", preview="video",
+            )
+            output.write_bytes(inline.body)
+            actual = audio_metadata(output)
+            if expected and not any(default for _, default in expected):
+                # The MP4 muxer enables one audio track for playback.
+                expected[0] = (expected[0][0], 1)
+            assert actual == expected, (name, actual, expected)
+            for index, (_, frequency, _) in enumerate(tracks):
+                _assert_audio_frequency(ffmpeg, output, index, frequency)
+            print(f"      {label}：音轨数 {len(expected)}，语言/默认标记 {actual}")
+
+
 def _check_burn_saved(ctx: Ctx, subtitle: dict):
     if ctx.meta.get("ffmpeg_subtitles_ok") is False:
         raise H.SkipTest("本机 ffmpeg 缺少字幕滤镜")
@@ -1474,6 +1843,63 @@ def _check_burn_saved(ctx: Ctx, subtitle: dict):
 
 def check_burn_converted_subtitle(ctx: Ctx):
     _check_burn_saved(ctx, ctx.converted_srt)
+
+
+def check_ass_conversion_and_burn(ctx: Ctx):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or ctx.meta.get("ffmpeg_subtitles_ok") is False:
+        raise H.SkipTest("测试环境需要 FFmpeg 字幕滤镜")
+    from toolbox.subtitles import prepare_burn_subtitles
+
+    source_srt = "1\r\n00:00:00,203 --> 00:00:00,690\r\n<b>中文</b>, Test\r\nSecond line\r\n"
+    response = ctx.post(
+        "/api/media/subtitle-convert", fields=tool_fields("subtitle-convert", font_size="100"),
+        files=[("file", "样本 中文字幕.srt", source_srt.encode("utf-8-sig"), "text/plain")],
+    )
+    data = jdata(response, "SRT 转 ASS")
+    subtitle = data["files"][0]
+    assert subtitle["download_name"] == "样本 中文字幕.ass"
+    assert "Second line" in subtitle["text_preview"]
+    saved = ctx.get(subtitle["url"])
+    assert saved.status == 200 and "attachment" in saved.header("content-disposition")
+    assert "样本 中文字幕.ass" in urllib.parse.unquote(saved.header("content-disposition"))
+    ass = saved.body.decode("utf-8-sig")
+    assert "Style: Default,Arial,100," in ass
+    assert r"0:00:00.20,0:00:00.69,Default,,0,0,0,,{\b1}中文{\b0}, Test\NSecond line" in ass
+    shifted = prepare_burn_subtitles(saved.body, "ass", -300)
+    assert "0:00:00.00,0:00:00.39,Default" in shifted and r"{\b1}中文{\b0}" in shifted
+    shifted_srt = prepare_burn_subtitles(source_srt.encode(), "srt", 700)
+    assert "00:00:00,903 --> 00:00:01,390" in shifted_srt
+
+    with tempfile.TemporaryDirectory(prefix="toolbox-qa-burn-ass-") as directory:
+        root = Path(directory)
+        source = root / "plain.mp4"
+        target = root / "burned.mp4"
+        subprocess.run([
+            ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=25:d=2",
+            "-c:v", "libx264", str(source),
+        ], check=True, capture_output=True, timeout=15)
+        response = ctx.post(
+            "/api/media/burn-subtitles",
+            fields=tool_fields("burn-subtitles", srt_category="media", srt_name=subtitle["name"], offset_ms=700),
+            files=[H.file_part("file", source)],
+        )
+        result = jdata(response, "直接烧录转换后的 ASS")
+        assert meta_map(result, "ASS 偏移")["字幕偏移"] == "+700 ms"
+        _, output = expect_file_result(ctx, "ASS 烧录成品", result, category="media", preview="video")
+        target.write_bytes(output.body)
+
+        def lit_pixels(at: str) -> int:
+            raw = subprocess.run([
+                ffmpeg, "-v", "error", "-ss", at, "-i", str(target),
+                "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
+            ], check=True, capture_output=True, timeout=10).stdout
+            assert len(raw) == 320 * 180
+            return sum(value > 150 for value in raw)
+
+        assert lit_pixels("0.40") == 0
+        assert lit_pixels("1.10") > 50
+        assert ctx.get(subtitle["url"]).body == saved.body
 
 
 def check_burn_transcription_subtitle(ctx: Ctx):
@@ -1505,6 +1931,8 @@ def check_burn_invalid_reference(ctx: Ctx):
 
 
 def check_ocr(ctx: Ctx):
+    if _engine_status(ctx, "tesseract").get("available") is False:
+        raise H.SkipTest("测试环境缺少 Tesseract OCR")
     langs = ctx.ocr_languages
     if "eng" not in langs:
         raise H.SkipTest("tesseract eng 语言包不可用：%r" % langs)
@@ -1525,6 +1953,22 @@ def check_ocr(ctx: Ctx):
     labels = expect_meta(data, "ocr", ("语言",))
     if not any("耗时" in label for label in labels):
         raise AssertionError("OCR meta 缺少耗时，实际 %r" % labels)
+
+    from PIL import Image, ImageDraw
+    from make_fixtures import load_font
+
+    source = io.BytesIO()
+    with Image.new("RGB", (380, 140), "white") as first, Image.new("RGB", (380, 140), "white") as second:
+        font = load_font(56)
+        ImageDraw.Draw(first).text((25, 30), "ALPHA", font=font, fill="black")
+        ImageDraw.Draw(second).text((25, 30), "BRAVO", font=font, fill="black")
+        first.save(source, format="TIFF", save_all=True, append_images=[second])
+    response = ctx.post(
+        "/api/ocr", fields=tool_fields("ocr", language=language),
+        files=[("file", "scan.tiff", source.getvalue(), "image/tiff")],
+    )
+    data = jdata(response, "多页 TIFF OCR")
+    assert re.search(r"第 1 页\s+ALPHA\s+第 2 页\s+BRAVO", data["text"], re.IGNORECASE), data["text"]
 
 
 def check_transcribe(ctx: Ctx):
@@ -1594,7 +2038,7 @@ def check_transcribe(ctx: Ctx):
         if status not in ("processing", "pending"):
             raise AssertionError("未知轮询状态 %r：%s" % (status, H.short_json(poll_data)))
         stage = poll_data.get("stage")
-        if stage not in ("loading_model", "transcribing", None):
+        if stage not in ("loading_model", "downloading_model", "transcribing", None):
             raise AssertionError("stage 非法：%r" % (stage,))
         progress = poll_data.get("progress")
         if not isinstance(progress, (int, float)) or not (0 <= progress <= 0.99):
@@ -1749,7 +2193,9 @@ def check_history_populated(ctx: Ctx):
     times = [parse_iso(item["created_at"]) for item in items]
     if times != sorted(times, reverse=True):
         raise AssertionError("历史记录未按时间倒序返回")
-    expected = {"image-convert", "qrcode", "transcribe"}
+    expected = {"image-convert", "qrcode"}
+    if getattr(ctx, "transcribe_task_url", None):
+        expected.add("transcribe")
     missing = expected - tools
     if missing:
         raise AssertionError("历史缺少工具记录 %r，实际 %r" % (missing, sorted(tools)))
@@ -1874,7 +2320,11 @@ def check_bad_pdf_pages(ctx: Ctx):
 
 def check_unknown_model(ctx: Ctx):
     resp = ctx.post_json("/api/model", {"model": "definitely-not-a-model"})
-    jerr(resp, "未知 Whisper 模型", allowed=(400,))
+    if (ctx.caps.get("whisper") or {}).get("package_available") is False:
+        error = jerr(resp, "缺少 Whisper 运行库", allowed=(503,))
+        assert error["code"] == "whisper_unavailable", error
+    else:
+        jerr(resp, "未知 Whisper 模型", allowed=(400,))
 
 
 def check_empty_qrcode(ctx: Ctx):
@@ -2711,17 +3161,22 @@ def build_checks():
             "23 工具接口（本地可执行）",
             [
                 ("ffmpeg/convert 音频转 MP3", check_convert),
-                ("ffmpeg/convert 六种视频格式保留双音轨", check_convert_multi_audio),
+                ("后台转码完成可重复查询，完成后保留成品", check_conversion_job),
+                ("视频转码保留双音轨及兼容的双字幕轨", check_convert_multi_audio),
                 ("image/convert PNG→WebP", check_image_convert),
                 ("GIF 转换与缩放保留帧、时长、循环及透明区", check_image_gif_animation),
-                ("APNG 和动图 WebP 缩放保留帧、时序及封面", check_resize_apng_and_animated_webp),
+                ("APNG 和动图 WebP 转换与缩放保留帧、时序、透明区及封面", check_resize_apng_and_animated_webp),
                 ("image/convert 透明PNG→JPEG（缺陷3）", check_image_alpha_to_jpeg),
                 ("image/resize 50%", check_image_resize),
+                ("图片批量 ZIP 保留同名图片与原始成品数据", check_image_batch_archive),
                 ("image/to-pdf 两张图", check_image_to_pdf),
+                ("图片处理保留照片方向及 TIFF 全部页面", check_image_orientation_and_tiff),
                 ("tools/qrcode", check_qrcode),
                 ("tools/checksum", check_checksum),
                 ("tools/markdown-preview", check_markdown),
                 ("pdf/merge", check_pdf_merge),
+                ("PDF 合并和拆分保留书签、链接及表单，合并保留附件", check_pdf_document_structure),
+                ("PDF 页面缩略图、重排旋转删页与保留结构", check_pdf_page_management),
                 ("pdf/split range", check_pdf_split_range),
                 ("pdf/split parts", check_pdf_split_parts),
                 ("pdf/extract-text", check_pdf_extract),
@@ -2731,6 +3186,7 @@ def build_checks():
                 ("text/csv-to-json", check_csv_to_json),
                 ("CSV 重名列与已有编号列保留所有数据", check_csv_duplicate_headers),
                 ("CSV 行多于表头仍保留单元格和原列", check_csv_extra_cells),
+                ("CSV 分隔符、BOM 与 JSON 类型往返", check_csv_options),
                 ("text/json-to-csv", check_json_to_csv),
                 ("doc/convert MD→DOCX", check_doc_convert_md_to_docx),
                 ("doc/convert DOCX→MD", check_doc_convert_docx_to_md),
@@ -2740,10 +3196,12 @@ def build_checks():
                 ("media/video-to-gif", check_video_to_gif),
                 ("media/extract-frames", check_extract_frames),
                 ("media/burn-subtitles", check_burn_subtitles),
+                ("字幕烧录保留双音轨、单音轨和无音轨", check_burn_audio_tracks),
                 ("字幕格式转换：混合编码、畸形字幕、SRT 下载", check_subtitle_convert),
                 ("ocr 图片转文字", check_ocr),
                 ("transcribe 异步转写（2s wav）", check_transcribe),
                 ("烧录字幕转换生成的 SRT", check_burn_converted_subtitle),
+                ("SRT 转 ASS 保留原名和基础样式，偏移后直接烧录", check_ass_conversion_and_burn),
                 ("烧录语音识别生成的 SRT", check_burn_transcription_subtitle),
                 ("拒绝无效或缺失的字幕引用", check_burn_invalid_reference),
             ],
@@ -2778,7 +3236,7 @@ def build_checks():
                 ("错误文件格式 4xx", check_wrong_format),
                 ("未知编码名 400", check_unknown_encoding),
                 ("PDF 拆分非法页码 400", check_bad_pdf_pages),
-                ("未知模型 400", check_unknown_model),
+                ("未知模型或缺少 Whisper 运行库", check_unknown_model),
                 ("二维码空文本 400", check_empty_qrcode),
                 ("413 超大文件（raw socket）", check_file_too_large_413),
             ],

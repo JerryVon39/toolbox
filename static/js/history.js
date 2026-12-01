@@ -235,7 +235,7 @@ export function renderHistoryList(container, items, {
 
   items.forEach((item) => {
     const tool = getTool(item && item.tool);
-    const files = Array.isArray(item.files) ? item.files : [];
+    const files = Array.isArray(item.files) ? item.files.filter((file) => file?.available !== false) : [];
     const first = files[0] || null;
 
     const actions = h("div", { class: "history-item-actions" });

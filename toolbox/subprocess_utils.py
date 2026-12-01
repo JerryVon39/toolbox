@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -15,9 +16,15 @@ def run(
     encoding: str = "utf-8",
     errors: str = "replace",
     cwd: str | None = None,
+    *,
+    check=None,
+    on_tick=None,
 ) -> subprocess.CompletedProcess:
     """运行外部命令；超时/缺失程序统一抛中文 ToolError。"""
     try:
+        if check is not None:
+            check()
+            return _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick)
         return subprocess.run(
             list(cmd),
             capture_output=True,
@@ -49,6 +56,32 @@ def run(
         )
 
 
+def _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
+        list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding=encoding, errors=errors, cwd=cwd,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
+        try:
+            while True:
+                check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(remaining, 0.2))
+                    check()
+                    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    if on_tick is not None:
+                        on_tick()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
 def stderr_tail(result: subprocess.CompletedProcess, lines: int = 3) -> str:
     """取 stderr（没有则 stdout）的最后几行，用于错误提示。"""
     raw = (result.stderr or "").strip() or (result.stdout or "").strip()
@@ -68,15 +101,18 @@ def ensure_success(result: subprocess.CompletedProcess, action: str) -> None:
         )
 
 
-def media_duration(path: str | Path, timeout: float = 30) -> float | None:
+def media_duration(path: str | Path, timeout: float = 30, *, execute=None) -> float | None:
     """用 ffprobe 读取媒体时长；失败返回 None（调用方决定如何降级）。"""
     cmd = [
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
+        if execute is None:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        else:
+            result = execute(cmd, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, ToolError):
         return None
     if result.returncode != 0:
         return None

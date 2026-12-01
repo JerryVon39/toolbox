@@ -11,8 +11,8 @@
 #endif
 
 #define MyAppName "多媒体工具箱"
-#define MyAppPublisher "Local Workbench"
-#define MyAppURL "https://github.com/"
+#define MyAppPublisher "JerryVon39"
+#define MyAppURL "https://github.com/JerryVon39/toolbox"
 #define MyAppExeName "Toolbox.exe"
 // 注意：{ 在 Inno 脚本里要转义成 {{，所以这里写一对 {{...} 才能在 [Setup] 里展开成 {GUID}。
 // 旧版误写成 {{GUID}}（尾部多一个 }），导致 AppId 变成 {GUID}} —— 升级/卸载会识别成两套程序。
@@ -58,6 +58,10 @@ Name: "startupicon"; Description: "开机时自动启动"; GroupDescription: "�
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\prerequisites\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy noencryption
+#if FileExists(StageDir + "\prerequisites\MicrosoftEdgeWebView2RuntimeInstallerX64.exe")
+  #define BundledOfflineWebView
+Source: "{#StageDir}\prerequisites\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy noencryption
+#endif
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\Toolbox.ico"; Comment: "本机多媒体工具箱"

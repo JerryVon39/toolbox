@@ -52,10 +52,13 @@
 ### `convert` 格式转换
 - desc：音视频互转。音频 8 种、视频 6 种格式，按需选择编码。
 - icon `shuffle`；accept `audio/*,video/*`；acceptLabel `MP3 · WAV · FLAC · MP4 · MKV · MOV · WEBM · 最大 500 MB`
-- engine `FFmpeg`；outputHint `output/conversions/`；primary `开始转换`；endpoint `/api/ffmpeg/convert`
+- 使用 FFmpeg，结果位于 `output/conversions/`。点击「开始转换」会提交后台任务。
 - fields：
   - `{type:"select", name:"format", label:"输出格式", value:"mp3", groups:[{label:"音频",options:[mp3 音频, wav 无损 WAV, ogg OGG, flac 无损 FLAC, m4a M4A (AAC), aac AAC, opus Opus, wma WMA]},{label:"视频",options:[mp4 MP4 (H.264), webm WebM, avi AVI, mkv MKV, mov MOV, wmv WMV]}]}`
 - 结果：file + 预览（音频播放器/视频播放器）。
+- 可查看实际转换进度和耗时。源时长未知时显示已处理的媒体时间。服务持续运行时，在同一工作台切换工具或刷新后可继续查看已提交的任务。
+- 「取消转换」会终止正在运行的转换并清理临时文件。进入保存阶段后会保留成品。
+- 视频输出保留全部音轨。MKV、WebM、MP4 和 MOV 保留兼容的字幕轨。AVI 和 WMV 输出音视频，省略字幕时结果区会提示。
 
 ### `audio-trim` 音频裁剪
 - desc：按起始时间和时长截取音频片段，不重新编码，速度快。
@@ -95,20 +98,21 @@
 - 结果：file(zip) + meta 帧数；无预览。
 
 ### `burn-subtitles` 字幕烧录
-- desc：把 SRT 字幕直接渲染进视频画面，导出带字幕的 MP4。
+- 将 SRT、ASS 或 SSA 渲染进视频画面，导出 MP4。ASS 和 SSA 保留源样式，实际字形取决于系统可用字体。
 - icon `captions`；accept `video/*`；acceptLabel `MP4 · MKV · MOV · WEBM`
 - engine `FFmpeg`；outputHint `output/media/`；primary `烧录字幕`；endpoint `/api/media/burn-subtitles`
 - upload：`{field:"file"}` 视频；字段里再挂一个第二文件：
-  - `{type:"file", name:"srt", label:"SRT 字幕文件", accept:".srt", required:true, hint:"上传与视频时间轴对应的 SRT，或从字幕转换、语音识别的结果中选用。"}`
-- 结果：file + 视频预览。字幕转换和语音识别的结果卡与历史记录支持将已生成的 SRT 直接用于烧录。
+  - `srt` 可上传 `.srt`、`.ass` 或 `.ssa`。可填写字幕偏移量，正值延后，负值提前，单位为毫秒。
+- 结果：file + 视频预览。输出保留全部音轨、顺序、MP4 支持的语言标签和已有的默认音轨。源文件未指定默认音轨时，MP4 将第一条音轨作为默认轨。无音轨的视频仍可烧录。
+- 字幕转换和语音识别的结果卡及历史记录可将成品直接送到烧录工具。
 
 ---
 
 ### `subtitle-convert` 字幕格式转换
-- 批量将 ASS / SSA 转为 UTF-8 SRT，保留时间轴和文字，移除样式、位置和绘图特效。
-- icon `captions`，accept `.ass,.ssa`，输出 `output/media/`，endpoint `/api/media/subtitle-convert`。
+- ASS / SSA 转为 UTF-8 SRT 时保留时间轴和文字。SRT 转 ASS 时可设置字号，保留多行文本及加粗、斜体、下划线和删除线。ASS 时间码精度为百分之一秒。
+- 接受 `.ass`、`.ssa` 和 `.srt`，输出在 `output/media/`。显示和下载沿用原文件名，替换扩展名。
 - upload `{field:"file", multiple:true, maxFiles:20, maxBytes:4194304}`。原文件编码默认自动，可选择 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、Windows-1252。
-- 结果为可逐个预览和下载的 SRT 文件。部分输入失败时，显示出错文件和跳过的字幕数量。
+- 逐个下载或手动展开预览，也可直接送往字幕烧录。部分输入失败时，显示出错文件和跳过的字幕数量。
 
 ---
 
@@ -129,13 +133,14 @@
 - fields：
   - `{type:"select", name:"language", label:"识别语言", value:"eng", options:[eng 英语, chi_sim 简体中文, chi_tra 繁体中文, jpn 日语, kor 韩语, eng+chi_sim 中英混合, eng+chi_tra 英繁混合, chi_sim+chi_tra 简繁混合]}`
 - 结果：text + txt 文件 + meta。
+- 多页 TIFF 按页识别并保持原顺序。手机照片按 EXIF 方向调整后再识别。
 
 ### `pdf-merge` PDF 合并
 - desc：把多个 PDF 按顺序合并成一个文件。
 - icon `merge`；accept `.pdf`；acceptLabel `PDF · 可添加多个文件`
 - engine `pypdf`；outputHint `output/documents/`；primary `合并 PDF`；endpoint `/api/pdf/merge`
 - upload：`{field:"files", multiple:true}`；fields 无（多文件队列 UI）。
-- 结果：file + meta 页数。
+- 结果为带页数的 PDF。合并保留书签、页内链接、表单与附件。同名表单字段按来源加前缀，同名附件保留并加编号。
 
 ### `pdf-split` PDF 拆分
 - desc：按页码范围或份数拆分 PDF，一次导出多个文件。
@@ -145,7 +150,13 @@
   - `{type:"select", name:"mode", label:"拆分方式", value:"range", options:[{value:"range",label:"按页码范围"},{value:"parts",label:"按份数"}]}`
   - `{type:"text", name:"pages", label:"页码 / 份数", value:"1-3", placeholder:"如 1-3,5 或 份数 3"}`
   - `{type:"note", text:"按页码范围时填 1-3,5；按份数时填数字，例如 3。"}`
-- 结果：files[]（多个下载）。
+- 结果为多个独立下载。片段保留范围内的书签、页内链接与表单。完整范围保留文档级附件，导出片段时结果区会提示从原 PDF 访问附件。
+
+### `pdf-pages` PDF 页面管理
+
+- 选择单个 PDF 后逐页生成缩略图。通过页面按钮前移、后移、顺时针旋转 90 度或移除，至少保留一页。
+- 「恢复原始页面」会重置页序、角度和移除操作。「另存 PDF」会生成新文件。
+- 保留指向导出页面的书签和页内链接，以及文档附件。
 
 ### `pdf-extract` 提取文本
 - desc：从 PDF 中提取全部文字，导出为 TXT 并可直接复制。
@@ -166,21 +177,26 @@
 ## 4. image 图片
 
 ### `image-convert` 图片格式转换
-- desc：在 PNG、JPEG、WebP 等格式之间转换，可控制压缩质量。
+- desc：批量转换 PNG、JPEG、WebP 等图片格式，可控制压缩质量。
 - icon `image`；accept `image/*`；acceptLabel `PNG · JPG · WEBP · BMP · TIFF · GIF`
 - engine `Pillow`；outputHint `output/documents/`；primary `转换图片`；endpoint `/api/image/convert`
 - fields：
   - `{type:"select", name:"format", label:"输出格式", value:"webp", options:[png PNG, jpg JPEG, webp WebP, bmp BMP, tiff TIFF, gif GIF]}`
   - `{type:"range", name:"quality", label:"质量", min:10, max:100, step:5, value:"85", suffix:"%"}`
-- 结果：file + 图片预览。
+- 每批最多处理 20 张。拖拽或用「上移」「下移」按钮调整顺序，再用同一组参数逐张处理。成功项移出队列，失败项显示原因并可单独重试。
+- 同一标签页切换工具时保留队列和已完成结果。若处理正在进行，切换会暂停提交后续文件，当前文件可能继续处理并写入历史。刷新页面会清空待处理队列。
+- 单张结果保留图片预览。批量成功项可逐张下载，也可用「下载 ZIP」一键打包。同名成品会在 ZIP 中自动加编号，ZIP 保存在输出目录并出现在历史中。
+- GIF、APNG 和动图 WebP 可输出为保留动画的兼容格式。有独立封面的 APNG 使用 PNG 输出可保留封面。
+- 手机照片会按 EXIF 方向处理。多页 TIFF 可保存为完整 TIFF，也可通过「图片转 PDF」导出全部页面。
 
 ### `image-resize` 图片缩放
-- desc：按百分比缩放图片尺寸，保持宽高比。
+- desc：按百分比批量缩放图片，保持宽高比。
 - icon `resize`；accept `image/*`；acceptLabel `PNG · JPG · WEBP · BMP · TIFF · GIF`
 - engine `Pillow`；outputHint `output/documents/`；primary `缩放图片`；endpoint `/api/image/resize`
 - fields：
   - `{type:"range", name:"percent", label:"缩放比例", min:10, max:200, step:5, value:"50", suffix:"%"}`
-- 结果：file + 图片预览 + meta 原尺寸→新尺寸。
+- 队列上限、排序、跨工具保留、失败重试和 ZIP 下载与图片格式转换相同。单张结果保留预览和尺寸信息。GIF、APNG 和动图 WebP 缩放保留动画。
+- 手机照片保留显示方向，多页 TIFF 逐页按比例缩放。
 
 ### `image-to-pdf` 图片转 PDF
 - desc：把多张图片按顺序合成一个 PDF，自动转为 RGB。
@@ -207,14 +223,15 @@
 - desc：把 CSV 表格转换成 JSON 数组，自动识别常见编码。
 - icon `table`；accept `.csv`；acceptLabel `CSV`
 - engine `Python`；outputHint `output/documents/`；primary `转换为 JSON`；endpoint `/api/text/csv-to-json`
-- fields：无。
+- 分隔符支持逗号、分号、Tab 和竖线。选择「JSON 值」可还原布尔值、数组、对象、`null` 等类型，普通表格模式按文本读取数值。
 - 结果：file + meta 行数/列数。
 
 ### `json-to-csv` JSON 转 CSV
 - desc：把 JSON 对象数组转换成 CSV 表格。
 - icon `braces`；accept `.json`；acceptLabel `JSON（对象数组）`
 - engine `Python`；outputHint `output/documents/`；primary `转换为 CSV`；endpoint `/api/text/json-to-csv`
-- fields：无。
+- 可选择分隔符和输出编码。需要用 Excel 打开时可选择 UTF-8 BOM。
+- 普通表格中的嵌套对象和数组以 JSON 文本写入。导入和导出都用「JSON 值」模式可区分空字符串、`null` 和缺失字段。
 - 结果：file + meta 行数。
 
 ### `qrcode` 二维码

@@ -14,7 +14,7 @@ export function subtitleDisplayName(file) {
 
 export function subtitleBurnButton(toolId, file) {
   const category = SOURCE_CATEGORIES[toolId];
-  if (!file || !category || category !== file.category || !/\.srt$/i.test(file.name || "")) {
+  if (!file || !category || category !== file.category || !/\.(srt|ass|ssa)$/i.test(file.name || "")) {
     return null;
   }
   return h("button", {

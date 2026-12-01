@@ -16,7 +16,11 @@ export class ApiError extends Error {
   }
 }
 
-const NETWORK_MESSAGE = "无法连接后端服务，请确认 app.py 已启动，然后刷新页面。";
+const DESKTOP_ORIGIN = "https://toolbox.invalid";
+const desktop = window.location.origin === DESKTOP_ORIGIN;
+const NETWORK_MESSAGE = desktop ? "无法连接桌面后端，请重新启动 Toolbox。"
+  : "无法连接后端服务，请确认 app.py 已启动，然后刷新页面。";
+const UPLOAD_CHUNK = 1024 * 1024;
 
 function attachMessage(data, envelope) {
   if (data && typeof data === "object" && envelope && envelope.message) {
@@ -54,8 +58,8 @@ async function parseBody(response) {
  * Envelope-aware JSON request.
  * Resolves with the envelope's `data`; rejects with ApiError.
  */
-export async function requestJSON(path, { method = "GET", body, headers, signal } = {}) {
-  const init = { method, headers: { ...(headers || {}) }, signal };
+export async function requestJSON(path, { method = "GET", body, headers, signal, cache } = {}) {
+  const init = { method, headers: { ...(headers || {}) }, signal, cache };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -88,11 +92,161 @@ export function postJSON(path, body, options = {}) {
   return requestJSON(path, { ...options, method: "POST", body });
 }
 
+async function tryNativeUpload(path, form, key, { signal, onProgress, onUploaded }) {
+  const host = window.chrome?.webview;
+  if (!host?.postMessageWithAdditionalObjects) return null;
+  const files = [];
+  let expected = 0;
+  const fields = Array.from(form, ([name, value]) => {
+    if (!(value instanceof File)) return { name, text: value };
+    const index = files.push(value) - 1;
+    expected += value.size;
+    return { name, index, filename: value.name, mime: value.type, size: value.size };
+  });
+  if (!files.length) return null;
+  signal?.throwIfAborted();
+
+  let acknowledge;
+  const onMessage = ({ data }) => {
+    if (data?.key !== key) return;
+    if (data.kind === "toolbox-upload-registered") acknowledge(data.accepted === true);
+    if (data.kind === "toolbox-upload-progress") {
+      if (data.done) {
+        onProgress?.(1);
+        onUploaded?.();
+      } else if (expected) {
+        onProgress?.(Math.min(0.99, data.bytes / expected));
+      }
+    }
+  };
+  const cancel = () => acknowledge(false);
+  host.addEventListener("message", onMessage);
+  signal?.addEventListener("abort", cancel, { once: true });
+  let timer;
+  try {
+    const accepted = await new Promise((resolve) => {
+      acknowledge = resolve;
+      timer = setTimeout(cancel, 4000);
+      try {
+        host.postMessageWithAdditionalObjects({ kind: "toolbox-upload", key, fields }, files);
+      } catch {
+        resolve(false);
+      }
+    });
+    signal?.throwIfAborted();
+    if (!accepted) return null;
+    return await fetch(path, { method: "POST", signal, headers: { "X-Toolbox-Native-Upload": key } });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    host.removeEventListener("message", onMessage);
+  }
+}
+
+export async function fetchMultipart(path, form, { signal, onProgress, onUploaded } = {}) {
+  if (!desktop) return fetch(path, { method: "POST", body: form, signal });
+
+  const key = crypto.randomUUID().replaceAll("-", "");
+  try {
+    const response = await tryNativeUpload(path, form, key, { signal, onProgress, onUploaded });
+    if (response) return response;
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
+    throw new ApiError(NETWORK_MESSAGE, { code: "network", cause: error });
+  }
+  // In-memory files lack a native path. Send these as bounded byte arrays
+  // because WebView2 omits file bytes from intercepted multipart requests.
+  const staging = "/_toolbox/upload/" + key;
+  const boundary = "ToolboxFormBoundary" + key;
+  const encoder = new TextEncoder();
+  const packet = new Uint8Array(UPLOAD_CHUNK);
+  let buffered = 0;
+  let sent = 0;
+  let expected = 0;
+  for (const value of form.values()) expected += value instanceof Blob ? value.size : 0;
+  const quote = (value) => value.replace(/[\r\n"\\]/g, (char) =>
+    "%" + char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+
+  async function flush() {
+    const response = await fetch(staging, {
+      method: "PUT", signal,
+      headers: { "Content-Type": "application/octet-stream", "X-Toolbox-Offset": String(sent) },
+      body: packet.subarray(0, buffered),
+    });
+    if (!response.ok) {
+      const payload = await parseBody(response);
+      throw new ApiError(messageFor(response.status, payload), { status: response.status, code: payload?.code });
+    }
+    sent += buffered;
+    buffered = 0;
+    if (expected) onProgress?.(Math.min(0.99, sent / expected));
+  }
+
+  async function append(bytes) {
+    let offset = 0;
+    while (offset < bytes.length) {
+      signal?.throwIfAborted();
+      const count = Math.min(bytes.length - offset, packet.length - buffered);
+      packet.set(bytes.subarray(offset, offset + count), buffered);
+      buffered += count;
+      offset += count;
+      if (buffered === packet.length) await flush();
+    }
+  }
+
+  try {
+    for (const [name, value] of form) {
+      signal?.throwIfAborted();
+      const disposition = "--" + boundary + '\r\nContent-Disposition: form-data; name="' + quote(name) + '"';
+      if (value instanceof Blob) {
+        const header = disposition + '; filename="' + quote(value.name || "blob") + '"\r\nContent-Type: '
+          + (value.type || "application/octet-stream") + "\r\n\r\n";
+        await append(encoder.encode(header));
+        for (let offset = 0; offset < value.size; offset += UPLOAD_CHUNK) {
+          signal?.throwIfAborted();
+          const slice = value.slice(offset, offset + UPLOAD_CHUNK);
+          await append(new Uint8Array(await slice.arrayBuffer()));
+        }
+      } else {
+        await append(encoder.encode(disposition + "\r\n\r\n" + value.replace(/\r\n|\r|\n/g, "\r\n")));
+      }
+      await append(encoder.encode("\r\n"));
+    }
+    await append(encoder.encode("--" + boundary + "--\r\n"));
+    if (buffered) await flush();
+    onProgress?.(1);
+    onUploaded?.();
+    const response = await fetch(path, {
+      method: "POST", signal,
+      headers: {
+        "Content-Type": "multipart/form-data; boundary=" + boundary,
+        "X-Toolbox-Upload": key,
+        "X-Toolbox-Upload-Length": String(sent),
+      },
+    });
+    if (!response.ok) void fetch(staging, { method: "DELETE" }).catch(() => {});
+    return response;
+  } catch (error) {
+    void fetch(staging, { method: "DELETE" }).catch(() => {});
+    if (error instanceof ApiError || error.name === "AbortError") throw error;
+    throw new ApiError(NETWORK_MESSAGE, { code: "network", cause: error });
+  }
+}
+
 /**
  * Upload a FormData payload with XHR so upload progress can be reported.
  * onProgress(fraction 0..1, event).
  */
 export function uploadXHR(path, formData, { onProgress, onUploaded, signal } = {}) {
+  if (desktop) {
+    return fetchMultipart(path, formData, { onProgress, onUploaded, signal }).then(async (response) => {
+      const payload = await parseBody(response);
+      if (!response.ok || !payload || payload.ok === false) {
+        throw new ApiError(messageFor(response.status, payload), { status: response.status, code: payload?.code });
+      }
+      return "data" in payload ? attachMessage(payload.data, payload) : payload;
+    });
+  }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let settled = false;
@@ -226,6 +380,16 @@ export async function pollTranscribe(taskId, { onUpdate, signal, interval = 900 
   }
 }
 
+export const CONVERSION_JOBS = "/api/ffmpeg/convert/jobs";
+
+export function getConversion(taskId, signal) {
+  return getJSON(CONVERSION_JOBS + "/" + encodeURIComponent(taskId), { signal, cache: "no-store" });
+}
+
+export function stopConversion(taskId) {
+  return requestJSON(CONVERSION_JOBS + "/" + encodeURIComponent(taskId), { method: "DELETE" });
+}
+
 /* ------------------------------------------------------------------ *
  * History
  * ------------------------------------------------------------------ */
@@ -257,9 +421,23 @@ export function fetchStorage() {
  * POST /api/storage/clean {targets:[…]}
  * targets: documents | conversions | transcriptions | media | uploads | history | orphans
  */
+export const OUTPUT_FILES_DELETED = "toolbox:output-files-deleted";
+
+async function notifyDeletedOutputs(request, selectFiles) {
+  const data = await request;
+  const files = selectFiles(data);
+  if (Array.isArray(files) && files.length) {
+    window.dispatchEvent(new CustomEvent(OUTPUT_FILES_DELETED, { detail: files }));
+  }
+  return data;
+}
+
 export function cleanStorage(targets, orphanIds) {
   const list = Array.isArray(targets) ? targets.filter(Boolean) : [];
-  return postJSON("/api/storage/clean", { targets: list, orphan_ids: orphanIds });
+  return notifyDeletedOutputs(
+    postJSON("/api/storage/clean", { targets: list, orphan_ids: orphanIds }),
+    (data) => data.deleted_outputs,
+  );
 }
 
 /** DELETE /api/files/<category>/<name> → {files:[更新后的历史条目或 null]}。 */
@@ -272,12 +450,20 @@ export function deleteOutputFile(file) {
     encodeURIComponent(file.category) +
     "/" +
     encodeURIComponent(file.name);
-  return requestJSON(path, { method: "DELETE" });
+  return notifyDeletedOutputs(requestJSON(path, { method: "DELETE" }), () => [file]);
 }
 
 /* ------------------------------------------------------------------ *
  * Files
  * ------------------------------------------------------------------ */
+
+/** Package the finished images and return the ZIP's download entry. */
+export function archiveImageBatch(tool, files) {
+  return postJSON("/api/image/batch-archive", {
+    tool,
+    files: files.map((file) => ({ name: file.name, source_name: file.batchSourceName })),
+  });
+}
 
 /** POST /api/reveal — open the output folder with the file selected. */
 export function revealFile(file) {

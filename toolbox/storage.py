@@ -833,15 +833,16 @@ def _delete_plain_file(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
-def _clear_category(category: str) -> tuple[int, int]:
+def _clear_category(category: str) -> tuple[list[str], int]:
     """清空单个分类目录下的普通文件（保留目录与 .history.json）。"""
-    deleted_files = 0
+    deleted_names = []
     deleted_bytes = 0
     for path in _iter_category_entries(category):
         files, bytes_ = _delete_plain_file(path)
-        deleted_files += files
+        if files:
+            deleted_names.append(path.name)
         deleted_bytes += bytes_
-    return deleted_files, deleted_bytes
+    return deleted_names, deleted_bytes
 
 
 def _clear_temporary_files(directory: Path, *, ignore: set[str]) -> tuple[int, int]:
@@ -947,9 +948,12 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
         candidates = {entry["id"] for entry in orphan_candidates()}
     deleted_files = 0
     deleted_bytes = 0
+    deleted_outputs = []
     for target in selected:
         if target in _STORAGE_CATEGORY_ORDER:
-            files, bytes_ = _clear_category(target)
+            names, bytes_ = _clear_category(target)
+            files = len(names)
+            deleted_outputs.extend({"category": target, "name": name} for name in names)
         elif target == "uploads":
             files, bytes_ = _clear_uploads()
         elif target == "history":
@@ -981,7 +985,7 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
         {"label": "释放空间", "value": _human_size(deleted_bytes)},
         {"label": "保留历史", "value": f"{remaining} 条"},
     ]
-    return result_data("fields", fields=fields, extra={"categories": []})
+    return result_data("fields", fields=fields, extra={"categories": [], "deleted_outputs": deleted_outputs})
 
 
 def resolve_output_file(category: str, name: str) -> Path:

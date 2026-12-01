@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "2.2.1"
+VERSION = "2.3.0"
 APP_NAME = "多媒体工具箱"
 
 # ── 运行形态 ───────────────────────────────────────────────
@@ -64,6 +64,7 @@ TEXT_FILE_LIMIT = 32 * 1024 * 1024  # 文本 / JSON / CSV 类工具单文件上�
 PDF_PAGE_LIMIT = 500  # 单次 PDF 操作页数上限（防止大文件内存爆炸）
 IMAGE_PIXEL_LIMIT = 64_000_000  # 单张解码或缩放输出像素
 IMAGE_PDF_PIXEL_LIMIT = 96_000_000  # 单次图片转 PDF 的累计解码像素
+IMAGE_BATCH_LIMIT = 20
 SUBTITLE_BATCH_LIMIT = 20
 SUBTITLE_FILE_LIMIT = 4 * 1024 * 1024
 
@@ -92,11 +93,10 @@ MODEL_SPEED = {
 }
 
 # 打包版把模型放在用户数据目录（可随组件包分发）；源码运行保持 ~/.cache/whisper 不变。
-WHISPER_CACHE_DIR = (
-    Path(os.environ.get("TOOLBOX_WHISPER_DIR") or (MODELS_DIR / "whisper"))
-    if IS_PACKAGED
-    else Path.home() / ".cache" / "whisper"
-)
+WHISPER_BUNDLED_DIR = APP_DIR / "models" / "whisper"
+WHISPER_CACHE_DIR = Path(os.environ.get("TOOLBOX_WHISPER_DIR") or (
+    MODELS_DIR / "whisper" if IS_PACKAGED else Path.home() / ".cache" / "whisper"
+)).expanduser()
 
 TRANSCRIBE_EXTENSIONS = {
     "mp3", "wav", "m4a", "ogg", "flac", "webm", "mp4", "wma", "aac",
@@ -213,5 +213,3 @@ ENDPOINT_TOOLS = {
     "/api/media/subtitle-convert": ("subtitle-convert", "字幕格式转换"),
     "/api/media/pitch-speed": ("pitch-speed", "变速变调"),
 }
-
-# ── AI 助手边界（P2 · 防止超长提示词撑爆命令行/内存）────────

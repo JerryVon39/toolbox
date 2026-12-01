@@ -1,0 +1,52 @@
+name: Windows regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt playwright
+      - name: Install browser for UI regression
+        run: python -m playwright install chromium
+      - name: Install FFmpeg and Pandoc
+        run: choco install ffmpeg pandoc --yes --no-progress
+      - name: Generate test fixtures
+        shell: pwsh
+        run: |
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pandoc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/make_fixtures.py --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fixtures = Get-Content -Raw tests/fixtures/_meta.json | ConvertFrom-Json
+          if (-not $fixtures.ffmpeg_subtitles_ok) {
+            throw "FFmpeg subtitle rendering is required: $($fixtures.ffmpeg_subtitles_detail)"
+          }
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -p test_unit_hardening.py
+      - name: Run API regression
+        run: python tests/test_api.py
+      - name: Run UI regression
+        run: python tests/ui_check.py

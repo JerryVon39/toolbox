@@ -40,6 +40,9 @@ def list_models():
         {
             "models": whisper_service.models_info(),
             "current": whisper_service.current_model(),
+            "package_available": whisper_service.package_available(),
+            "cache_directory": str(config.WHISPER_CACHE_DIR),
+            "free_bytes": whisper_service.cache_free_bytes(),
         },
         "模型列表",
     )
@@ -55,7 +58,7 @@ def switch_model():
     if not whisper_service.package_available():
         raise ToolError(
             "未检测到 Whisper 运行库，无法切换模型。"
-            "请运行 pip install openai-whisper 后重启工具箱。",
+            "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
             "whisper_unavailable",
             503,
         )
@@ -108,7 +111,7 @@ def transcribe():
     if not whisper_service.package_available():
         raise ToolError(
             "未检测到 Whisper 运行库，语音识别暂不可用。"
-            "请运行 pip install openai-whisper 后重启工具箱。",
+            "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
             "whisper_unavailable",
             503,
         )
@@ -198,7 +201,7 @@ def transcribe():
 @tool_route
 def transcribe_status(task_id: str):
     task = jobs.get(task_id)
-    if task is None:
+    if task is None or task.get("kind") == "conversion":
         raise ToolError(
             "任务不存在，可能已完成或已被清理。",
             "task_not_found",
@@ -225,7 +228,7 @@ def transcribe_status(task_id: str):
     estimated = float(task.get("estimated_seconds") or 1.0)
     stage = str(task.get("stage") or "loading_model")
     progress = 0.0
-    if stage != "loading_model":
+    if stage == "transcribing":
         progress = round(min(0.98, elapsed / max(estimated, 1.0)), 2)
     return ok(
         {
@@ -236,6 +239,8 @@ def transcribe_status(task_id: str):
             "estimated_seconds": estimated,
             "model": task.get("model"),
             "duration_seconds": task.get("duration"),
+            "download_bytes": task.get("download_bytes"),
+            "download_total_bytes": task.get("download_total_bytes"),
         },
         "转写进行中",
     )
@@ -278,11 +283,15 @@ def _run_transcription(
         def on_stage(stage: str) -> None:
             jobs.update(task_id, stage=stage)
 
+        def on_download(downloaded: int, total: int | None) -> None:
+            jobs.update(task_id, download_bytes=downloaded, download_total_bytes=total)
+
         result = whisper_service.transcribe_file(
             upload_path,
             model_name,
             language,
             stage_callback=on_stage,
+            download_callback=on_download,
         )
         processing_time = round(time.perf_counter() - started, 1)
         segments = result.get("segments") or []

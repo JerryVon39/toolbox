@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$StageDir,
-    [Parameter(Mandatory)][string]$Version
+    [Parameter(Mandatory)][string]$Version,
+    [string]$OfflineWebViewInstaller = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,11 +24,17 @@ function Get-BuildAsset([string]$Uri, [string]$Path) {
 
 Get-BuildAsset "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$sdkVersion/microsoft.web.webview2.$sdkVersion.nupkg" $sdk
 Get-BuildAsset "https://go.microsoft.com/fwlink/p/?LinkId=2124703" $bootstrapper
-$signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
-if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation(?:,|$)') {
-    throw "WebView2 安装引导程序的 Microsoft 签名验证失败。"
+function Copy-MicrosoftInstaller([string]$Path, [string]$FileName) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation(?:,|$)') {
+        throw "WebView2 安装程序的 Microsoft 签名验证失败：$Path"
+    }
+    Copy-Item -LiteralPath $Path -Destination (Join-Path $prerequisites $FileName)
 }
-Copy-Item -LiteralPath $bootstrapper -Destination $prerequisites
+Copy-MicrosoftInstaller $bootstrapper "MicrosoftEdgeWebview2Setup.exe"
+if ($OfflineWebViewInstaller) {
+    Copy-MicrosoftInstaller $OfflineWebViewInstaller "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+}
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($sdk)
@@ -48,7 +55,7 @@ try {
 
 $compiler = Join-Path $env:SystemRoot "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $compiler)) { throw "找不到 Windows .NET Framework C# 编译器：$compiler" }
-$source = Join-Path $root "desktop\Toolbox.cs"
+$sources = @(Get-ChildItem -LiteralPath (Join-Path $root "desktop") -Filter "*.cs" -File | ForEach-Object FullName)
 $exe = Join-Path $StageDir "Toolbox.exe"
 $icon = Join-Path $StageDir "Toolbox.ico"
 $manifest = Join-Path $root "desktop\Toolbox.manifest"
@@ -67,7 +74,7 @@ try {
         "/reference:$(Join-Path $StageDir 'Microsoft.Web.WebView2.WinForms.dll')"
     )
     if (Test-Path -LiteralPath $icon) { $compilerArgs += "/win32icon:$icon" }
-    & $compiler @compilerArgs $source $versionInfo
+    & $compiler @compilerArgs @sources $versionInfo
     if ($LASTEXITCODE -ne 0) { throw "Toolbox.exe 编译失败（$LASTEXITCODE）。" }
 } finally {
     Remove-Item -LiteralPath $versionInfo -ErrorAction SilentlyContinue

@@ -387,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--open-output", action="store_true", help="启动后打开输出目录")
     parser.add_argument("--stop", action="store_true", help="停止当前数据目录下运行中的实例")
     parser.add_argument("--desktop-parent", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--desktop-pipe", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     parent_handle = None
@@ -449,6 +450,20 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("应用加载失败")
         _message_box("多媒体工具箱", "应用加载失败，请查看日志：logs\\toolbox.log")
         return 1
+
+    if args.desktop_pipe:
+        if parent_handle is None:
+            logger.error("桌面命名管道需要有效的 Windows 宿主进程。")
+            return 2
+        from toolbox.desktop_server import serve
+
+        try:
+            serve(flask_app, args.desktop_pipe, os.environ.pop("TOOLBOX_DESKTOP_TOKEN", ""),
+                  args.desktop_parent, lambda: kernel.WaitForSingleObject(parent_handle, 0) != 0)
+        except Exception:
+            logger.exception("桌面后端命名管道启动失败。")
+            return 2
+        return 0
 
     port = _free_port(args.port)
     url = f"http://127.0.0.1:{port}"

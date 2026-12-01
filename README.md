@@ -1,6 +1,6 @@
 # Toolbox 工具箱
 
-Toolbox 是一个面向 Windows 的本地多媒体和文档工作台，提供 23 项工具。C# 桌面入口使用 WebView2，界面由 Flask 和原生 JavaScript 提供。源码模式可以直接在浏览器中使用。
+Toolbox 是一个面向 Windows 的本地多媒体和文档工作台，提供 24 项工具。双击 Toolbox.exe 打开独立的 WebView2 窗口，应用通过 Windows 命名管道调用本地处理功能，无需监听 TCP 端口。源码也可以在浏览器中运行。
 
 ![Toolbox 首页](docs/assets/home-light.png)
 
@@ -9,12 +9,18 @@ Toolbox 是一个面向 Windows 的本地多媒体和文档工作台，提供 23
 | 分组 | 工具 |
 | --- | --- |
 | 语音 | 本地 Whisper 语音识别，导出 TXT、SRT 和 JSON |
-| 音视频 | 格式转换、音频裁剪、变速变调、视频转 GIF、视频截帧、字幕烧录、ASS/SSA 转 SRT |
-| 文档 | 文档转换、OCR、PDF 合并、拆分、提取文本和压缩 |
+| 音视频 | 格式转换、音频裁剪、变速变调、视频转 GIF、视频截帧、字幕烧录、ASS/SSA 与 SRT 转换 |
+| 文档 | 文档转换、OCR、PDF 合并、拆分、页面管理、提取文本和压缩 |
 | 图片 | 格式转换、缩放、图片合成 PDF |
 | 文本与工具 | 文本编码转换、CSV 转 JSON、JSON 转 CSV、二维码生成、文件校验和 Markdown 预览 |
 
-转写或转换得到的 SRT 可以直接送到字幕烧录工具。视频转码保留多条音轨。图片缩放支持 GIF、APNG 和动图 WebP。可用格式、参数和输出位置见[工具说明](docs/TOOLS.md)。
+转写或转换得到的字幕可以直接用于烧录。烧录支持 SRT、ASS、SSA 和时间偏移，字幕转换支持 SRT 转 ASS。视频转码和字幕烧录均保留多条音轨。图片缩放支持 GIF、APNG 和动图 WebP。可用格式、参数和输出位置见[工具说明](docs/TOOLS.md)。
+
+音视频格式转换在后台运行，显示实际进度并支持取消。切换工具后返回格式转换页即可继续查看任务。
+
+PDF 页面管理支持缩略图预览、重排、旋转和删页。CSV 转换可选择分隔符和单元格格式，导出时可选 Excel 适用的 UTF-8 BOM。
+
+图片格式转换和缩放支持最多 20 张依次处理。切换工具时保留当前标签页的队列和失败原因，可用键盘或触屏排序，并将成功结果一键下载为 ZIP。
 
 ## 从源码运行
 
@@ -44,7 +50,7 @@ py -m venv .venv
 - 源码模式把结果放在仓库的 `output/`。本地构建的 Windows 安装版和便携版默认使用 `%LOCALAPPDATA%\Toolbox`。可通过 `TOOLBOX_DATA_DIR` 指定数据目录。
 - 右上角的历史记录可找回已处理的文件，侧栏存储管理可以查看占用和清理输出。
 - `Ctrl+K` 搜索工具，`Ctrl+Enter` 提交当前任务，`Esc` 关闭浮层。
-- 「取消等待」会立即让界面恢复操作。已经开始的处理可能继续在后台运行，完成后的文件可从历史记录找回。
+- 「取消转换」可停止后台转码。其他工具的「取消等待」让界面恢复操作，已经开始的任务可能继续运行，成品可在历史记录中找回。
 
 [深色界面](docs/assets/home-dark.png) · [窄窗口界面](docs/assets/home-mobile.png) · [语音识别结果](docs/assets/transcribe-result.png)
 
@@ -61,21 +67,20 @@ py -m venv .venv
 .\.venv\Scripts\python.exe -m playwright install chromium
 ```
 
-使用虚拟环境时，先在一个 PowerShell 窗口启动临时测试服务，避免测试写入日常使用的数据目录。
+完整回归会分别启动隔离服务，使用独立的临时数据目录。可在 PowerShell 中直接从虚拟环境运行。
 
 ```powershell
-$qaData = Join-Path ([IO.Path]::GetTempPath()) ("toolbox-qa-" + [Guid]::NewGuid())
-.\.venv\Scripts\python.exe app.py --port 5099 --no-browser --data-dir $qaData
+.\.venv\Scripts\python.exe tests/test_api.py
+.\.venv\Scripts\python.exe tests/ui_check.py
 ```
 
-在另一个 PowerShell 窗口运行测试，完成后在服务窗口按 `Ctrl+C`。
+构建便携目录后，可用真实 WebView2 验证端口、文件传输和媒体预览。
 
 ```powershell
-.\.venv\Scripts\python.exe tests/test_api.py --base http://127.0.0.1:5099
-.\.venv\Scripts\python.exe tests/ui_check.py --base http://127.0.0.1:5099
+.\.venv\Scripts\python.exe tests/desktop_check.py dist/Toolbox-Portable-2.3.0-x64
 ```
 
-通过 `--base` 连接时，需要直接检查服务数据目录的 API 用例会跳过。要运行这些用例，可用已安装项目依赖的非虚拟环境 Python 执行 `py tests/test_api.py`，由脚本启动隔离服务。
+GitHub Actions 在 Windows 上运行单元、API 和 Playwright 界面回归。需要可选引擎的用例按测试环境判断是否执行。
 
 [API](docs/API.md) · [界面设计](docs/DESIGN.md) · [本地构建和 Windows 打包](docs/DISTRIBUTION.md) · [第三方依赖与许可](THIRD_PARTY_NOTICES.md)
 

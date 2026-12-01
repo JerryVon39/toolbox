@@ -9,7 +9,7 @@
       3. 安装依赖（requirements.txt + requirements-desktop.txt；-IncludeWhisper 追加语音识别）
       4. 复制本机引擎到 bin\（ffmpeg / ffprobe / pandoc / tesseract + tessdata）
       5. 编译 Toolbox.exe，生成兼容脚本 / 调试入口 / 使用说明 / 图标
-      6. 冒烟测试（真实启动服务并检查 /api/health 与 /api/capabilities）
+      6. 冒烟测试（启动桌面命名管道后端，检查应用与引擎）
       7. 压缩为 zip（-SkipZip 可跳过）
 
     输出：dist\Toolbox-Portable-<版本>-x64\ 与 dist\Toolbox-<版本>-portable-x64.zip
@@ -28,6 +28,7 @@ param(
     [string]$Version = "",
     [string]$RuntimePython = "",
     [string]$PythonRuntimeArchive = "",
+    [string]$OfflineWebViewInstaller = "",
     [string]$OutDir = "dist",
     [string]$PythonVersionSeries = "3.12",
     [switch]$IncludeWhisper,
@@ -402,10 +403,9 @@ endlocal
 setlocal
 cd /d "%~dp0"
 title Toolbox - Debug Console
-if exist "%~dp0models\whisper" set "TOOLBOX_WHISPER_DIR=%~dp0models\whisper"
-"%~dp0runtime\python.exe" "%~dp0launcher.py" --no-tray %*
+start "" /wait "%~dp0Toolbox.exe" --no-tray %*
 echo.
-echo [debug] Toolbox exited. Press any key to close this window...
+echo [debug] Toolbox exited. Logs: %LOCALAPPDATA%\Toolbox\logs
 pause >nul
 '@
     Set-Content -Path (Join-Path $StageDir "Toolbox-debug.cmd") -Value $debugCmd -Encoding ASCII
@@ -435,6 +435,8 @@ pause >nul
 
 启动：解压后双击 Toolbox.exe，工作台将在独立的 WebView2 窗口打开。
       若系统缺少 WebView2，便携版首次启动会询问是否联网安装 Microsoft 运行时。
+      离线电脑可先在另一台电脑从 Microsoft 下载 Evergreen Standalone Installer (x64)，
+      将安装程序复制到离线电脑运行，再启动 Toolbox。
       关闭窗口时可在托盘继续处理任务；双击托盘图标重新打开工作台。
 停止：右键托盘图标选择「退出」，或双击 stop.cmd。
 调试：双击 Toolbox-debug.cmd 可看到实时日志（排障时用）。
@@ -456,7 +458,6 @@ pause >nul
 
 常见问题
   * 双击没反应：查看 %LOCALAPPDATA%\Toolbox\logs\desktop.log 和 launcher.log
-  * 端口被占用：启动器会自动改用其他端口，无需处理
   * 删除旧结果：直接清理 output 目录，不影响程序
 "@
     Set-Content -Path (Join-Path $StageDir "README-使用说明.txt") -Value $readme -Encoding UTF8
@@ -474,26 +475,20 @@ function New-Icon([string]$StageDir) {
 }
 
 function Invoke-SmokeTest([string]$StageDir) {
-    $python = Join-Path $StageDir "runtime\python.exe"
-    $launcher = Join-Path $StageDir "launcher.py"
-    $dataDir = Join-Path $StageDir ".smoketest-data"
-    $port = 5079
-    $env:TOOLBOX_DATA_DIR = $dataDir
-    Write-Step "冒烟测试：启动打包版服务（端口 $port）…"
-    $process = Start-Process -FilePath $python `
-        -ArgumentList @($launcher, "--no-window", "--no-tray", "--port", "$port") `
-        -WorkingDirectory $StageDir -PassThru -WindowStyle Hidden
+    $temporary = (Resolve-Path ([IO.Path]::GetTempPath())).Path
+    $dataDir = Join-Path $temporary ("toolbox-build-smoke-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $dataDir | Out-Null
+    $stdout = Join-Path $dataDir "capabilities.json"
+    Write-Step "冒烟测试：启动打包版桌面后端…"
+    $toolbox = Join-Path $StageDir "Toolbox.exe"
+    $process = Start-Process -FilePath $toolbox -ArgumentList @("--verify-backend", "--data-dir", ('"' + $dataDir + '"')) `
+        -WorkingDirectory $StageDir -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout
     try {
-        $ready = $false
-        for ($i = 0; $i -lt 80; $i++) {
-            Start-Sleep -Milliseconds 500
-            try {
-                $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 2
-                if ($health.ok) { $ready = $true; break }
-            } catch { }
+        if (-not $process.WaitForExit(55000) -or $process.ExitCode -ne 0) {
+            throw "桌面后端冒烟测试失败，请检查 $dataDir\logs"
         }
-        if (-not $ready) { Fail "冒烟测试失败：服务 40 秒内未就绪，检查 $StageDir\logs\launcher.log" }
-        $caps = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/capabilities" -TimeoutSec 15
+        $caps = Get-Content -Raw -Encoding UTF8 -LiteralPath $stdout | ConvertFrom-Json
+        if (-not $caps.ok) { throw "桌面后端未返回引擎状态，请检查 $dataDir\logs" }
         $engines = ($caps.data.engines | ForEach-Object { "$($_.name)=$($_.available)" }) -join " "
         Write-OK "冒烟测试通过：version=$($caps.data.app.version) engines[$engines]"
         if (-not $SkipEngines) {
@@ -503,12 +498,12 @@ function Invoke-SmokeTest([string]$StageDir) {
             }
         }
     } finally {
-        if ($process -and -not $process.HasExited) {
+        if (-not $process.HasExited) {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         }
-        Start-Sleep -Milliseconds 800
-        Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
-        Remove-Item Env:TOOLBOX_DATA_DIR -ErrorAction SilentlyContinue
+        if ($caps.ok -and (Split-Path -Parent (Resolve-Path -LiteralPath $dataDir).Path) -eq $temporary) {
+            Remove-Item -Recurse -LiteralPath $dataDir -Force
+        }
     }
 }
 
@@ -571,14 +566,24 @@ function New-Zip([string]$StageDir, [string]$DistRoot, [string]$Version) {
 
 # ── 主流程 ─────────────────────────────────────────────────
 $Version = Resolve-Version
-$DistRoot = Join-Path $Root $OutDir
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { Fail "版本号必须为三段数字，例如 2.3.0" }
+$DistRoot = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
+$DistRoot = [IO.Path]::GetFullPath($DistRoot)
 $Stage = Join-Path $DistRoot "Toolbox-Portable-$Version-x64"
 
 $drive = Get-PSDrive C
 if ($drive.Free -lt 3GB) { Fail "C 盘剩余空间不足 3 GB，无法构建。" }
 
 Write-Step "构建 多媒体工具箱 $Version → $Stage"
-if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+if (Test-Path -LiteralPath $Stage) {
+    $existing = Get-Item -LiteralPath $Stage
+    $parent = (Resolve-Path -LiteralPath $DistRoot).Path
+    if ((Split-Path -Parent $existing.FullName) -ne $parent -or
+        ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Fail "拒绝清理重解析点或构建目录以外的路径：$Stage"
+    }
+    Remove-Item -LiteralPath $existing.FullName -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 Copy-AppSources -StageDir $Stage
@@ -612,7 +617,7 @@ if ($SkipEngines) {
 Slim-Runtime -StageDir $Stage
 New-LaunchScripts -StageDir $Stage -Version $Version
 New-Icon -StageDir $Stage
-& (Join-Path $PSScriptRoot "build-desktop.ps1") -StageDir $Stage -Version $Version
+& (Join-Path $PSScriptRoot "build-desktop.ps1") -StageDir $Stage -Version $Version -OfflineWebViewInstaller $OfflineWebViewInstaller
 
 if (-not $SkipSmokeTest) { Invoke-SmokeTest -StageDir $Stage }
 

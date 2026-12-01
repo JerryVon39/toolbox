@@ -18,9 +18,8 @@ py app.py                    # 源码模式 http://127.0.0.1:5000（自动打开
 py app.py --port 5055 --no-browser --debug
 # Windows 一键：双击 run.bat（检测 Python/引擎/依赖）
 
-# 桌面形态（与打包版一致：waitress + 托盘 + 自动端口 + 数据目录）
-py -m pip install -r requirements-desktop.txt
-py launcher.py --port 5099 --no-window --no-tray
+# 桌面形态在 WebView2 中使用命名管道
+dist/Toolbox-Portable-2.3.0-x64/Toolbox.exe
 
 # 打包（详见 docs/DISTRIBUTION.md）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1   # 一键：先修编码 → 便携版 → 安装包
@@ -29,7 +28,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-inno.ps1    
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/normalize-encodings.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
-# 停止运行中的桌面实例（校验 runtime.json 的 pid 与服务一致）：runtime\python.exe launcher.py --stop
+# 停止运行中的桌面实例
+dist/Toolbox-Portable-2.3.0-x64/Toolbox.exe --stop
 ```
 
 依赖引擎：`ffmpeg`、`pandoc`、`tesseract`（OCR 语言包可选）。缺失引擎只禁用对应工具，应用仍可启动；首页引擎状态灯可见。源码模式读 PATH；打包模式优先读 `bin/`（详见 `toolbox/config.py` 的 `BIN_DIRS`）。Whisper 为可选依赖（`requirements-whisper.txt`），源码模式缓存于 `~/.cache/whisper`，打包模式缓存于数据目录 `models/whisper`（`TOOLBOX_WHISPER_DIR`）。
@@ -96,7 +96,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 
 ```
 app.py                     # Flask CLI 入口（--host/--port/--debug/--no-browser/--server/--data-dir）
-launcher.py                # 桌面启动器：数据目录/单实例/自动端口/waitress/托盘/浏览器
+launcher.py                # 桌面后端：数据目录、单实例及 Windows 命名管道
 toolbox/                   # Flask 应用包（见上）
 templates/index.html       # 应用外壳（JS 渲染视图，仅保留固定容器）
 static/{css,js}/           # 设计系统 + ES Modules

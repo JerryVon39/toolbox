@@ -23,7 +23,8 @@ from ..helpers import (
     tool_route,
 )
 from ..subprocess_utils import ensure_success, run
-from ..textio import sanitize_html
+from ..textio import ensure_image_count, sanitize_html
+from .images import _open_image, _oriented_page, _page_pixels, _tiff_page_count
 
 bp = Blueprint("documents", __name__)
 
@@ -270,14 +271,22 @@ def ocr():
     try:
         started = time.perf_counter()
         try:
-            with Image.open(str(upload_path)) as image:
-                image.load()
-                # 审计修复 B1：Tesseract 必须有超时，避免请求无限挂起
-                text = pytesseract.image_to_string(
-                    image,
-                    lang=language,
-                    timeout=config.TIMEOUT_TESSERACT,
-                )
+            pages = []
+            total_pixels = 0
+            with _open_image(Image, upload_path) as image:
+                count = ensure_image_count(_tiff_page_count(image), "识别页")
+                for index in range(count):
+                    image.seek(index)
+                    total_pixels += _page_pixels(image, total_pixels, config.IMAGE_PDF_PIXEL_LIMIT)
+                    with _oriented_page(image) as page:
+                        timeout = config.TIMEOUT_TESSERACT
+                        if count > 1:
+                            timeout -= time.perf_counter() - started
+                        if timeout <= 0:
+                            raise RuntimeError("OCR timeout")
+                        pages.append(pytesseract.image_to_string(page, lang=language, timeout=timeout).strip())
+        except ToolError:
+            raise
         except pytesseract.TesseractNotFoundError:
             raise ToolError(
                 "未找到 Tesseract 可执行程序，无法识别图片文字。"
@@ -305,7 +314,9 @@ def ocr():
                 500,
             )
         elapsed = round(time.perf_counter() - started, 1)
-        text = (text or "").strip()
+        text = pages[0]
+        if len(pages) > 1 and any(pages):
+            text = "\n\n".join(f"第 {index} 页\n{page}" for index, page in enumerate(pages, 1))
 
         out_name = f"{safe_stem(upload.filename)}_ocr_{make_id()}.txt"
         out_path = storage.pending_output_path("documents", out_name)

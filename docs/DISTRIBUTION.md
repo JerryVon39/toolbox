@@ -10,7 +10,7 @@
 ### 1.1 安装包（推荐给普通用户）
 
 1. 下载 `Toolbox-Setup-<版本>-x64.exe`，双击安装（**无需管理员权限**，装到当前用户目录）。
-2. 安装器检查 Microsoft Edge WebView2 Runtime，缺少时调用随包提供的 Microsoft 引导程序联网安装。
+2. 安装器检查 Microsoft Edge WebView2 Runtime。缺少时调用随包提供的离线安装程序或联网引导程序。
 3. 从开始菜单、桌面快捷方式或 `Toolbox.exe` 打开独立工作台。关闭窗口后任务可以在托盘继续，从托盘菜单选择「退出 Toolbox」会关闭工作台。
 
 - 安装位置：`%LOCALAPPDATA%\Programs\Toolbox`
@@ -33,7 +33,11 @@ py app.py --port 5055 --no-browser --debug
 
 或双击 `run.bat`。源码模式下数据目录就是仓库内的 `output/`、`uploads/`，与旧版完全一致；`tests/` 的用法也不变。
 
-> 本地保留 `py app.py` / `run.bat` 是刻意设计：分发形态出问题时，源码方式永远可用。
+### 1.4 离线电脑
+
+1. 在有网络的电脑下载 Toolbox 和 Microsoft 的 **Evergreen Standalone Installer（x64）**。在离线电脑先运行 WebView2 安装程序，再安装或启动 Toolbox。带离线运行时的定制包也可以直接补装。 [Microsoft WebView2 下载](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section)
+2. 需要语音识别时，先准备带 Whisper 运行库的包。可以在联网电脑下载所需模型，再将 `.pt` 文件复制到语音识别页面显示的模型目录。默认目录为 `%LOCALAPPDATA%\Toolbox\models\whisper`。
+3. 语音识别页面显示每个模型的缓存状态、下载大小和磁盘剩余空间。已有模型经过校验后可离线转写，联网下载时会显示收到的数据量。
 
 ---
 
@@ -54,6 +58,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -
 # 带 AI 语音识别（体积 +0.8~2.5 GB）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -IncludeWhisper -WhisperModels "base"
 ```
+
+如需随包提供 WebView2 离线安装程序，构建便携目录时传入 `-OfflineWebViewInstaller <Microsoft 离线安装程序路径>`。构建会校验 Microsoft 签名。使用该目录构建的安装程序也会优先从包内补装运行时。
 
 > **脚本编码注意**：`.ps1/.iss/.cmd` 必须是 UTF-8 with BOM，否则 Windows PowerShell 5.1 会把中文按 ANSI 解析而产生假的语法错误。部分编辑器/AI 工具保存时会丢 BOM——改过脚本后先跑 `scripts/normalize-encodings.ps1`（`build-release.ps1` 会自动执行）。
 
@@ -107,15 +113,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 
 ```
 安装目录（%LOCALAPPDATA%\Programs\Toolbox 或便携目录）
-├─ Toolbox.exe            # WebView2 桌面窗口、托盘和服务生命周期
+├─ Toolbox.exe            # WebView2 桌面窗口、托盘和后端进程管理
 ├─ Toolbox.cmd / Toolbox-debug.cmd / stop.cmd / stop-silent.cmd
-├─ launcher.py            # 选端口并启动 waitress，兼容源码运行
+├─ launcher.py            # 启动桌面命名管道后端
 ├─ prerequisites/        # WebView2 引导程序与许可文件
 ├─ app.py                 # Flask CLI（保留源码用法）
 ├─ toolbox/ static/ templates/      # 不随包附带 docs/（内部设计/审计文档）
 ├─ runtime/               # 内置 Python（不加入 git）
-├─ bin/                   # 便携引擎（ffmpeg/pandoc/tesseract…）
-└─ runtime.json           # 运行中实例的端口/pid（退出时删除）
+└─ bin/                   # 便携引擎（ffmpeg/pandoc/tesseract…）
 
 数据目录（默认 %LOCALAPPDATA%\Toolbox，可用 TOOLBOX_DATA_DIR 覆盖）
 ├─ output/                # 结果文件 + .history.json
@@ -129,22 +134,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 - 打包模式：数据目录 = `%LOCALAPPDATA%\Toolbox`；日志写 `logs\toolbox.log`。
 - 引擎查找顺序：`<应用>/bin` → `<数据>/bin` → `<数据>/components/bin` → PATH。因此打包版优先用自带引擎，不读系统里版本不一致的二进制。
 
-## 5. 启动器与端口
+## 5. 桌面窗口与本地通信
 
-`launcher.py` 行为：
-
-- 默认从 `5000` 起（`TOOLBOX_PORT` 或 `--port` 可覆盖）找空闲端口：2.1.1 起用**独占绑定**探测（Windows 上 `SO_EXCLUSIVEADDRUSE`，不再只看 connect 结果），避免「看似空闲、实际已被占用」导致启动失败；
-- 端口确认可用后启动 waitress（桌面模式）或 Flask（`--server flask`），等 `/api/health` 返回 `ok` 才写 `runtime.json`（含 `port`/`pid`/`started_at`/`url`）——不会留下指向失败进程的陈旧记录；
-- 单实例按**数据目录**判重（互斥名由数据目录路径哈希得到）：同一数据目录只允许一个实例，安装版与便携版互不干扰；
-- 默认自动打开浏览器（Edge/Chrome `--app` 优先，退回默认浏览器），`--no-browser` 关闭；
-- 托盘模式（`pystray` 可用时）：打开浏览器 / 退出；`--no-window` 供快捷方式使用，不弹控制台；
-- 已有实例运行时：直接打开已有页面（读取 `runtime.json` 并校验 `/api/health`），避免重复监听；
-- `--stop`：停止由 `runtime.json` 记录的实例——先核对 `/api/health` 返回的 `pid` 与记录一致再终止，不一致则拒绝（防止误杀被系统复用的 pid）；
-- 数据目录不可写或运行时启动失败：弹 Windows 错误对话框并写日志（不再静默退出、无任何提示）；
-- 启动器设 `sys.dont_write_bytecode=True`：不在程序目录生成 `__pycache__`；
-- 可用参数：`--port`、`--host`、`--no-browser`、`--no-window`、`--server flask|waitress`、`--data-dir`、`--stop`。
-
-> 端口随机/可配的意义：避免 5000 与用户本机其他 Flask 应用冲突。
+- `Toolbox.exe` 在 WebView2 内拦截工作台本地请求，通过 Windows 命名管道调用 Python 后端。桌面进程及其后端无 TCP 监听，也无需 `runtime.json`。
+- 安装版和便携版共用数据目录时只运行一个实例。重新双击启动程序会恢复已有窗口。关闭窗口可保留托盘和后台任务，从托盘退出或运行 `Toolbox.exe --stop` 会停止后端和它启动的处理进程。
+- 使用 `Toolbox.exe --data-dir <目录>` 可单独验证或同时运行独立数据目录。使用 `--no-tray` 时关闭窗口即退出。
+- 源码调试仍可通过 `py app.py --port 5099` 在本地浏览器中运行。
 
 ## 6. 合规、签名与体积
 
@@ -157,10 +152,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 
 | 现象 | 处理 |
 | --- | --- |
-| 双击后没反应 | 用 `Toolbox-debug.cmd` 看控制台报错；或检查 `%LOCALAPPDATA%\Toolbox\logs\toolbox.log` |
-| 停止程序 | 右键托盘「退出」；或双击 `stop.cmd`；命令行 `runtime\python.exe launcher.py --stop` |
+| 双击后没反应 | 检查 `%LOCALAPPDATA%\Toolbox\logs\desktop.log`、`launcher.log` 和 `toolbox.log` |
+| 停止程序 | 右键托盘「退出」，或运行 `Toolbox.exe --stop` |
 | 桌面窗口无法启动 | 检查 `%LOCALAPPDATA%\Toolbox\logs\desktop.log` 和 `launcher.log`，或运行 `Toolbox-debug.cmd` |
-| 端口被占用 | 启动器会自动换端口；也可 `launcher.py --port 5099` |
 | 杀软拦截 | 添加信任；正式发布请签名 |
 | 某工具不可用 | 首页引擎状态灯会显示缺失；检查 `bin\` 是否缺 exe 或 `tessdata` |
 | 想彻底删除 | 卸载应用（删应用目录），再手动删 `%LOCALAPPDATA%\Toolbox` |
@@ -172,7 +166,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 
 ## 9. 本机构建验证记录（2026-10-24）
 
-### 9.1 Toolbox 2.1.1（第二轮修复版，当前交付）
+### 9.1 Toolbox 2.1.1（历史版本）
 
 | 项 | 结果 |
 | --- | --- |

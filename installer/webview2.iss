@@ -18,6 +18,7 @@ end;
 function EnsureWebView2(): String;
 var
   ExitCode: Integer;
+  InstallerName: String;
 begin
   Result := '';
   if HasWebView2() then
@@ -25,12 +26,17 @@ begin
     Log('WebView2 Runtime detected.');
     Exit;
   end;
-  Log('WebView2 Runtime missing. Running Microsoft Evergreen bootstrapper.');
-  ExtractTemporaryFile(WebViewBootstrapper);
-  if Exec(ExpandConstant('{tmp}\' + WebViewBootstrapper), '/silent /install', '',
+#ifdef BundledOfflineWebView
+  InstallerName := 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe';
+#else
+  InstallerName := WebViewBootstrapper;
+#endif
+  Log('WebView2 Runtime missing. Launching ' + InstallerName);
+  ExtractTemporaryFile(InstallerName);
+  if Exec(ExpandConstant('{tmp}\' + InstallerName), '/silent /install', '',
       SW_HIDE, ewWaitUntilTerminated, ExitCode) then
     Log('WebView2 bootstrapper exit code: ' + IntToStr(ExitCode));
   if not HasWebView2() then
-    Result := '未能安装 Microsoft Edge WebView2 Runtime。请检查网络连接后重试，' +
-      '或先从 Microsoft 安装 WebView2 Evergreen 离线运行时。';
+    Result := '未能安装 Microsoft Edge WebView2 Runtime。离线电脑请先从 Microsoft 下载并运行 ' +
+      'WebView2 Evergreen Standalone Installer（x64），再启动本安装程序。';
 end;

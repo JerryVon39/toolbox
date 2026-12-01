@@ -1,5 +1,5 @@
 /**
- * registry.js — the single source of truth for the 23 tools.
+ * registry.js — tool catalog and lookup helpers.
  *
  * Content follows docs/TOOLS.md exactly; schema follows docs/DESIGN.md §6.
  * No DOM, no side effects: pure data plus tiny lookup helpers.
@@ -12,6 +12,31 @@ export const GROUPS = [
   { id: "image", name: "图片", code: "IMG", icon: "image", en: "IMAGE" },
   { id: "text", name: "文本与工具", code: "TXT", icon: "braces", en: "TEXT & TOOLS" },
 ];
+
+const CSV_DELIMITER = {
+  type: "select",
+  name: "delimiter",
+  label: "分隔符",
+  value: "comma",
+  options: [
+    { value: "comma", label: "逗号 (,)" },
+    { value: "semicolon", label: "分号 (;)" },
+    { value: "tab", label: "制表符 (Tab)" },
+    { value: "pipe", label: "竖线 (|)" },
+  ],
+};
+
+const CSV_VALUES = {
+  type: "select",
+  name: "values",
+  label: "单元格格式",
+  value: "text",
+  options: [
+    { value: "text", label: "普通表格" },
+    { value: "json", label: "JSON 值（保留类型）" },
+  ],
+  note: "JSON 值模式区分空字符串、null 和缺失字段。往返转换时两端都选择此模式。",
+};
 
 export const TOOLS = [
   /* ------------------------------- voice ------------------------------- */
@@ -192,7 +217,7 @@ export const TOOLS = [
     id: "burn-subtitles",
     group: "media",
     name: "字幕烧录",
-    desc: "把 SRT 字幕直接渲染进视频画面，导出带字幕的 MP4。",
+    desc: "将 SRT、ASS 或 SSA 渲染进视频画面，支持整体调整时间轴。",
     icon: "captions",
     keywords: "字幕 烧录 压制 srt 视频 mp4 硬字幕 字幕嵌入",
     accept: "video/*",
@@ -208,10 +233,15 @@ export const TOOLS = [
       {
         type: "file",
         name: "srt",
-        label: "SRT 字幕文件",
-        accept: ".srt",
+        label: "字幕文件",
+        accept: ".srt,.ass,.ssa",
         required: true,
-        hint: "上传与视频时间轴对应的 SRT，或从字幕转换、语音识别的结果中选用。",
+        hint: "上传 SRT、ASS 或 SSA，或从字幕转换、语音识别结果中选用。",
+      },
+      {
+        type: "number", name: "offset_ms", label: "字幕偏移", value: "0",
+        min: -86400000, max: 86400000, step: 1, suffix: "毫秒",
+        note: "正值延后，负值提前。例如 1000 表示字幕晚 1 秒出现。",
       },
     ],
     result: { preview: "auto", kind: "file" },
@@ -221,17 +251,17 @@ export const TOOLS = [
     id: "subtitle-convert",
     group: "media",
     name: "字幕格式转换",
-    desc: "批量将 ASS、SSA 转成 UTF-8 SRT，保留时间轴和文字，移除样式、位置和特效。",
+    desc: "批量将 ASS、SSA 转为纯文字 SRT，或将 SRT 转为带基础样式的 ASS。",
     icon: "captions",
     keywords: "字幕 转换 ASS SSA SRT 编码 时间轴 subtitle",
-    accept: ".ass,.ssa",
-    acceptLabel: "ASS · SSA",
+    accept: ".ass,.ssa,.srt",
+    acceptLabel: "ASS · SSA · SRT",
     upload: { field: "file", multiple: true, maxFiles: 20, maxBytes: 4 * 1024 * 1024 },
     endpoint: "/api/media/subtitle-convert",
     body: "multipart",
     engine: null,
     outputHint: "output/media/",
-    primary: "转换为 SRT",
+    primary: "转换字幕",
     custom: null,
     fields: [
       {
@@ -250,6 +280,10 @@ export const TOOLS = [
           { value: "shift_jis", label: "Shift-JIS" },
           { value: "windows-1252", label: "Windows-1252" },
         ],
+      },
+      {
+        type: "number", name: "font_size", label: "ASS 字号", value: "48",
+        min: 16, max: 120, step: 1, note: "仅用于 SRT 转 ASS，按 1080p 画面设定。",
       },
     ],
     result: { preview: "none", kind: "files" },
@@ -386,6 +420,25 @@ export const TOOLS = [
     result: { preview: "auto", kind: "files" },
   },
   {
+    id: "pdf-pages",
+    group: "document",
+    name: "PDF 页面管理",
+    desc: "预览、重排、旋转或移除页面，另存为新 PDF。",
+    icon: "frames",
+    keywords: "pdf 页面管理 缩略图 旋转 删页 排序",
+    accept: ".pdf",
+    acceptLabel: "PDF",
+    upload: { field: "file", multiple: false },
+    endpoint: "/api/pdf/pages",
+    body: "multipart",
+    engine: "pypdf",
+    outputHint: "output/documents/",
+    primary: "另存 PDF",
+    custom: "pdf-pages",
+    fields: [],
+    result: { preview: "auto", kind: "file" },
+  },
+  {
     id: "pdf-extract",
     group: "document",
     name: "提取文本",
@@ -431,12 +484,12 @@ export const TOOLS = [
     id: "image-convert",
     group: "image",
     name: "图片格式转换",
-    desc: "在 PNG、JPEG、WebP 等格式之间转换，可控制压缩质量。",
+    desc: "批量转换 PNG、JPEG、WebP 等图片格式，可控制压缩质量。",
     icon: "image",
     keywords: "图片 格式 转换 png jpg jpeg webp bmp tiff gif pillow 压缩质量",
     accept: "image/*",
     acceptLabel: "PNG · JPG · WEBP · BMP · TIFF · GIF",
-    upload: { field: "file", multiple: false },
+    upload: { field: "file", multiple: true, sequential: true, maxFiles: 20 },
     endpoint: "/api/image/convert",
     body: "multipart",
     engine: "Pillow",
@@ -466,12 +519,12 @@ export const TOOLS = [
     id: "image-resize",
     group: "image",
     name: "图片缩放",
-    desc: "按百分比缩放图片尺寸，保持宽高比。",
+    desc: "按百分比批量缩放图片，保持宽高比。",
     icon: "resize",
     keywords: "图片 缩放 尺寸 resize 百分比 分辨率 宽高",
     accept: "image/*",
     acceptLabel: "PNG · JPG · WEBP · BMP · TIFF · GIF",
-    upload: { field: "file", multiple: false },
+    upload: { field: "file", multiple: true, sequential: true, maxFiles: 20 },
     endpoint: "/api/image/resize",
     body: "multipart",
     engine: "Pillow",
@@ -564,7 +617,7 @@ export const TOOLS = [
     outputHint: "output/documents/",
     primary: "转换为 JSON",
     custom: null,
-    fields: [],
+    fields: [CSV_DELIMITER, CSV_VALUES],
     result: { preview: "none", kind: "file" },
   },
   {
@@ -583,7 +636,20 @@ export const TOOLS = [
     outputHint: "output/documents/",
     primary: "转换为 CSV",
     custom: null,
-    fields: [],
+    fields: [
+      CSV_DELIMITER,
+      {
+        type: "select",
+        name: "encoding",
+        label: "输出编码",
+        value: "utf-8",
+        options: [
+          { value: "utf-8", label: "UTF-8" },
+          { value: "utf-8-sig", label: "UTF-8 BOM（Excel）" },
+        ],
+      },
+      CSV_VALUES,
+    ],
     result: { preview: "none", kind: "file" },
   },
   {

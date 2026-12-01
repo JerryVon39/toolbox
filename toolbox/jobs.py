@@ -18,7 +18,7 @@ TASK_TTL_SECONDS = 60 * 60
 # 同时存在的任务上限（含处理中 + 待轮询完成的终态任务）
 MAX_TASKS = 20
 
-_TERMINAL_STATUSES = frozenset({"done", "error"})
+_TERMINAL_STATUSES = frozenset({"done", "error", "cancelled"})
 
 _tasks: dict[str, dict[str, Any]] = {}
 _lock = threading.Lock()
@@ -90,11 +90,24 @@ def update(task_id: str, **fields: Any) -> None:
         task = _tasks.get(task_id)
         if task is None:
             return
-        task.update(fields)
-        task["updated_at"] = time.time()
-        status = str(task.get("status") or "")
-        if status in _TERMINAL_STATUSES and not task.get("finished_at"):
-            task["finished_at"] = task["updated_at"]
+        _update_locked(task, fields)
+
+
+def _update_locked(task: dict[str, Any], fields: dict[str, Any]) -> None:
+    task.update(fields)
+    task["updated_at"] = time.time()
+    if task.get("status") in _TERMINAL_STATUSES and not task.get("finished_at"):
+        task["finished_at"] = task["updated_at"]
+
+
+def transition(task_id: str, expected: str, **fields: Any) -> bool:
+    """Change state only if another caller has not changed it first."""
+    with _lock:
+        task = _tasks.get(task_id)
+        if task is None or task.get("status") != expected:
+            return False
+        _update_locked(task, fields)
+        return True
 
 
 def get(task_id: str) -> dict[str, Any] | None:

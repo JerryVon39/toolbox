@@ -1,12 +1,18 @@
-"""PDF 工具：合并、拆分、提取文本、压缩（pypdf / pdfplumber 惰性导入）。"""
+"""PDF 合并、拆分、页面管理、文本提取和压缩。"""
 
 from __future__ import annotations
 
+import base64
+import io
+import json
+import math
 import re
 import shutil
+import threading
 import time
+from pathlib import PurePath
 
-from flask import Blueprint, request
+from flask import Blueprint, Response, current_app, request
 
 from .. import storage
 from ..helpers import (
@@ -121,6 +127,36 @@ def _pdf_file_storage():
 # ── 合并 ───────────────────────────────────────────────────
 
 
+def _copy_attachments(reader, writer, used_names: set[str]) -> None:
+    for attachment in reader.attachment_list:
+        original = attachment.name
+        path = PurePath(original)
+        name = original
+        number = 2
+        while name.casefold() in used_names:
+            name = f"{path.stem} ({number}){path.suffix}"
+            number += 1
+        writer.add_attachment(name, attachment.content)
+        used_names.add(name.casefold())
+
+
+def _prefix_form_fields(reader, document_number: int) -> None:
+    from pypdf.generic import DictionaryObject, NameObject, TextStringObject
+
+    reference = reader.root_object.get("/AcroForm")
+    if reference is None:
+        return
+    form = reference.get_object()
+    if not isinstance(form, DictionaryObject):
+        return
+    for index, reference in enumerate(form.get("/Fields", ()), 1):
+        field = reference.get_object()
+        if not isinstance(field, DictionaryObject):
+            continue
+        name = field.get("/T") or f"field_{index}"
+        field[NameObject("/T")] = TextStringObject(f"document_{document_number}_{name}")
+
+
 @bp.post("/api/pdf/merge")
 @tool_route
 def merge():
@@ -149,18 +185,20 @@ def merge():
     try:
         writer = PdfWriter()
         total_pages = 0
-        for item in storages:
+        attachment_names: set[str] = set()
+        for index, item in enumerate(storages, 1):
             path = storage.save_upload(item, "pdf")
             upload_paths.append(path)
             reader = _open_reader(PdfReader, path)
             readers.append(reader)
-            for page in reader.pages:
-                writer.add_page(page)
             total_pages += len(reader.pages)
+            ensure_pdf_pages(total_pages, "合并后的 PDF")
+            _prefix_form_fields(reader, index)
+            writer.append(reader)
+            _copy_attachments(reader, writer, attachment_names)
 
         if total_pages == 0:
             raise ToolError("这些 PDF 中没有可合并的页面。", "empty_pdf", 400)
-        ensure_pdf_pages(total_pages, "合并后的 PDF")
 
         out_name = f"merged_{make_id()}.pdf"
         out_path = storage.pending_output_path("documents", out_name)
@@ -344,11 +382,16 @@ def split():
             )
 
         outputs: list[dict] = []
+        attachments_omitted = False
+        has_attachments = next(iter(reader.attachment_list), None) is not None
         stem = safe_stem(upload.filename, _FALLBACK_STEM)
         for index, (start, end) in enumerate(groups, 1):
-            writer = PdfWriter()
-            for page_index in range(start, end):
-                writer.add_page(reader.pages[page_index])
+            if start == 0 and end == total:
+                writer = PdfWriter(clone_from=reader)
+            else:
+                writer = PdfWriter()
+                writer.append(reader, pages=(start, end))
+                attachments_omitted |= has_attachments
             out_name = f"{stem}_part{index}_{make_id()}.pdf"
             out_path = storage.pending_output_path("documents", out_name)
             written_paths.append(out_path)
@@ -375,6 +418,7 @@ def split():
                 {"label": "份数", "value": str(len(outputs))},
                 {"label": "总页数", "value": str(total)},
             ],
+            extra={"warnings": ["页面片段未复制文档级附件，可从原 PDF 访问。"]} if attachments_omitted else None,
         )
         storage.record_tool_history(
             data,
@@ -390,6 +434,139 @@ def split():
     finally:
         _close_reader(reader)
         storage.remove_quietly(upload_path)
+
+
+# ── 页面管理 ───────────────────────────────────────────────
+
+
+_PDFIUM_LOCK = threading.Lock()
+
+
+def _read_page_edits(raw: str, total: int) -> list[tuple[int, int]]:
+    try:
+        items = json.loads(raw)
+    except (ValueError, RecursionError):
+        items = None
+    if not isinstance(items, list) or not 1 <= len(items) <= total:
+        raise ToolError("请至少保留一页，并检查导出的页码。", "invalid_pages", 400)
+    edits = []
+    seen = set()
+    for item in items:
+        page = item.get("page") if isinstance(item, dict) else None
+        rotation = item.get("rotation", 0) if isinstance(item, dict) else None
+        if (type(page) is not int or not 1 <= page <= total or page in seen
+                or type(rotation) is not int or rotation not in (0, 90, 180, 270)):
+            raise ToolError("页码必须有效且唯一，旋转角度须为 90 度的倍数。", "invalid_pages", 400)
+        seen.add(page)
+        edits.append((page - 1, rotation))
+    return edits
+
+
+def _pdf_thumbnail(document, index: int) -> str:
+    with _PDFIUM_LOCK:
+        page = document[index]
+        try:
+            width, height = page.get_size()
+            longest_side = max(width, height)
+            if not math.isfinite(longest_side) or min(width, height) <= 0:
+                raise ValueError("invalid page size")
+            bitmap = page.render(scale=min(2, 200 / longest_side), draw_annots=True)
+            try:
+                with io.BytesIO() as output:
+                    bitmap.to_pil().convert("RGB").save(output, format="JPEG", quality=75)
+                    return base64.b64encode(output.getvalue()).decode("ascii")
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+
+
+@bp.post("/api/pdf/pages/preview")
+@tool_route
+def preview_pages():
+    try:
+        from pypdfium2 import PdfDocument
+    except ImportError as exc:
+        raise ToolError("PDF 缩略图组件不可用，请重新安装工具箱依赖。", "engine_missing", 503) from exc
+
+    upload = _pdf_file_storage()
+    path = storage.save_upload(upload, "pdf")
+    try:
+        total = ensure_pdf_pages(_require_readable_pdf(path), "该 PDF")
+        if not total:
+            raise ToolError("该 PDF 没有可调整的页面。", "empty_pdf", 400)
+    except BaseException:
+        storage.remove_quietly(path)
+        raise
+
+    logger = current_app.logger
+
+    def generate():
+        document = None
+        try:
+            yield json.dumps({"total": total}) + "\n"
+            with _PDFIUM_LOCK:
+                document = PdfDocument(path)
+            for index in range(total):
+                try:
+                    image = _pdf_thumbnail(document, index)
+                except Exception:
+                    logger.warning("第 %d 页缩略图生成失败", index + 1, exc_info=True)
+                    image = None
+                yield json.dumps({"page": index + 1, "jpeg": image}) + "\n"
+        except Exception:
+            logger.warning("PDF 缩略图生成失败", exc_info=True)
+            yield json.dumps({"error": "部分页面无法生成缩略图，仍可按页码编辑。"}) + "\n"
+        finally:
+            try:
+                if document is not None:
+                    with _PDFIUM_LOCK:
+                        document.close()
+            finally:
+                storage.remove_quietly(path)
+
+    response = Response(generate(), mimetype="application/x-ndjson", headers={"Cache-Control": "no-store"})
+    response.call_on_close(lambda: storage.remove_quietly(path))
+    return response
+
+
+@bp.post("/api/pdf/pages")
+@tool_route
+def edit_pages():
+    PdfReader, PdfWriter = _pypdf()
+    upload = _pdf_file_storage()
+    upload_path = storage.save_upload(upload, "pdf")
+    reader = None
+    out_path = None
+    try:
+        reader = _open_reader(PdfReader, upload_path)
+        total = ensure_pdf_pages(len(reader.pages), "该 PDF")
+        edits = _read_page_edits(request.form.get("pages", ""), total)
+        order = [page for page, _ in edits]
+        if order == list(range(total)):
+            writer = PdfWriter(clone_from=reader)
+        else:
+            writer = PdfWriter()
+            writer.append(reader, pages=order)
+            if reader.metadata:
+                writer.add_metadata(reader.metadata)
+            _copy_attachments(reader, writer, set())
+        for page, (_, rotation) in zip(writer.pages, edits):
+            if rotation:
+                page.rotate(rotation)
+
+        filename = clean_basename(upload.filename)
+        stem = safe_stem(filename, _FALLBACK_STEM)
+        out_path = storage.pending_output_path("documents", f"{stem}_pages_{make_id()}.pdf")
+        writer.write(str(out_path))
+        entry = storage.publish_output("documents", out_path)
+        meta = [{"label": "页数", "value": str(len(edits))}]
+        data = storage.result_data("file", files=[entry], meta=meta, preview=storage.preview_for_file(entry))
+        storage.record_tool_history(data, filename, "pdf-pages", "PDF 页面管理")
+        return ok(data, "已另存调整后的 PDF")
+    finally:
+        _close_reader(reader)
+        storage.remove_quietly(upload_path, out_path)
 
 
 # ── 提取文本 ───────────────────────────────────────────────

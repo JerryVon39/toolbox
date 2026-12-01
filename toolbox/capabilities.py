@@ -128,7 +128,7 @@ def _probe_whisper() -> dict:
         return _engine(
             "whisper", "Whisper", False,
             detail="",
-            hint="运行 pip install openai-whisper 后可使用语音识别。",
+            hint="使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
         )
     return _engine(
         "whisper", "Whisper", True,

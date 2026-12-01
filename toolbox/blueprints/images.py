@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import time
+import unicodedata
 from contextlib import contextmanager, suppress
+from pathlib import Path
+from zipfile import ZIP_STORED, ZipFile
 
 from flask import Blueprint, request
 
@@ -11,7 +15,9 @@ from .. import config, storage
 from ..textio import ensure_image_count
 from ..helpers import (
     ToolError,
+    clean_basename,
     format_size,
+    json_body,
     make_id,
     ok,
     parse_float,
@@ -47,6 +53,14 @@ def _ensure_pixels(pixels: int, limit: int, label: str) -> None:
         )
 
 
+def _page_pixels(image, used_pixels=0, total_limit=None):
+    pixels = image.width * image.height
+    _ensure_pixels(pixels, config.IMAGE_PIXEL_LIMIT, "原图片")
+    if total_limit is not None:
+        _ensure_pixels(used_pixels + pixels, total_limit, "本批图片")
+    return pixels
+
+
 @contextmanager
 def _open_image(Image, path, *, used_pixels=0, total_limit=None):
     """Check the image header and memory budget before decoding the pixels."""
@@ -54,10 +68,7 @@ def _open_image(Image, path, *, used_pixels=0, total_limit=None):
     try:
         try:
             image = Image.open(str(path))
-            pixels = image.width * image.height
-            _ensure_pixels(pixels, config.IMAGE_PIXEL_LIMIT, "原图片")
-            if total_limit is not None:
-                _ensure_pixels(used_pixels + pixels, total_limit, "本批图片")
+            _page_pixels(image, used_pixels, total_limit)
             image.load()
         except ToolError:
             raise
@@ -75,6 +86,51 @@ def _open_image(Image, path, *, used_pixels=0, total_limit=None):
         if image is not None:
             with suppress(OSError):
                 image.close()
+
+
+@contextmanager
+def _oriented_page(image):
+    from PIL import ImageOps
+
+    image.load()  # The TIFF decoder may already have applied the orientation.
+    if image.getexif().get(274, 1) in (2, 3, 4, 5, 6, 7, 8):
+        with ImageOps.exif_transpose(image) as oriented:
+            yield oriented
+    else:
+        yield image
+
+
+def _tiff_page_count(image):
+    return image.n_frames if image.format == "TIFF" else 1
+
+
+def _scaled_size(image, percent):
+    return tuple(max(1, round(side * percent / 100.0)) for side in image.size)
+
+
+def _save_tiff_pages(Image, image, out_path, percent=None):
+    count = ensure_image_count(_tiff_page_count(image), "TIFF 页面")
+    resampling = getattr(Image, "Resampling", Image)
+    pages = []
+    input_pixels = output_pixels = 0
+    limit = config.IMAGE_PDF_PIXEL_LIMIT
+    try:
+        for index in range(count):
+            image.seek(index)
+            input_pixels += _page_pixels(image, input_pixels, limit)
+            with _oriented_page(image) as page:
+                width, height = page.size if percent is None else _scaled_size(page, percent)
+                pixels = width * height
+                _ensure_pixels(pixels, config.IMAGE_PIXEL_LIMIT, "缩放结果")
+                _ensure_pixels(output_pixels + pixels, limit, "TIFF 所有页面")
+                output_pixels += pixels
+                pages.append(page.copy() if percent is None else page.resize((width, height), resampling.LANCZOS))
+        pages[0].save(str(out_path), format="TIFF", save_all=True, append_images=pages[1:])
+    except (OSError, ValueError, EOFError) as exc:
+        raise ToolError("无法读取或保存完整的 TIFF 页面，请检查原文件。", "invalid_tiff_pages", 400) from exc
+    finally:
+        for page in pages:
+            page.close()
 
 
 def _flatten_to_rgb(Image, image):
@@ -116,14 +172,14 @@ def _save_image(Image, image, out_path, target_fmt: str, quality: int | None = N
         )
 
 
-def _is_animated_gif(image) -> bool:
-    return image.format == "GIF" and getattr(image, "is_animated", False)
+def _is_supported_animation(image) -> bool:
+    return image.format in {"GIF", "PNG", "WEBP"} and getattr(image, "is_animated", False)
 
 
 def _save_animation(Image, image, out_path, target_fmt, *, size=None, quality=None):
     if target_fmt not in {"GIF", "PNG", "WEBP"}:
         raise ToolError(
-            "所选格式无法保留 GIF 动画。请选择 GIF、WebP 或 PNG（APNG）。",
+            "所选格式无法保留动画。请选择 GIF、WebP 或 PNG（APNG）。",
             "animation_format_required",
             400,
         )
@@ -131,6 +187,12 @@ def _save_animation(Image, image, out_path, target_fmt, *, size=None, quality=No
     _ensure_pixels(width * height * image.n_frames, config.IMAGE_PIXEL_LIMIT, "动画所有帧")
     repeat = image.info.get("loop")
     default_image = image.format == "PNG" and bool(image.info.get("default_image"))
+    if default_image and target_fmt != "PNG":
+        raise ToolError(
+            "这张 APNG 有独立封面，所选格式无法保留。请选择 PNG 保留封面和动画。",
+            "animation_cover_requires_png",
+            400,
+        )
     resampling = getattr(Image, "Resampling", Image)
     frames = []
     durations = []
@@ -151,8 +213,12 @@ def _save_animation(Image, image, out_path, target_fmt, *, size=None, quality=No
         options = {"save_all": True, "append_images": frames[1:], "duration": durations}
         if target_fmt == "GIF":
             options.update(disposal=2, optimize=False)
-            if repeat is not None:
+            if image.format == "GIF" and repeat is not None:
                 options["loop"] = repeat
+            elif repeat == 0:
+                options["loop"] = 0
+            elif repeat is not None and repeat > 1:
+                options["loop"] = repeat - 1
         else:
             # A GIF repeat count excludes the initial play. APNG and WebP count total plays.
             options["loop"] = (0 if repeat == 0 else (repeat or 0) + 1) if image.format == "GIF" else (repeat or 0)
@@ -206,10 +272,19 @@ def image_convert():
             width, height = image.size
             out_name = f"{safe_stem(upload.filename)}_img_{make_id()}.{out_ext}"
             out_path = storage.pending_output_path("documents", out_name)
-            if _is_animated_gif(image):
+            if _tiff_page_count(image) > 1:
+                if target_fmt != "TIFF":
+                    raise ToolError(
+                        "这是多页 TIFF。请选择 TIFF 保留所有页面，或用「图片转 PDF」生成多页 PDF。",
+                        "multipage_tiff_requires_tiff", 400,
+                    )
+                _save_tiff_pages(Image, image, out_path)
+            elif _is_supported_animation(image):
                 _save_animation(Image, image, out_path, target_fmt, quality=quality)
             else:
-                _save_image(Image, image, out_path, target_fmt, quality)
+                with _oriented_page(image) as oriented:
+                    width, height = oriented.size
+                    _save_image(Image, oriented, out_path, target_fmt, quality)
         elapsed = round(time.perf_counter() - started, 1)
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
@@ -264,22 +339,27 @@ def image_resize():
     try:
         with _open_image(Image, upload_path) as image:
             width, height = image.size
-            new_width = max(1, int(round(width * percent / 100.0)))
-            new_height = max(1, int(round(height * percent / 100.0)))
+            new_width, new_height = _scaled_size(image, percent)
             _ensure_pixels(new_width * new_height, config.IMAGE_PIXEL_LIMIT, "缩放结果")
             size = (new_width, new_height)
-            animated = image.format in {"GIF", "PNG", "WEBP"} and getattr(image, "is_animated", False)
-            if animated:
+            animated = _is_supported_animation(image)
+            multipage = _tiff_page_count(image) > 1
+            if animated or multipage:
                 target_fmt = image.format
                 out_ext = target_fmt.lower()
             out_name = f"{safe_stem(upload.filename)}_resize_{make_id()}.{out_ext}"
             out_path = storage.pending_output_path("documents", out_name)
             if animated:
                 _save_animation(Image, image, out_path, target_fmt, size=size)
+            elif multipage:
+                _save_tiff_pages(Image, image, out_path, percent)
             else:
                 resampling = getattr(Image, "Resampling", Image)
-                with image.resize(size, resampling.LANCZOS) as resized:
-                    _save_image(Image, resized, out_path, target_fmt)
+                with _oriented_page(image) as oriented:
+                    width, height = oriented.size
+                    size = new_width, new_height = _scaled_size(oriented, percent)
+                    with oriented.resize(size, resampling.LANCZOS) as resized:
+                        _save_image(Image, resized, out_path, target_fmt)
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
             raise ToolError("图片缩放没有生成有效输出，请重试。", "output_missing", 500)
@@ -305,6 +385,66 @@ def image_resize():
         raise
     finally:
         storage.remove_quietly(upload_path)
+
+
+def _zip_image_name(source_name: str, path: Path, used_names: set[str]) -> str:
+    stem = Path(clean_basename(source_name) or path.name).stem
+    stem = unicodedata.normalize("NFC", stem)
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem)[:100].strip(". ") or "图片"
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", stem, re.IGNORECASE):
+        stem = "_" + stem
+    suffix = path.suffix.lower()
+    name = stem + suffix
+    index = 2
+    while name.casefold() in used_names:
+        name = f"{stem} ({index}){suffix}"
+        index += 1
+    used_names.add(name.casefold())
+    return name
+
+
+@bp.post("/api/image/batch-archive")
+@tool_route
+def image_batch_archive():
+    body = json_body()
+    files = body.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= config.IMAGE_BATCH_LIMIT:
+        raise ToolError(f"请选择 1 至 {config.IMAGE_BATCH_LIMIT} 张已处理的图片。", "invalid_archive_files", 400)
+    tool_id = body.get("tool")
+    if tool_id not in ("image-convert", "image-resize"):
+        raise ToolError("请从图片转换或缩放的结果区打包。", "invalid_archive_tool", 400)
+
+    entries = []
+    used_names: set[str] = set()
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ToolError("要打包的图片信息无效。", "invalid_archive_files", 400)
+        path = storage.resolve_output_file("documents", item["name"])
+        if path.suffix.lower().lstrip(".") not in config.IMAGE_OUTPUT_EXTS.values():
+            raise ToolError("只能打包已处理的图片文件。", "invalid_archive_type", 400)
+        if not path.is_file():
+            raise ToolError("有图片成品已被清理，请更新结果后重试。", "archive_file_missing", 404)
+        source_name = item.get("source_name")
+        name = _zip_image_name(source_name if isinstance(source_name, str) else "", path, used_names)
+        entries.append((path, name))
+
+    out_path = storage.pending_output_path("documents", f"image_batch_{make_id()}.zip")
+    try:
+        # Image formats are usually already compressed. Write to disk to keep
+        # large TIFF batches out of the request and browser heaps.
+        with ZipFile(out_path, "w", compression=ZIP_STORED, strict_timestamps=False) as archive:
+            for path, name in entries:
+                archive.write(path, arcname=name)
+        entry = storage.publish_output("documents", out_path)
+    except FileNotFoundError as exc:
+        raise ToolError("有图片成品已被清理，请更新结果后重试。", "archive_file_missing", 404) from exc
+    finally:
+        storage.remove_quietly(out_path)
+
+    data = storage.result_data("file", files=[entry], meta=[{"label": "图片", "value": f"{len(entries)} 张"}])
+    tool_name = "图片格式转换" if tool_id == "image-convert" else "图片缩放"
+    storage.record_tool_history(data, f"{len(entries)} 张图片 → {entry['name']}", tool_id, tool_name)
+    return ok(data, "图片已打包")
 
 
 # ── 图片转 PDF ─────────────────────────────────────────────
@@ -336,8 +476,13 @@ def image_to_pdf():
             with _open_image(
                 Image, path, used_pixels=total_pixels, total_limit=config.IMAGE_PDF_PIXEL_LIMIT
             ) as image:
-                total_pixels += image.width * image.height
-                images.append(_flatten_to_rgb(Image, image))
+                count = _tiff_page_count(image)
+                ensure_image_count(len(images) + count, "图片页")
+                for index in range(count):
+                    image.seek(index)
+                    total_pixels += _page_pixels(image, total_pixels, config.IMAGE_PDF_PIXEL_LIMIT)
+                    with _oriented_page(image) as oriented:
+                        images.append(_flatten_to_rgb(Image, oriented))
 
         if len(storages) == 1:
             stem = safe_stem(storages[0].filename, "images")

@@ -11,6 +11,7 @@
 | Flask | 本机 HTTP 服务和页面 | [BSD-3-Clause](https://github.com/pallets/flask/blob/main/LICENSE.txt) |
 | pypdf | PDF 合并、拆分和压缩 | [BSD-3-Clause](https://github.com/py-pdf/pypdf/blob/main/LICENSE) |
 | pdfplumber | PDF 文本提取 | [MIT](https://github.com/jsvine/pdfplumber/blob/stable/LICENSE.txt) |
+| pypdfium2 / PDFium | PDF 页面缩略图 | [pypdfium2 许可和 PDFium 第三方声明](https://github.com/pypdfium2-team/pypdfium2/tree/main/licenses) |
 | Pillow | 图片及动图处理 | [MIT-CMU](https://pillow.readthedocs.io/en/stable/about.html#license) |
 | pytesseract | 调用 Tesseract OCR | [Apache-2.0](https://github.com/madmaze/pytesseract/blob/master/LICENSE) |
 | Python-Markdown | Markdown 预览 | [BSD-3-Clause](https://github.com/Python-Markdown/markdown/blob/master/LICENSE.md) |

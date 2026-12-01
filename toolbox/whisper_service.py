@@ -6,8 +6,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 import threading
 import time
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 from . import config
 from .helpers import ToolError
@@ -53,22 +59,39 @@ def _import_whisper():
     except Exception as exc:  # noqa: BLE001
         raise ToolError(
             "未检测到 Whisper 运行库，语音识别暂不可用。"
-            "请运行 pip install openai-whisper 后重启工具箱。",
+            "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
             "whisper_unavailable",
             503,
         ) from exc
     return whisper
 
 
-def model_is_cached(name: str) -> bool:
-    """检查 ~/.cache/whisper/<model 文件名> 是否存在（不 import whisper）。"""
+def _model_paths(name: str) -> tuple[Path, ...]:
     filename = config.MODEL_FILENAMES.get(str(name or ""))
     if not filename:
-        return False
+        return ()
+    return tuple(dict.fromkeys((
+        config.WHISPER_CACHE_DIR / filename, config.WHISPER_BUNDLED_DIR / filename,
+    )))
+
+
+def model_is_cached(name: str) -> bool:
+    """检查模型文件是否存在（使用前会验证完整性）。"""
     try:
-        return (config.WHISPER_CACHE_DIR / filename).is_file()
+        return any(path.is_file() for path in _model_paths(name))
     except OSError:
         return False
+
+
+def cache_free_bytes() -> int | None:
+    directory = config.WHISPER_CACHE_DIR.resolve()
+    for ancestor in (directory, *directory.parents):
+        if ancestor.is_dir():
+            try:
+                return shutil.disk_usage(ancestor).free
+            except OSError:
+                break
+    return None
 
 
 def models_info() -> list[dict]:
@@ -104,7 +127,55 @@ def is_loaded(name: str) -> bool:
 # ── 加载 / 切换 ────────────────────────────────────────────
 
 
-def ensure_model(name: str):
+def _get_checkpoint(name, url, stage, download_progress) -> Path:
+    urls = urlsplit(url)
+    digest, filename = urls.path.rsplit("/", 2)[1:]
+    paths = _model_paths(name)
+    if urls.scheme != "https" or len(digest) != 64 or paths[0].name != filename:
+        raise ToolError("Whisper 的模型地址与工具箱配置不一致，请检查运行库版本。", "model_config", 500)
+    for path in paths:
+        try:
+            if path.is_file():
+                with path.open("rb") as checkpoint:
+                    checksum = hashlib.sha256()
+                    while chunk := checkpoint.read(1024 * 1024):
+                        checksum.update(chunk)
+                if checksum.hexdigest() == digest:
+                    return path
+        except OSError:
+            continue
+
+    target = paths[0]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage("downloading_model")
+    downloaded = 0
+    checksum = hashlib.sha256()
+    staged = None
+    try:
+        with urlopen(url, timeout=30) as response:
+            length = response.headers.get("Content-Length", "")
+            total = int(length) if length.isascii() and length.isdigit() else None
+            available = shutil.disk_usage(target.parent).free
+            if total is not None and available < total:
+                raise ToolError("模型下载目录空间不足，请清理磁盘或更换数据目录。", "model_disk_space", 507)
+            download_progress(0, total)
+            with NamedTemporaryFile(dir=target.parent, prefix=f".{filename}.", suffix=".part", delete=False) as output:
+                staged = Path(output.name)
+                while chunk := response.read(1024 * 1024):
+                    output.write(chunk)
+                    checksum.update(chunk)
+                    downloaded += len(chunk)
+                    download_progress(downloaded, total)
+        if checksum.hexdigest() != digest:
+            raise ToolError("Whisper 模型文件校验失败，请重新下载。", "model_checksum", 502)
+        staged.replace(target)
+        return target
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
+def ensure_model(name: str, stage=lambda _: None, download_progress=lambda _, __: None):
     """确保指定模型已加载并返回模型对象（调用方应持有 _use_lock）。"""
     with _state_lock:
         if _model is not None and _model_name == name:
@@ -119,7 +190,12 @@ def ensure_model(name: str):
             )
         whisper = _import_whisper()
         try:
-            model = whisper.load_model(name)
+            checkpoint = _get_checkpoint(name, whisper._MODELS[name], stage, download_progress)
+            stage("loading_model")
+            model = whisper.load_model(str(checkpoint))
+            model.set_alignment_heads(whisper._ALIGNMENT_HEADS[name])
+        except ToolError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ToolError(
                 f"加载 Whisper 模型「{name}」失败：{exc}。"
@@ -174,6 +250,7 @@ def transcribe_file(
     model_name: str,
     language: str | None = None,
     stage_callback=None,
+    download_callback=None,
 ) -> dict:
     """执行一次转写（串行使用全局模型）；返回 text/language/segments/model。"""
     if model_name not in config.WHISPER_MODELS:
@@ -188,7 +265,7 @@ def transcribe_file(
 
     with _use_lock:
         stage("loading_model")
-        model = ensure_model(model_name)
+        model = ensure_model(model_name, stage, download_callback or (lambda _, __: None))
         stage("transcribing")
         whisper = _import_whisper()
 

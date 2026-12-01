@@ -29,6 +29,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _harness as H  # noqa: E402
@@ -59,6 +60,7 @@ TOOLS = [
     ("ocr", "图片转文字", "document", True),
     ("pdf-merge", "PDF 合并", "document", True),
     ("pdf-split", "PDF 拆分", "document", True),
+    ("pdf-pages", "PDF 页面管理", "document", True),
     ("pdf-extract", "提取文本", "document", True),
     ("pdf-compress", "PDF 压缩", "document", True),
     ("image-convert", "图片格式转换", "image", True),
@@ -601,6 +603,160 @@ def check_hash_guard(ui: UI):
     ui.shot("hash-guard.png")
 
 
+def check_image_batch(ui: UI):
+    page = ui.page
+    image = H.fixture("alpha.png").read_bytes()
+
+    def switch_tool(tool):
+        page.evaluate("(tool) => { location.hash = '#/tool/' + tool; }", tool)
+        page.wait_for_selector(f'.tool-view[data-tool="{tool}"]')
+
+    for tool, endpoint in (("image-convert", "convert"), ("image-resize", "resize")):
+        ui.goto(f"/#/tool/{tool}", f'.tool-view[data-tool="{tool}"]')
+        if endpoint == "convert":
+            page.locator("#field-format").select_option("png")
+        requests = []
+        names = ["first.png", "retry-one.png", "retry-two.png", "last.png"]
+        path = f"**/api/image/{endpoint}"
+
+        def fail_first_attempt(route):
+            body = route.request.post_data_buffer or b""
+            uploads = re.findall(rb'filename="([^"]+)"', body)
+            requests.append(uploads)
+            if len(uploads) == 1 and uploads[0].startswith(b"retry-") and requests.count(uploads) == 1:
+                route.fulfill(
+                    status=422, content_type="application/json",
+                    body=json.dumps({"ok": False, "error": "请重试这张图片", "code": "test_retry"}),
+                )
+            else:
+                route.continue_()
+
+        page.route(path, fail_first_attempt)
+        try:
+            selected = [names[1], names[0], *names[2:]]
+            page.locator("#primary-file-input").set_input_files([
+                {"name": name, "mimeType": "image/png", "buffer": image} for name in selected
+            ])
+            assert page.locator(".file-queue-name").all_text_contents() == selected
+            row = page.locator(".file-queue-item").nth(1)
+            page.locator("[data-dropzone]").focus()
+            for _ in range(3):
+                page.keyboard.press("Tab")
+            expect(row.locator('[data-move="up"]')).to_be_focused()
+            page.keyboard.press("Space")
+            assert page.locator(".file-queue-name").all_text_contents() == names
+            expect(page.locator('.file-queue-item').first.locator('[data-move="down"]')).to_be_focused()
+            assert page.locator('.file-queue-item').first.locator('[data-move="up"]').is_disabled()
+            switch_tool("qrcode")
+            switch_tool(tool)
+            assert page.locator(".file-queue-name").all_text_contents() == names
+            page.locator("[data-run]").click()
+            page.wait_for_selector(".file-queue-item.has-error", timeout=15000)
+            assert requests == [[name.encode()] for name in names]
+            assert page.locator(".file-queue-name").all_text_contents() == names[1:3]
+            assert page.locator(".file-queue-error").all_text_contents() == ["请重试这张图片"] * 2
+            assert page.locator(".result-card .file-row-name").all_text_contents() == [names[0], names[3]]
+            assert page.locator(".result-card .result-preview").count() == 0
+            switch_tool("qrcode")
+            switch_tool(tool)
+            assert page.locator(".file-queue-error").all_text_contents() == ["请重试这张图片"] * 2
+            assert page.locator(".result-card .file-row-name").all_text_contents() == [names[0], names[3]]
+            with page.expect_download(timeout=15000) as archive:
+                page.get_by_role("button", name="下载 ZIP", exact=True).click()
+            with ZipFile(archive.value.path()) as saved:
+                assert saved.namelist() == [names[0], names[3]]
+                assert all(saved.read(name).startswith(b"\x89PNG\r\n\x1a\n") for name in saved.namelist())
+
+            for index, name in enumerate(names[1:3], start=1):
+                page.get_by_role("button", name=f"重试 {name}", exact=True).click()
+                page.wait_for_function(
+                    "(total) => document.querySelectorAll('.result-card .file-row').length === total",
+                    arg=2 + index, timeout=15000,
+                )
+                assert requests[-1] == [name.encode()]
+            assert len(requests) == 6
+            assert page.locator(".file-queue-item").count() == 0
+            assert page.locator("[data-run]").is_disabled()
+            assert page.locator(".result-card .file-row-name").all_text_contents() == [
+                names[0], names[3], names[1], names[2],
+            ]
+            for link in page.locator(".result-card .result-files a[download]").all():
+                file_response = page.request.get(ui.base + link.get_attribute("href"))
+                assert file_response.ok and file_response.body().startswith(b"\x89PNG\r\n\x1a\n")
+        finally:
+            page.unroute(path, fail_first_attempt)
+
+    names = ["finished.png", "waiting.png", "not-started.png"]
+    requests = []
+    path = "**/api/image/resize"
+
+    def stall_after_first(route):
+        body = route.request.post_data_buffer or b""
+        requests.extend(re.findall(rb'filename="([^"]+)"', body))
+        if len(requests) == 1:
+            route.continue_()
+
+    page.route(path, stall_after_first)
+    try:
+        page.locator("#primary-file-input").set_input_files([
+            {"name": name, "mimeType": "image/png", "buffer": image} for name in names
+        ])
+        with page.expect_request(
+            lambda request: request.url.endswith("/api/image/resize")
+            and b'filename="waiting.png"' in (request.post_data_buffer or b""),
+            timeout=15000,
+        ):
+            page.locator("[data-run]").click()
+        page.locator("[data-cancel]").click()
+        page.wait_for_selector(".result-card .file-row-name", timeout=15000)
+        assert requests == [b"finished.png", b"waiting.png"]
+        assert page.locator(".result-card .file-row-name").all_text_contents() == [names[0]]
+        assert page.locator(".file-queue-name").all_text_contents() == names[1:]
+        assert "服务器可能仍在处理" in page.locator("[data-status]").inner_text()
+        switch_tool("qrcode")
+        switch_tool("image-resize")
+        assert page.locator(".file-queue-name").all_text_contents() == names[1:]
+        with page.expect_request(
+            lambda request: request.url.endswith("/api/image/resize")
+            and b'filename="waiting.png"' in (request.post_data_buffer or b""),
+            timeout=15000,
+        ):
+            page.locator("[data-run]").click()
+        switch_tool("qrcode")
+        switch_tool("image-resize")
+        assert page.locator(".file-queue-name").all_text_contents() == names[1:]
+        assert page.locator(".result-card .file-row-name").all_text_contents() == [names[0]]
+        assert "队列已暂停" in page.locator("[data-status]").inner_text()
+        page.get_by_role("button", name="再次使用", exact=True).click()
+        switch_tool("qrcode")
+        switch_tool("image-resize")
+        assert page.locator(".file-queue-item").count() == 0
+    finally:
+        page.unroute(path, stall_after_first)
+
+
+def check_image_queue_touch_order(ui: UI):
+    browser = ui.page.context.browser
+    context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    try:
+        page = context.new_page()
+        page.goto(ui.base + "/#/tool/image-resize")
+        page.wait_for_selector('.tool-view[data-tool="image-resize"]')
+        image = H.fixture("alpha.png").read_bytes()
+        page.locator("#primary-file-input").set_input_files([
+            {"name": name, "mimeType": "image/png", "buffer": image}
+            for name in ("one.png", "two.png", "three.png")
+        ])
+        first = page.locator(".file-queue-item").first.locator('[data-move="down"]')
+        size = first.evaluate("(button) => [button.offsetWidth, button.offsetHeight]")
+        assert min(size) >= 44, size
+        first.tap()
+        assert page.locator(".file-queue-name").all_text_contents() == ["two.png", "one.png", "three.png"]
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+    finally:
+        context.close()
+
+
 def check_overlay_a11y(ui: UI):
     """检查历史抽屉的焦点管理和命令面板的可访问结构。"""
     page = ui.page
@@ -610,7 +766,10 @@ def check_overlay_a11y(ui: UI):
     page.locator("#historyBtn").click()
     page.wait_for_selector("#historyDrawer.is-open", timeout=5000)
     assert drawer.get_attribute("aria-hidden") == "false"
-    assert drawer.evaluate("(drawer) => drawer.contains(document.activeElement)")
+    page.wait_for_function(
+        "() => document.getElementById('historyDrawer').contains(document.activeElement)",
+        timeout=5000,
+    )
     ui.shot("history-a11y.png", full_page=False)
     page.keyboard.press("Escape")
     page.wait_for_function("() => document.getElementById('historyDrawer').hasAttribute('inert')")
@@ -1090,6 +1249,77 @@ def check_storage_actions(ui: UI):
             page.wait_for_timeout(300)
 
 
+def check_output_cache_after_delete(ui: UI):
+    if not ui.isolated:
+        raise H.SkipTest("仅在隔离服务清理测试输出")
+    page = ui.page
+    ui.goto("/#/tool/image-resize", '.tool-view[data-tool="image-resize"]')
+    sample = H.fixture("alpha.png").read_bytes()
+    page.locator("#primary-file-input").set_input_files([
+        {"name": name, "mimeType": "image/png", "buffer": sample}
+        for name in ("delete-first.png", "delete-later.png")
+    ])
+    page.locator("[data-run]").click()
+    page.wait_for_function("() => document.querySelectorAll('.result-card .file-row').length === 2")
+    rows = page.locator(".result-card .file-row")
+    urls = [row.locator("a[download]").get_attribute("href") for row in rows.all()]
+    rows.first.locator(".file-row-delete").click()
+    with page.expect_response(lambda response: response.request.method == "DELETE" and response.ok):
+        page.locator(".confirm-layer .btn-danger").click()
+    page.wait_for_function("() => document.querySelectorAll('.result-card .file-row').length === 1")
+    assert rows.locator("a[download]").get_attribute("href") == urls[1]
+
+    page.evaluate("location.hash = '#/tool/qrcode'")
+    page.wait_for_selector('.tool-view[data-tool="qrcode"]')
+    _open_storage_via_sidebar(ui)
+    page.get_by_role("button", name="清理全部输出", exact=True).click()
+    with page.expect_response(lambda response: response.url.endswith("/api/storage/clean") and response.ok):
+        page.get_by_role("button", name="全部清理", exact=True).click()
+    page.keyboard.press("Escape")
+    page.evaluate("location.hash = '#/tool/image-resize'")
+    page.wait_for_selector('.tool-view[data-tool="image-resize"]')
+    assert rows.count() == 0
+    for url in urls:
+        assert page.request.get(ui.base + url).status == 404
+    page.locator("#historyBtn").click()
+    page.wait_for_selector("#historyDrawer .history-list")
+    assert page.locator("#historyDrawer a[download]").count() == 0
+    page.keyboard.press("Escape")
+
+    held = []
+
+    def delay_result(route):
+        response = H.http(
+            "POST", "/api/image/resize", base=ui.base, fields={"percent": "50"},
+            files=[H.file_part("file", H.fixture("alpha.png"))],
+        )
+        held.append((route, response))
+
+    page.route("**/api/image/resize", delay_result)
+    try:
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("alpha.png")))
+        page.locator("[data-run]").click()
+        deadline = time.monotonic() + 10
+        while not held and time.monotonic() < deadline:
+            page.wait_for_timeout(100)
+        assert len(held) == 1 and held[0][1].status == 200
+
+        _open_storage_via_sidebar(ui)
+        page.get_by_role("button", name="清理全部输出", exact=True).click()
+        with page.expect_response(lambda response: response.url.endswith("/api/storage") and response.ok):
+            with page.expect_response(lambda response: response.url.endswith("/api/storage/clean") and response.ok):
+                page.get_by_role("button", name="全部清理", exact=True).click()
+        page.keyboard.press("Escape")
+        route, response = held.pop()
+        route.fulfill(status=response.status, content_type="application/json", body=response.body)
+        page.wait_for_selector(".result-busy", state="hidden")
+        assert rows.count() == 0
+    finally:
+        if held:
+            held[0][0].abort()
+        page.unroute("**/api/image/resize", delay_result)
+
+
 def check_storage_dark(ui: UI):
     """WP4：存储面板深色主题截图（全部颜色走令牌）。"""
     page = ui.page
@@ -1363,6 +1593,74 @@ def check_palette_aria_cleared(ui: UI):
     page.wait_for_timeout(300)
     if page.locator(".palette").first.is_visible():
         raise AssertionError("空结果状态下 Esc 未关闭命令面板")
+
+
+def check_pdf_pages(ui: UI):
+    page = ui.page
+    ui.goto("/#/tool/pdf-pages", '.tool-view[data-tool="pdf-pages"]')
+    expect(page.locator(".pdf-pages")).to_be_hidden()
+    page.locator("#primary-file-input").set_input_files(str(H.fixture("multi.pdf")))
+    expect(page.locator(".pdf-page-card img:visible")).to_have_count(3)
+    page.get_by_role("button", name="原第 3 页 前移").press("Enter")
+    cards = page.locator(".pdf-page-card")
+    assert cards.evaluate_all("(cards) => cards.map((card) => card.dataset.pdfPage)") == ["1", "3", "2"]
+    page.get_by_role("button", name="原第 3 页 顺时针旋转 90 度").click()
+    expect(cards.nth(1)).to_contain_text("90°")
+    page.get_by_role("button", name="原第 1 页 移除").click()
+    expect(cards).to_have_count(2)
+    with page.expect_response(lambda response: response.url.endswith("/api/pdf/pages")) as saved:
+        page.get_by_role("button", name="另存 PDF").click()
+    assert saved.value.ok, saved.value.text()
+    expect(page.locator("[data-status]")).to_contain_text("已完成")
+    page.get_by_role("button", name="恢复原始页面").click()
+    expect(cards).to_have_count(3)
+    expect(cards.nth(2)).not_to_contain_text("90°")
+
+
+def check_conversion_resume(ui: UI):
+    page = ui.page
+    route_path = "**/api/ffmpeg/convert/jobs"
+    task_path = route_path + "/ui-convert"
+    state = {"submissions": 0, "cancelled": False}
+
+    def respond(route, data, status=200):
+        route.fulfill(status=status, content_type="application/json",
+                      body=json.dumps({"ok": True, "data": data}))
+
+    def start(route):
+        state["submissions"] += 1
+        respond(route, {"task_id": "ui-convert"}, 202)
+
+    def poll(route):
+        if route.request.method == "DELETE":
+            state["cancelled"] = True
+        status = "cancelled" if state["cancelled"] else "processing"
+        respond(route, {"status": status, "stage": "converting", "progress": 0.42, "elapsed_seconds": 3})
+
+    page.route(route_path, start)
+    page.route(task_path, poll)
+    try:
+        ui.goto("/#/tool/convert", '.tool-view[data-tool="convert"]')
+        page.locator("#field-format").select_option("mp4")
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.mp4")))
+        page.locator("[data-run]").click()
+        expect(page.locator("[data-status]")).to_contain_text("42%")
+        page.evaluate("location.hash = '#/tool/qrcode'")
+        page.wait_for_selector('.tool-view[data-tool="qrcode"]')
+        assert _progress_rail_state(page)["hidden"]
+        page.evaluate("location.hash = '#/tool/convert'")
+        expect(page.locator("[data-status]")).to_contain_text("42%")
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("[data-status]")).to_contain_text("42%")
+        assert state["submissions"] == 1
+        page.get_by_role("button", name="取消转换").click()
+        expect(page.locator(".result-card.is-cancelled")).to_contain_text("未完成文件已清理")
+        assert state["cancelled"]
+        assert page.evaluate("sessionStorage.getItem('toolbox.conversion-task')") is None
+    finally:
+        page.evaluate("sessionStorage.removeItem('toolbox.conversion-task')")
+        page.unroute(route_path, start)
+        page.unroute(task_path, poll)
 
 
 def check_global_progress_reset(ui: UI):
@@ -1703,6 +2001,11 @@ def main(argv=None) -> int:
                     lambda index=index, tool_id=tool_id: ui.check_no_console("流程 " + tool_id, index),
                 )
 
+            index = ui.step("image-batch-flow")
+            reporter.check("图片队列切换保留、键盘排序、重试与 ZIP 下载", lambda: check_image_batch(ui))
+            reporter.check("图片队列可触屏排序", lambda: check_image_queue_touch_order(ui))
+            reporter.check("图片批处理 console 无 error", lambda: ui.check_no_console("图片批处理", index))
+
             index = ui.step("subtitle-convert-flow")
             reporter.check("字幕批量转换、逐文件预览与导入烧录", lambda: check_subtitle_flow(ui))
             reporter.check("字幕转换 console 无 error", lambda: ui.check_no_console("字幕转换", index))
@@ -1814,6 +2117,10 @@ def main(argv=None) -> int:
                 guarded(ui, "r2-progress", lambda: check_global_progress_reset(ui)),
             )
             reporter.check("全局进度条回归 console 无 error", lambda: ui.check_no_console("全局进度条回归", index))
+            index = ui.step("conversion-resume")
+            reporter.check("后台转码切换恢复、刷新恢复与取消", lambda: check_conversion_resume(ui))
+            reporter.check("PDF 页面缩略图、键盘重排、旋转删页与另存", lambda: check_pdf_pages(ui))
+            reporter.check("后台转码 console 无 error", lambda: ui.check_no_console("后台转码", index))
             index = ui.step("r2-number")
             reporter.check(
                 "数字越界客户端拦截（无请求/中文提示/可恢复）",
@@ -1826,6 +2133,10 @@ def main(argv=None) -> int:
                 guarded(ui, "r2-param-clamp", lambda: check_param_clamp(ui)),
             )
             reporter.check("参数夹取回归 console 无 error", lambda: ui.check_no_console("参数夹取回归", index))
+
+            index = ui.step("output-cache")
+            reporter.check("单删和批量清理同步工作台结果及历史下载", lambda: check_output_cache_after_delete(ui))
+            reporter.check("输出同步 console 无 error", lambda: ui.check_no_console("输出同步", index))
 
             # 7. 汇总 console
             reporter.section("汇总")

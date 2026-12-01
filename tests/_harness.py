@@ -25,6 +25,9 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+if os.name == "nt":
+    import _winapi
+
 # ---------------------------------------------------------------- 路径常量
 ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = Path(__file__).resolve().parent
@@ -195,6 +198,12 @@ class ServerHandle:
         self._temp_data = temp_data
         self.data_dir = data_dir
         self._log_file = None
+        self._server_handle = None
+
+    def watch_server(self, pid: int):
+        if os.name == "nt" and pid != self.proc.pid and self._server_handle is None:
+            process_terminate = 0x0001
+            self._server_handle = _winapi.OpenProcess(process_terminate | _winapi.SYNCHRONIZE, False, pid)
 
     def attach_log(self, fh):
         self._log_file = fh
@@ -210,6 +219,15 @@ class ServerHandle:
 
     def stop(self, timeout: float = 10):
         try:
+            if self._server_handle is not None:
+                try:
+                    if _winapi.WaitForSingleObject(self._server_handle, 0) == _winapi.WAIT_TIMEOUT:
+                        _winapi.TerminateProcess(self._server_handle, 0)
+                    if _winapi.WaitForSingleObject(self._server_handle, int(timeout * 1000)) == _winapi.WAIT_TIMEOUT:
+                        raise RuntimeError("测试服务子进程未停止。")
+                finally:
+                    _winapi.CloseHandle(self._server_handle)
+                    self._server_handle = None
             if self.proc.poll() is None:
                 self.proc.terminate()
                 try:
@@ -275,7 +293,14 @@ def start_server(port: int = DEFAULT_PORT, timeout: float = 75, *, keep_data: bo
     temp_data = None if keep_data else tempfile.TemporaryDirectory(prefix="toolbox-qa-data-")
     data_dir = Path(temp_data.name if temp_data else tempfile.mkdtemp(prefix="toolbox-qa-data-"))
     env["TOOLBOX_DATA_DIR"] = str(data_dir)
-    cmd = [sys.executable, "app.py", "--port", str(int(port)), "--no-browser"]
+    pid_file = data_dir / "qa-server.pid"
+    # Windows venv 的 python.exe 可以是启动器。由执行入口的解释器写出自己的 PID。
+    bootstrap = (
+        "import os, runpy, sys; from pathlib import Path; "
+        "Path(sys.argv.pop(1)).write_text(str(os.getpid()), encoding='ascii'); "
+        "runpy.run_path('app.py', run_name='__main__')"
+    )
+    cmd = [sys.executable, "-c", bootstrap, str(pid_file), "--port", str(int(port)), "--no-browser"]
     print(f"  [start] {base} 数据目录：{data_dir}")
     try:
         proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT)
@@ -289,6 +314,7 @@ def start_server(port: int = DEFAULT_PORT, timeout: float = 75, *, keep_data: bo
 
     deadline = time.time() + timeout
     last_error = ""
+    server_pid = None
     while time.time() < deadline:
         if proc.poll() is not None:
             handle.stop()
@@ -297,8 +323,12 @@ def start_server(port: int = DEFAULT_PORT, timeout: float = 75, *, keep_data: bo
                 % (proc.returncode, handle.log_tail())
             )
         try:
+            if server_pid is None:
+                pid = int(pid_file.read_text(encoding="ascii"))
+                handle.watch_server(pid)
+                server_pid = pid
             r = http("GET", "/api/health", base=base, timeout=2)
-            if r.status == 200 and r.json().get("data", {}).get("pid") == proc.pid:
+            if r.status == 200 and r.json().get("data", {}).get("pid") == server_pid:
                 print("  [ready] %s/api/health 200（%.1fs）" % (base, timeout - (deadline - time.time())))
                 return handle
             last_error = "HTTP %s: %s" % (r.status, r.text[:300])

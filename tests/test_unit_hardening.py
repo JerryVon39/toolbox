@@ -20,9 +20,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -277,6 +279,98 @@ class JobsTests(unittest.TestCase):
 
 
 # ================================================================== 失败清理
+class ConversionJobTests(unittest.TestCase):
+    route = "/api/ffmpeg/convert/jobs"
+
+    def setUp(self):
+        from toolbox import create_app
+
+        self.client = create_app().test_client()
+        self.sample = ROOT / "tests" / "fixtures" / "sample.mp4"
+        if not self.sample.exists() or not capabilities.ffprobe_executable():
+            self.skipTest("需要视频夹具和 FFprobe")
+        jobs.clear()
+        self.addCleanup(jobs.clear)
+
+    def _wait_for(self, path, condition):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            task = self.client.get(path).get_json()["data"]
+            if condition(task):
+                return task
+            if task["status"] in ("done", "error", "cancelled"):
+                self.fail(f"意外的转换终态：{task}")
+            time.sleep(0.05)
+        self.fail(f"等待转换状态超时：{task}")
+
+    def _start(self):
+        response = self.client.post(self.route, data={
+            "file": (io.BytesIO(self.sample.read_bytes()), "job-sample.mp4"),
+            "format": "mp4",
+        })
+        self.assertEqual(response.status_code, 202, response.get_json())
+        return self.route + "/" + response.get_json()["data"]["task_id"]
+
+    def test_cancel_kills_ffmpeg_and_removes_partial_output(self):
+        from toolbox.blueprints import convert
+
+        processes = []
+        real_popen = subprocess.Popen
+        real_progress = convert._run_with_progress
+
+        def spawn(command, *args, **kwargs):
+            process = real_popen(command, *args, **kwargs)
+            if "-progress" in command:
+                processes.append((process, Path(command[-1])))
+            return process
+
+        def slower(command, *args):
+            return real_progress([
+                *command[:2], "-readrate", "0.25", *command[2:-1],
+                "-tune", "zerolatency", command[-1],
+            ], *args)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=spawn), mock.patch.object(
+            convert, "_run_with_progress", side_effect=slower,
+        ):
+            path = self._start()
+            try:
+                task = self._wait_for(path, lambda job: 0 < (job["progress"] or 0) < 1)
+                self.assertGreater(task["processed_seconds"], 0)
+                self.assertIsNone(processes[0][0].poll())
+            finally:
+                self.client.delete(path)
+                self._wait_for(path, lambda job: job["status"] == "cancelled")
+        process, partial = processes[0]
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(partial.exists())
+        self.assertFalse((config.OUTPUT_DIRS["conversions"] / partial.name).exists())
+        self.assertEqual(storage.storage_summary()["uploads"]["files"], 0)
+        self.assertEqual(self.client.delete(path).get_json()["data"]["status"], "cancelled")
+
+    def test_late_cancel_does_not_discard_published_result(self):
+        entered, release = threading.Event(), threading.Event()
+        original = storage.publish_output
+
+        def publish(category, path):
+            entered.set()
+            release.wait(10)
+            return original(category, path)
+
+        with mock.patch.object(storage, "publish_output", side_effect=publish):
+            path = self._start()
+            try:
+                self.assertTrue(entered.wait(10))
+                result = self.client.delete(path).get_json()["data"]
+                self.assertEqual(result["status"], "publishing")
+            finally:
+                release.set()
+                self.client.delete(path)
+                terminal = self._wait_for(path, lambda job: job["status"] in ("done", "error", "cancelled"))
+        self.assertEqual(terminal["status"], "done", terminal)
+        self.assertEqual(self.client.delete(path).get_json()["data"]["status"], "done")
+
+
 class CleanupPathsTests(unittest.TestCase):
     def test_cleanup_paths_removes_files_and_dirs(self):
         with tempfile.TemporaryDirectory(prefix="toolbox-unit-cleanup-") as tmp:
@@ -366,6 +460,120 @@ class PdfEncryptionTests(unittest.TestCase):
         from toolbox.blueprints.pdf import _require_readable_pdf
 
         self.assertEqual(_require_readable_pdf(self.plain_path), 2)
+
+
+# ================================================================== Whisper 离线与下载
+class WhisperCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="toolbox-whisper-test-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.cache = root / "cache"
+        self.bundled = root / "bundled"
+        for key, path in (("WHISPER_CACHE_DIR", self.cache), ("WHISPER_BUNDLED_DIR", self.bundled)):
+            patch = mock.patch.object(config, key, path)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.model = b"checkpoint fixture"
+        digest = hashlib.sha256(self.model).hexdigest()
+        self.url = f"https://test.invalid/{digest}/base.pt"
+
+    def test_bundled_model_loads_without_network(self):
+        self.bundled.mkdir()
+        checkpoint = self.bundled / "base.pt"
+        checkpoint.write_bytes(self.model)
+        with mock.patch.object(whisper_service, "urlopen") as source:
+            actual = whisper_service._get_checkpoint("base", self.url, mock.Mock(), mock.Mock())
+        self.assertEqual(actual, checkpoint)
+        source.assert_not_called()
+        self.assertFalse(self.cache.exists())
+
+    def test_download_reports_progress_and_publishes_verified_model(self):
+        data = io.BytesIO(self.model)
+        data.headers = {"Content-Length": str(len(self.model))}
+        stage, progress = mock.Mock(), mock.Mock()
+        with mock.patch.object(whisper_service, "urlopen", return_value=data):
+            path = whisper_service._get_checkpoint("base", self.url, stage, progress)
+        self.assertEqual(path.read_bytes(), self.model)
+        self.assertEqual(list(self.cache.iterdir()), [path])
+        stage.assert_called_once_with("downloading_model")
+        self.assertEqual(progress.call_args_list, [
+            mock.call(0, len(self.model)), mock.call(len(self.model), len(self.model)),
+        ])
+
+    def test_invalid_download_and_low_disk_leave_no_partial_files(self):
+        for payload, free, expected in (
+            (b"invalid", 100, "model_checksum"),
+            (self.model, 1, "model_disk_space"),
+        ):
+            with self.subTest(expected=expected):
+                data = io.BytesIO(payload)
+                data.headers = {"Content-Length": str(len(payload))}
+                with (
+                    mock.patch.object(whisper_service, "urlopen", return_value=data),
+                    mock.patch.object(whisper_service.shutil, "disk_usage", return_value=types.SimpleNamespace(free=free)),
+                    self.assertRaises(ToolError) as caught,
+                ):
+                    whisper_service._get_checkpoint("base", self.url, mock.Mock(), mock.Mock())
+                self.assertEqual(caught.exception.code, expected)
+                self.assertEqual(list(self.cache.iterdir()), [])
+
+
+class DesktopMultipartTests(unittest.TestCase):
+    def setUp(self):
+        from toolbox import create_app, desktop_server
+
+        directory = tempfile.TemporaryDirectory(prefix="toolbox-desktop-pipe-")
+        self.addCleanup(directory.cleanup)
+        self.app = create_app({"TESTING": True})
+        self.server = desktop_server
+        self.root = Path(directory.name)
+        patch = mock.patch.object(storage, "temporary_upload_path", side_effect=lambda name: self.root / name)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.key = "a" * 32
+        self.route = "/_toolbox/upload/" + self.key
+
+    def send(self, method, path, body=b"", **headers):
+        request = json.dumps({
+            "token": "fake-token", "method": method, "path": path, "headers": list(headers.items()),
+        }).encode()
+        input_frames = [request, *([b"\1" + body] if body else []), b"\0"]
+        pipe = mock.Mock()
+        pipe.recv_bytes.side_effect = input_frames
+        self.server._dispatch(self.app, pipe, "fake-token")
+        output = [call.args[0][4:] for call in pipe.send_bytes.call_args_list]
+        return json.loads(output[0])["status"], b"".join(output[1:])
+
+    def test_chunked_upload_preserves_original_multipart_boundary_and_bytes(self):
+        from werkzeug.test import EnvironBuilder
+
+        raw = bytes(range(256))
+        builder = EnvironBuilder(method="POST", data={"file": (io.BytesIO(raw), "doc.bin")})
+        try:
+            original = builder.get_environ()
+            with original["wsgi.input"] as stream:
+                body = stream.read()
+        finally:
+            builder.close()
+        first, second = body[:125], body[125:]
+        self.assertEqual(self.send("PUT", self.route, first, **{"X-Toolbox-Offset": "0"})[0], 204)
+        self.assertEqual(self.send("PUT", self.route, second, **{"X-Toolbox-Offset": str(len(first))})[0], 204)
+        status, response = self.send("POST", "/api/tools/checksum", **{
+            "Content-Type": original["CONTENT_TYPE"], "X-Toolbox-Upload": self.key,
+            "X-Toolbox-Upload-Length": str(len(body)),
+        })
+        self.assertEqual(status, 200, response)
+        self.assertIn(hashlib.sha256(raw).hexdigest().encode(), response)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_wrong_offset_and_cross_origin_request_leave_original_chunk_intact(self):
+        self.assertEqual(self.send("PUT", self.route, b"first", **{"X-Toolbox-Offset": "0"})[0], 204)
+        self.assertEqual(self.send("PUT", self.route, b"second", **{"X-Toolbox-Offset": "0"})[0], 409)
+        self.assertEqual(self.send("DELETE", self.route, Origin="https://unrelated.invalid")[0], 403)
+        self.assertEqual(next(self.root.iterdir()).read_bytes(), b"first")
+        self.assertEqual(self.send("DELETE", self.route)[0], 204)
+        self.assertFalse(list(self.root.iterdir()))
 
 
 # ================================================================== 并发/锁

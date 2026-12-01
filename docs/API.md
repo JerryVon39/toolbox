@@ -174,12 +174,15 @@ toolbox/
 - 成品在发布后归入对应分类。历史滚动、历史清空和历史损坏均不会使成品成为清理候选。
 - 成功：`{ok:true,message:"已清理",data:{kind:"fields",fields:[
     {"label":"删除文件","value":"12"},{"label":"释放空间","value":"3.4 MB"},{"label":"保留历史","value":"45 条"}]}}`
+- `data.deleted_outputs` 列出本次成功清理的成品文件，每项包含 `category` 和 `name`。工作台用这个列表精准移除对应下载入口。
 - 安全：category 白名单 + `resolve().relative_to()` 校验；绝不删除 `output/.history.json`，也不会删除 output 之外的任何文件（扫描时跳过历史/锁文件与符号链接）；操作写 `app.logger`。
 
 
 ## 4. 历史记录
 
 存储：`output/.history.json`（`{"version":1,"items":[...]}`），最多保留 100 条，写入加锁，原子写（临时文件 + `os.replace`）。转写完成、文件类操作成功后都记录。
+
+读取历史时，已缺失的输出在文件条目中标记 `available: false`，供界面隐藏对应下载入口。
 
 读取失败（非 UTF-8 编码、JSON 损坏、顶层结构非法、OSError）一律先备份为 `output/.history.corrupt-<YYYYmmdd-HHMMSS>[-n].json` 并写 warning，再以空历史重建；绝不静默覆盖。单条脏数据只过滤该条，不拖垮整个历史。
 
@@ -244,11 +247,11 @@ toolbox/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/models` | `data:{models:[{name,cached,size_mb}],current}`，`current` 可为 null（未加载） |
+| GET | `/api/models` | `data:{models:[{name,cached,size_mb}],current,package_available,cache_directory,free_bytes}` |
 | POST | `/api/model` | body `{model}` → 同步加载/切换；返回 `data:{model, cached, load_seconds}`；未知模型 400；加载失败 500 |
 
 - 模型：`tiny/base/small/medium/large-v3/turbo`，大小表沿用旧 `MODEL_SIZES_MB`。
-- 缓存检测：`~/.cache/whisper/<whisper._MODELS[name] 文件名>`；若 `whisper` 不可用则全部 `cached:false` 且 `/api/model` 返回 503。
+- `cached` 表示用户目录或应用内存在模型文件，首次加载前会核验官方 SHA-256。缺少 Whisper 运行库时，`package_available` 为 `false`，`/api/model` 返回 503。
 - 进度估算沿用旧 `_MODEL_SPEED`（tiny 1.5 … large-v3 30）。
 
 ### 转写任务
@@ -262,7 +265,7 @@ toolbox/
 ```json
 {"ok":true,"data":{"status":"processing","stage":"loading_model","progress":0.0,"elapsed_seconds":2.1,"estimated_seconds":37,"model":"base","duration_seconds":12.3}}
 ```
-- `stage` ∈ `loading_model|transcribing`；`progress` 0..0.98。加载阶段 progress 为 0（前端显示「正在准备模型」）。
+- `stage` 为 `loading_model`、`downloading_model` 或 `transcribing`。下载可读取 `download_bytes` 和 `download_total_bytes`，未知总大小时后者为 `null`。转写的 `progress` 仍为 0 至 0.98 的估计值。
 - 完成后同接口返回：
 
 ```json
@@ -283,11 +286,14 @@ toolbox/
 
 ## 7. 工具接口
 
-所有异步处理类接口都是**同步阻塞**（本地执行，通常 < 数十秒），前端用按钮 busy + 顶部 progress rail 表现。每个请求需带 `tool`/`tool_name`；成功统一信封。下表列出请求字段与 `data` 内容；文件输出目录固定。
+下表列出各工具的请求字段、输出目录和 `data` 内容。转写和后台格式转换通过任务接口查询状态，其余处理接口同步返回。工具请求可通过 `tool` 和 `tool_name` 标记历史记录。
 
 | 路径 | 字段 | 输出目录 | data 要点 |
 |---|---|---|---|
-| POST `/api/ffmpeg/convert` | `file`, `format` | conversions | file；preview 按输出扩展名（audio/video） |
+| POST `/api/ffmpeg/convert` | `file`, `format` | conversions | 同步返回 file 和音频或视频预览 |
+| POST `/api/ffmpeg/convert/jobs` | `file`, `format` | conversions | `202` 和 `{task_id}` |
+| GET `/api/ffmpeg/convert/jobs/<task_id>` | – | – | 后台转换状态，完成时附带 `result` |
+| DELETE `/api/ffmpeg/convert/jobs/<task_id>` | – | – | `{status}`，处理中可请求取消 |
 | GET `/api/ffmpeg/formats` | – | – | `{audio:[…],video:[…]}` |
 | POST `/api/doc/convert` | `file`, `format` | documents | file |
 | GET `/api/doc/formats` | – | – | `{input_formats,output_formats}` |
@@ -295,23 +301,34 @@ toolbox/
 | GET `/api/ocr/languages` | – | – | `{languages:[…]}` |
 | POST `/api/pdf/merge` | `files[]` | documents | file；meta 页数/大小 |
 | POST `/api/pdf/split` | `file`, `mode`(range/parts), `pages` | documents | files[]（每份含 pages meta） |
+| POST `/api/pdf/pages/preview` | `file` | – | NDJSON，先返回 `{total}`，每页随后返回 `{page,jpeg}` |
+| POST `/api/pdf/pages` | `file`, `pages` | documents | 另存后的 PDF 和页数 |
 | POST `/api/pdf/extract-text` | `file` | documents | text + txt + meta 页数 |
 | POST `/api/pdf/compress` | `file` | documents | file + meta 原始/压缩后/压缩比 |
 | POST `/api/image/convert` | `file`, `format`, `quality` | documents | file + preview image |
 | POST `/api/image/resize` | `file`, `percent` | documents | file + preview + meta 尺寸 |
+| POST `/api/image/batch-archive` | JSON `{tool,files:[{name,source_name}]}` | documents | file(zip) + meta 图片数 |
 | POST `/api/image/to-pdf` | `files[]`（表单名 `file`） | documents | file + meta 张数 |
 | POST `/api/text/convert-encoding` | `file`, `from`, `to` | documents | file + meta 编码 |
-| POST `/api/text/csv-to-json` | `file` | documents | file + meta 行数/列数 |
-| POST `/api/text/json-to-csv` | `file` | documents | file + meta 行数 |
+| POST `/api/text/csv-to-json` | `file`，可选 `delimiter`、`values` | documents | file + meta 行数/列数 |
+| POST `/api/text/json-to-csv` | `file`，可选 `delimiter`、`values`、`encoding` | documents | file + meta 行数 |
 | POST `/api/tools/qrcode` | JSON `{text,tool,tool_name}` | media | file + preview image |
 | POST `/api/tools/checksum` | `file` | –（不落盘） | fields: MD5/SHA256/大小 + meta |
 | POST `/api/tools/markdown-preview` | JSON `{text}` | – | html（不写历史） |
 | POST `/api/media/audio-trim` | `file`, `start`, `duration` | media | file + preview audio |
 | POST `/api/media/video-to-gif` | `file`, `start`, `duration`, `fps`, `width` | media | file + preview image(gif) |
 | POST `/api/media/extract-frames` | `file`, `fps` | media | file(zip) + meta 帧数 |
-| POST `/api/media/burn-subtitles` | 视频 `file` 和字幕 `srt`，或视频 `file` 加 `srt_category` 和 `srt_name` | media | file + preview video |
-| POST `/api/media/subtitle-convert` | 重复的 `file`（ASS/SSA）、可选 `encoding` | media | files + 每个文件的 `text_preview` 和 `meta`，部分失败用 `warnings` 返回 |
+| POST `/api/media/burn-subtitles` | 视频 `file` 和字幕 `srt`（SRT/ASS/SSA），或视频 `file` 加 `srt_category` 和 `srt_name`。可选 `offset_ms` | media | file + preview video |
+| POST `/api/media/subtitle-convert` | 重复的 `file`（ASS/SSA/SRT），可选 `encoding` 和 `font_size` | media | files + 每个文件的 `text_preview` 和 `meta`，部分失败用 `warnings` 返回 |
 | POST `/api/media/pitch-speed` | `file`, `speed`, `pitch` | media | file + preview audio |
+
+后台格式转换的 `status` 可为 `processing`、`cancelling`、`publishing`、`done`、`cancelled` 或 `error`。`stage` 标记准备、转换或保存阶段。`progress` 为 `0` 至 `1`，源时长未知时在处理阶段为 `null`，仍可读取 `processed_seconds` 和 `elapsed_seconds`。`result` 与同步接口的输出结构一致。取消请求进入 `cancelling` 后，后台会终止 FFmpeg 并清理临时文件，再返回 `cancelled`。进入 `publishing` 后会继续保存结果。任务状态保存在当前服务进程中，任务过期或成品已删除时返回 `404`。
+
+图片批量打包接收当前结果的 1 至 20 个成品名。`tool` 为 `image-convert` 或 `image-resize`，可选的 `source_name` 用来命名 ZIP 内的图片，扩展名取自成品。同名条目按请求顺序编号，成品缺失时返回 404。
+
+PDF 页面管理的 `pages` 是 JSON 数组，例如 `[{"page":3,"rotation":90},{"page":1,"rotation":0}]`。页码从 1 开始，每页只能出现一次。`rotation` 是在原方向上顺时针增加的角度，可选 0、90、180 或 270，缺省为 0。未列出的页不会写入新 PDF。预览中的 `jpeg` 是 Base64 图像，单页无法渲染时为 `null`。
+
+CSV 的 `delimiter` 可为 `comma`（默认）、`semicolon`、`tab` 或 `pipe`。`encoding` 可为 `utf-8`（默认）或 `utf-8-sig`。导入和导出都选择 `values=json` 时，单元格使用 JSON 值，空白单元格表示缺失字段，`null` 和 `""` 分别表示空值和空字符串。默认 `values=text` 适合普通表格，输出中的对象和数组仍用标准 JSON 表示。
 
 实现要求（必须修复的旧缺陷）：
 
@@ -320,7 +337,7 @@ toolbox/
 3. **图片 resize/convert**：输出扩展名与格式一致（`jpg`→JPEG、`tif/tiff` 正确保存），透明通道转 JPEG 时填白底而不是报错。
 4. **text/encoding**：未知编码名 → 400；无法解码 → 400 明确提示；输出文件名安全（去路径分隔符）。
 5. **extract-frames**：失败/异常时清理 `frames_*` 临时目录；zip 名唯一；限制 fps 0.1–30（>30 返回 422 `fps_too_high`），并按「时长 × fps > 1200」提前返回 422 `too_many_frames`，ffmpeg 侧 `-frames:v 1200` 兜底。
-6. **字幕格式转换**支持每批 20 个文件、单个 4 MB。输出带 BOM 的 UTF-8 SRT，按起始时间排序，预览前 5 条。自动编码识别覆盖 UTF-8、UTF-16 和 GB18030，亦可手选。
+6. **字幕格式转换**支持每批 20 个文件、单个 4 MB。ASS/SSA 转为 SRT，SRT 转为 ASS，输出均使用带 BOM 的 UTF-8，按起始时间排序并提供前 5 条预览。SRT 转 ASS 的 `font_size` 默认为 48，可选 16 至 120。编码可以自动识别或手选。
 7. **字幕烧录**接受上传的 SRT 或已有 SRT。引用用 `srt_category`（`media` 或 `transcriptions`）和 `srt_name`（文件名）。同一请求只能使用一个字幕来源。文件缺失返回 404 `file_not_found`。FFmpeg 在私有工作目录读取字幕副本。
 8. **pitch-speed**：`atempo` 只接受 0.5–2.0，超出时用链式 atempo；pitch 用 asetrate/aresample 保持时长可预期。
 9. **上传清理**：所有 `finally` 必须删除 `uploads/` 临时文件；文件名只取 basename，禁止 `..`。
