@@ -429,17 +429,26 @@ pause >nul
 '@
     Set-Content -Path (Join-Path $StageDir "stop.cmd") -Value $stopCmd -Encoding ASCII
 
+    $bundledWebView = Join-Path $StageDir "prerequisites\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    $webViewInstructions = if (Test-Path -LiteralPath $bundledWebView -PathType Leaf) {
+        "      若系统缺少 WebView2，首次启动时确认使用随包附带的 Microsoft 离线安装程序。"
+    } else {
+        @'
+      若系统缺少 WebView2，首次启动时可选择联网安装 Microsoft 运行时。
+      离线电脑可先在另一台电脑从 Microsoft 下载 Evergreen Standalone Installer (x64)，
+      将安装程序复制到离线电脑运行，再启动 Toolbox。
+'@
+    }
+
     $readme = @"
 多媒体工具箱 $Version —— 使用说明
 =================================
 
 启动：解压后双击 Toolbox.exe，工作台将在独立的 WebView2 窗口打开。
-      若系统缺少 WebView2，便携版首次启动会询问是否联网安装 Microsoft 运行时。
-      离线电脑可先在另一台电脑从 Microsoft 下载 Evergreen Standalone Installer (x64)，
-      将安装程序复制到离线电脑运行，再启动 Toolbox。
+$webViewInstructions
       关闭窗口时可在托盘继续处理任务；双击托盘图标重新打开工作台。
 停止：右键托盘图标选择「退出」，或双击 stop.cmd。
-调试：双击 Toolbox-debug.cmd 可看到实时日志（排障时用）。
+调试：双击 Toolbox-debug.cmd 后，按提示到日志目录查看运行记录。
 
 数据位置
   %LOCALAPPDATA%\Toolbox\output     转换/识别结果（按类别分目录）
@@ -615,9 +624,9 @@ if ($SkipEngines) {
 }
 
 Slim-Runtime -StageDir $Stage
-New-LaunchScripts -StageDir $Stage -Version $Version
 New-Icon -StageDir $Stage
 & (Join-Path $PSScriptRoot "build-desktop.ps1") -StageDir $Stage -Version $Version -OfflineWebViewInstaller $OfflineWebViewInstaller
+New-LaunchScripts -StageDir $Stage -Version $Version
 
 if (-not $SkipSmokeTest) { Invoke-SmokeTest -StageDir $Stage }
 

@@ -260,6 +260,16 @@ def app_has_new_cli() -> bool:
     return ("--no-browser" in src) and ("--port" in src)
 
 
+def qa_whisper_cache_dir() -> Path:
+    override = os.environ.get("TOOLBOX_WHISPER_DIR")
+    if override:
+        return (ROOT / Path(override).expanduser()).resolve()
+    data_dir = os.environ.get("TOOLBOX_DATA_DIR")
+    if data_dir:
+        return (Path(data_dir).expanduser() / "models" / "whisper").resolve()
+    return Path.home() / ".cache" / "whisper"
+
+
 def start_server(port: int = DEFAULT_PORT, timeout: float = 75, *, keep_data: bool = False) -> ServerHandle:
     """子进程启动测试服务并等待 /api/health 就绪。
 
@@ -282,14 +292,7 @@ def start_server(port: int = DEFAULT_PORT, timeout: float = 75, *, keep_data: bo
     env["TOOLBOX_NO_BROWSER"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     # 模型缓存可共用，历史、上传和输出始终位于当前测试的临时目录。
-    if "TOOLBOX_WHISPER_DIR" not in env:
-        data_dir_override = env.get("TOOLBOX_DATA_DIR")
-        model_cache = (
-            Path(data_dir_override).expanduser() / "models" / "whisper"
-            if data_dir_override
-            else Path.home() / ".cache" / "whisper"
-        )
-        env["TOOLBOX_WHISPER_DIR"] = str(model_cache.resolve())
+    env["TOOLBOX_WHISPER_DIR"] = str(qa_whisper_cache_dir())
     temp_data = None if keep_data else tempfile.TemporaryDirectory(prefix="toolbox-qa-data-")
     data_dir = Path(temp_data.name if temp_data else tempfile.mkdtemp(prefix="toolbox-qa-data-"))
     env["TOOLBOX_DATA_DIR"] = str(data_dir)

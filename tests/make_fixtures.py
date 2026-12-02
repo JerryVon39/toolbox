@@ -27,6 +27,8 @@ import wave
 import zipfile
 from pathlib import Path
 
+from _harness import qa_whisper_cache_dir
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 ROOT = Path(__file__).resolve().parent.parent
 TXT_EN = "Toolbox 2.0 local workbench"
@@ -443,7 +445,7 @@ def probe_env() -> dict:
                     langs.append(line)
             meta["tesseract"]["languages"] = langs
 
-    whisper_dir = Path.home() / ".cache" / "whisper"
+    whisper_dir = qa_whisper_cache_dir()
     meta["whisper_cache"] = {
         "dir": str(whisper_dir),
         "models": sorted(p.name for p in whisper_dir.glob("*.pt")) if whisper_dir.exists() else [],
