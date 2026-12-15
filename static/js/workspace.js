@@ -42,17 +42,30 @@ const RESULT_MEMORY_LIMIT = 20;
 const resultMemory = new Map();
 const imageQueueMemory = new Map();
 let activeWorkspace = null;
-const CONVERSION_SESSION_KEY = "toolbox.conversion-task";
-let conversionStart = null;
-let conversionTaskId = null;
-try { conversionTaskId = window.sessionStorage.getItem(CONVERSION_SESSION_KEY); } catch { /* session only */ }
+let pdfDraft = null;
+const MEDIA_JOBS = {
+  convert: api.CONVERSION_JOBS,
+  "video-gif": "/api/media/jobs",
+  "burn-subtitles": "/api/media/jobs",
+};
+const backgroundJobs = new Map();
+for (const toolId of [...Object.keys(MEDIA_JOBS), "transcribe"]) {
+  const key = toolId === "convert" ? "toolbox.conversion-task" : "toolbox.task." + toolId;
+  let id = null;
+  try { id = window.sessionStorage.getItem(key); } catch { /* in-memory fallback */ }
+  backgroundJobs.set(toolId, { key, id, start: null, upload: null });
+}
 
-function rememberConversion(taskId) {
-  conversionTaskId = taskId;
+function rememberTask(job, id) {
+  job.id = id;
   try {
-    if (taskId) window.sessionStorage.setItem(CONVERSION_SESSION_KEY, taskId);
-    else window.sessionStorage.removeItem(CONVERSION_SESSION_KEY);
+    if (id) window.sessionStorage.setItem(job.key, id);
+    else window.sessionStorage.removeItem(job.key);
   } catch { /* in-memory fallback */ }
+}
+
+function hasBackgroundTask(ws) {
+  return Boolean(ws.job?.id || ws.job?.start);
 }
 
 function removeDeletedFiles(data, deleted) {
@@ -188,11 +201,14 @@ export function renderWorkspace(container, toolId) {
 
   const subtitle = takeSelectedSubtitle(toolId);
   const rememberedQueue = imageQueueMemory.get(toolId);
+  const draft = toolId === "pdf-pages" ? pdfDraft : null;
   imageQueueMemory.delete(toolId);
   const ws = {
     tool,
     group: getGroup(tool.group),
-    files: rememberedQueue?.files || [],
+    files: rememberedQueue?.files || (draft ? [draft.file] : []),
+    pdfDraft: draft,
+    job: backgroundJobs.get(toolId),
     extra: subtitle ? { srt: subtitle } : {},
     values: {},
     imageBatch: rememberedQueue?.batch || null,
@@ -252,7 +268,7 @@ export function renderWorkspace(container, toolId) {
   if (remembered) {
     renderResult(ws, remembered.data, remembered.elapsed, { focus: false });
   }
-  if (toolId === "convert" && (conversionTaskId || conversionStart)) run(ws);
+  if (hasBackgroundTask(ws)) run(ws);
 
   return () => cleanupWorkspace(ws);
 }
@@ -323,7 +339,7 @@ function buildInputPanel(ws) {
     body.appendChild(buildFields(ws));
   }
   if (tool.custom === "pdf-pages") {
-    ws.pdfPages = buildPdfPages(() => syncRun(ws));
+    ws.pdfPages = buildPdfPages(() => syncRun(ws), ws.pdfDraft, () => clearFiles(ws));
     ws.stopFns.push(ws.pdfPages.dispose);
     body.appendChild(ws.pdfPages.panel);
   }
@@ -343,7 +359,8 @@ function buildInputPanel(ws) {
       hidden: true,
       onClick: () => cancelRun(ws),
     },
-    tool.id === "convert" ? "取消转换" : tool.upload?.sequential ? "停止队列" : "取消");
+    tool.id === "convert" ? "取消转换" : MEDIA_JOBS[tool.id] ? "取消任务"
+      : tool.upload?.sequential ? "停止队列" : tool.id === "transcribe" ? "取消等待" : "取消");
 
   const runHint = h("span", { class: "run-hint" },
     (tool.outputHint ? "输出到 " + tool.outputHint : "结果不写入磁盘") +
@@ -525,6 +542,8 @@ function handleFiles(ws, list) {
   }
   if (!accepted.length) return;
 
+  // A new selection after a polling error must not resume the previous file.
+  if (ws.tool.id === "transcribe" && ws.job.id) rememberTask(ws.job, null);
   if (!multiple) {
     ws.files = [accepted[0]];
     if (accepted.length > 1) {
@@ -616,7 +635,7 @@ function moveQueueFile(ws, from, to, direction) {
 
 function buildQueueItem(ws, file, index) {
   const failure = ws.imageBatch?.errors.get(file);
-  const sortable = ws.tool.upload.sequential;
+  const sortable = ws.tool.upload.sequential || ws.tool.upload.reorder;
   const position = index + 1;
   const moveButton = (direction, offset, label, arrow) => h("button", {
     class: "icon-btn file-queue-move",
@@ -1086,7 +1105,7 @@ function validateNumericFields(ws) {
 
 function missingRequirement(ws) {
   const { tool } = ws;
-  if (tool.id === "convert" && (conversionTaskId || conversionStart)) return "";
+  if (hasBackgroundTask(ws)) return "";
   if (tool.upload && !ws.files.length) {
     return "请先选择要处理的文件。";
   }
@@ -1182,11 +1201,15 @@ function bindRunHotkeys(ws, root) {
 
 function cancelRun(ws) {
   if (!ws.submitting || !ws.abort) return;
-  if (ws.tool.id === "convert") {
-    cancelConversionRun(ws);
+  if (MEDIA_JOBS[ws.tool.id]) {
+    cancelMediaRun(ws);
     return;
   }
   ws.cancelled = true;
+  if (ws.tool.id === "transcribe") {
+    ws.job.upload?.abort();
+    rememberTask(ws.job, null);
+  }
   if (ws.els.cancelBtn) ws.els.cancelBtn.disabled = true;
   try {
     ws.abort.abort();
@@ -1195,14 +1218,14 @@ function cancelRun(ws) {
   }
 }
 
-async function cancelConversionRun(ws) {
+async function cancelMediaRun(ws) {
   if (ws.conversionCancelling) return;
   ws.conversionCancelling = true;
   ws.els.cancelBtn.disabled = true;
   updateBusy(ws, { text: "正在请求取消…" });
   try {
-    const taskId = conversionTaskId || await conversionStart;
-    if (taskId) await api.stopConversion(taskId);
+    const taskId = ws.job.id || await ws.job.start;
+    if (taskId) await api.requestJSON(MEDIA_JOBS[ws.tool.id] + "/" + encodeURIComponent(taskId), { method: "DELETE" });
   } catch (error) {
     if (!ws.destroyed) toast(error.message || "取消失败，请重试。", { type: "error" });
   } finally {
@@ -1282,14 +1305,14 @@ async function submitMultipart(ws, form = buildMultipart(ws), label = "", {
   return api.uploadXHR(endpoint, form, {
     signal,
     onProgress: (fraction) => {
-      if (ws.destroyed || ws.conversionCancelling) return;
+      if (ws.destroyed || ws.conversionCancelling || signal?.aborted) return;
       const percent = Math.round(fraction * 100);
       const text = label + "正在上传文件… " + percent + "%";
       setStatusLine(ws.els.status, text, "busy");
       updateBusy(ws, { text });
     },
     onUploaded: () => {
-      if (ws.destroyed || ws.conversionCancelling) return;
+      if (ws.destroyed || ws.conversionCancelling || signal?.aborted) return;
       const text = label + "文件已上传，正在处理…";
       setStatusLine(ws.els.status, text, "busy");
       updateBusy(ws, { text });
@@ -1297,28 +1320,41 @@ async function submitMultipart(ws, form = buildMultipart(ws), label = "", {
   });
 }
 
-async function runConversion(ws) {
-  if (!conversionTaskId && !conversionStart) {
-    conversionStart = submitMultipart(ws, buildMultipart(ws), "", { endpoint: api.CONVERSION_JOBS, signal: null })
-      .then(({ task_id: taskId }) => {
-        if (!taskId) throw new Error("转换服务没有返回任务编号。");
-        rememberConversion(taskId);
-        return taskId;
-      }).finally(() => { conversionStart = null; });
+async function startBackgroundTask(ws, endpoint) {
+  const job = ws.job;
+  if (!job.id && !job.start) {
+    // Navigation stops polling only. Explicit cancellation can also stop a pending upload.
+    const upload = job.upload = new AbortController();
+    job.start = submitMultipart(ws, buildMultipart(ws), "", { endpoint, signal: upload.signal })
+      .then(({ task_id: id }) => {
+        upload.signal.throwIfAborted();
+        if (!id) throw new Error("后端没有返回任务编号。");
+        rememberTask(job, id);
+        return id;
+      }).finally(() => {
+        job.upload = null;
+        job.start = null;
+      });
   }
-  const taskId = conversionTaskId || await conversionStart;
+  return job.id || await job.start;
+}
+
+async function runMediaJob(ws) {
+  const endpoint = ws.tool.id === "convert" ? api.CONVERSION_JOBS : ws.tool.endpoint + "/jobs";
+  const taskId = await startBackgroundTask(ws, endpoint);
+  const statusUrl = MEDIA_JOBS[ws.tool.id] + "/" + encodeURIComponent(taskId);
   while (!ws.destroyed) {
     let task;
     try {
-      task = await api.getConversion(taskId, ws.abort.signal);
+      task = await api.getJSON(statusUrl, { signal: ws.abort.signal, cache: "no-store" });
     } catch (error) {
-      if (!ws.destroyed && error.status === 404) rememberConversion(null);
+      if (!ws.destroyed && error.status === 404) rememberTask(ws.job, null);
       throw error;
     }
     if (ws.destroyed) return null;
     ws.conversionElapsed = task.elapsed_seconds;
     if (["done", "cancelled", "error"].includes(task.status)) {
-      rememberConversion(null);
+      rememberTask(ws.job, null);
       if (task.status === "done") return task.result;
       if (task.status === "error") throw new Error(task.error || "转换失败，请重试。");
       ws.cancelled = true;
@@ -1332,7 +1368,7 @@ async function runConversion(ws) {
       : "正在转换… " + progress + "%";
     ws.els.cancelBtn.disabled = ws.conversionCancelling || task.status !== "processing";
     ws.els.busyElapsed.textContent = "已用 " + fmtSeconds(task.elapsed_seconds);
-    updateBusy(ws, { text, progress, hint: "切换工具后转换仍会继续，返回此页可查看任务。" });
+    updateBusy(ws, { text, progress, hint: "切换工具后任务仍会继续，返回此页可查看进度。" });
     setStatusLine(ws.els.status, text, "busy");
     await api.sleep(500, ws.abort.signal);
   }
@@ -1340,75 +1376,52 @@ async function runConversion(ws) {
 }
 
 async function runTranscribe(ws) {
-  const { tool } = ws;
-  const form = new FormData();
-  form.append(tool.upload.field, ws.files[0]);
-  const model = ws.values.model;
-  if (model && String(model).trim()) form.append("model", String(model));
-  form.append("tool", tool.id);
-  form.append("tool_name", tool.name);
-
-  updateBusy(ws, { text: "正在上传文件…", progress: 0 });
-  const start = await api.uploadXHR(tool.endpoint, form, {
-    signal: ws.abort ? ws.abort.signal : undefined,
-    onProgress: (fraction) => {
-      if (ws.destroyed) return;
-      const percent = Math.round(fraction * 100);
-      setStatusLine(ws.els.status, "正在上传文件… " + percent + "%", "busy");
-      updateBusy(ws, { text: "正在上传文件… " + percent + "%", progress: percent });
-    },
-    onUploaded: () => {
-      if (!ws.destroyed) updateBusy(ws, { text: "已上传，正在准备模型…", progress: 1 });
-    },
-  });
-
-  const taskId = start && start.task_id;
-  if (!taskId) throw new Error("后端没有返回任务编号，无法查询转写进度，请重试。");
-
-  const estimate = Number(start.estimated_seconds) || 0;
-  updateBusy(ws, {
-    text: "正在准备 Whisper 模型…",
-    progress: 2,
-    hint: estimate
-      ? "预计约 " + fmtSeconds(estimate) + "，首次使用未缓存模型需要先下载。请保持页面打开。"
-      : "首次使用未缓存模型需要先下载。请保持页面打开。",
-  });
-  setStatusLine(ws.els.status, "正在准备模型…", "busy");
-
-  return api.pollTranscribe(taskId, {
-    signal: ws.abort ? ws.abort.signal : undefined,
-    onUpdate: (data) => {
-      if (ws.destroyed) return;
-      const progress = Number(data.progress) || 0;
-      const percent = Math.max(0, Math.min(100, progress * 100));
-      if (data.stage === "downloading_model") {
-        const downloaded = data.download_bytes;
-        const total = data.download_total_bytes;
-        const amount = total > 0 ? fmtBytes(downloaded) + " / " + fmtBytes(total)
-          : downloaded > 0 ? fmtBytes(downloaded) : "";
-        const text = "正在下载 Whisper 模型" + (amount ? " · " + amount : "…");
-        updateBusy(ws, {
-          text, progress: total > 0 ? Math.min(100, downloaded / total * 100) : null,
-          hint: "模型下载完成后会自动开始转写。",
-        });
-        setStatusLine(ws.els.status, text, "busy");
-      } else if (data.stage === "loading_model") {
-        updateBusy(ws, {
-          text: "正在加载 Whisper 模型…",
-          progress: null,
-          hint: "模型加载完成后会自动开始转写。",
-        });
-        setStatusLine(ws.els.status, "正在准备模型…", "busy");
-      } else {
-        updateBusy(ws, {
-          text: "正在转写音频… " + Math.round(percent) + "%",
-          progress: percent,
-          hint: estimate ? "预计转写时间约 " + fmtSeconds(estimate) + "，实际用时取决于设备。" : "",
-        });
-        setStatusLine(ws.els.status, "正在转写… " + Math.round(percent) + "%", "busy");
-      }
-    },
-  });
+  const taskId = await startBackgroundTask(ws, ws.tool.endpoint);
+  if (ws.destroyed) return null;
+  try {
+    const result = await api.pollTranscribe(taskId, {
+      signal: ws.abort.signal,
+      onUpdate: (data) => {
+        if (ws.destroyed) return;
+        const estimate = Number(data.estimated_seconds) || 0;
+        const progress = Number(data.progress) || 0;
+        const percent = Math.max(0, Math.min(100, progress * 100));
+        if (data.stage === "downloading_model") {
+          const downloaded = data.download_bytes;
+          const total = data.download_total_bytes;
+          const amount = total > 0 ? fmtBytes(downloaded) + " / " + fmtBytes(total)
+            : downloaded > 0 ? fmtBytes(downloaded) : "";
+          const text = "正在下载 Whisper 模型" + (amount ? " · " + amount : "…");
+          updateBusy(ws, {
+            text, progress: total > 0 ? Math.min(100, downloaded / total * 100) : null,
+            hint: "模型下载完成后会自动开始转写。",
+          });
+          setStatusLine(ws.els.status, text, "busy");
+        } else if (data.stage === "loading_model") {
+          updateBusy(ws, {
+            text: "正在加载 Whisper 模型…",
+            progress: null,
+            hint: "模型加载完成后会自动开始转写。",
+          });
+          setStatusLine(ws.els.status, "正在准备模型…", "busy");
+        } else {
+          updateBusy(ws, {
+            text: "正在转写音频… " + Math.round(percent) + "%",
+            progress: percent,
+            hint: estimate ? "预计转写时间约 " + fmtSeconds(estimate) + "，实际用时取决于设备。" : "",
+          });
+          setStatusLine(ws.els.status, "正在转写… " + Math.round(percent) + "%", "busy");
+        }
+      },
+    });
+    if (!ws.destroyed) rememberTask(ws.job, null);
+    return result;
+  } catch (error) {
+    if (!ws.destroyed && (error.status === 404 || error.code === "transcribe_failed")) {
+      rememberTask(ws.job, null);
+    }
+    throw error;
+  }
 }
 
 async function runImageQueue(ws, files, startedAt) {
@@ -1472,7 +1485,7 @@ async function run(ws, retryFile = null) {
     return;
   }
   // 数字字段越界时不发必然失败的请求（后端会 400）：就地提示并聚焦。
-  if (!validateNumericFields(ws)) return;
+  if (!hasBackgroundTask(ws) && !validateNumericFields(ws)) return;
 
   const { tool } = ws;
   ws.submitting = true;
@@ -1488,12 +1501,12 @@ async function run(ws, retryFile = null) {
   setGlobalProgress(true);
   setStatusLine(ws.els.status, tool.upload ? "正在上传文件…" : "正在处理…", "busy");
   renderBusy(ws, {
-    text: tool.id === "convert" && (conversionTaskId || conversionStart)
-      ? "正在恢复转换任务…" : tool.upload ? "正在上传文件…" : "正在处理…",
+    text: hasBackgroundTask(ws)
+      ? "正在恢复任务…" : tool.upload ? "正在上传文件…" : "正在处理…",
     hint: "处理在本机完成，请保持页面打开。",
     progress: tool.custom === "transcribe" ? 0 : null,
   });
-  if (tool.id !== "convert") startElapsedTimer(ws, startedAt);
+  if (!MEDIA_JOBS[tool.id]) startElapsedTimer(ws, startedAt);
 
   try {
     if (tool.upload?.sequential) {
@@ -1501,8 +1514,8 @@ async function run(ws, retryFile = null) {
       return;
     }
     let data;
-    if (tool.id === "convert") {
-      data = await runConversion(ws);
+    if (MEDIA_JOBS[tool.id]) {
+      data = await runMediaJob(ws);
     } else if (tool.custom === "transcribe") {
       data = await runTranscribe(ws);
     } else if (tool.body === "json") {
@@ -1537,7 +1550,7 @@ async function run(ws, retryFile = null) {
     if (error && error.name === "AbortError" && !cancelled) return;
     const elapsed = ws.conversionElapsed ?? (performance.now() - startedAt) / 1000;
     if (cancelled) {
-      const stopped = tool.id === "convert";
+      const stopped = Boolean(MEDIA_JOBS[tool.id]);
       const message = stopped ? "转换已取消，未完成文件已清理。" : "已取消等待，服务器可能仍在处理。";
       renderCancelled(ws, elapsed, { stopped });
       setStatusLine(ws.els.status, message, "error");
@@ -1748,7 +1761,7 @@ function buildToolbar(ws, data) {
       "复制文本"));
   }
 
-  if (data.kind === "transcript" && Array.isArray(data.segments) && data.segments.length) {
+  if (data.kind === "transcript" && !data.empty && Array.isArray(data.segments) && data.segments.length) {
     const filename = (data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : "transcript") + ".srt";
     toolbar.appendChild(h("button",
       {
@@ -2043,7 +2056,9 @@ function renderCancelled(ws, elapsed, { stopped = false } = {}) {
     ),
     h("p", { class: "result-cancelled" },
       stopped ? "未完成文件已清理，可以重新提交。" :
-        "已停止等待，服务器可能仍在后台处理本次请求。输入与文件已保留，可以直接重试。"),
+      ws.tool.id === "transcribe"
+        ? "已停止等待。已提交的转写可能仍在运行，完成后可在历史记录中查看。重新运行会提交新任务。"
+        : "已停止等待，服务器可能仍在后台处理本次请求。输入与文件已保留，可以直接重试。"),
     h("div", { class: "result-actions" },
       h("button",
         {
@@ -2189,6 +2204,7 @@ async function loadModelOptions(ws) {
 }
 
 function cleanupWorkspace(ws) {
+  if (ws.pdfPages) pdfDraft = ws.pdfPages.snapshot();
   if (ws.tool.upload?.sequential && ws.files.length) {
     imageQueueMemory.set(ws.tool.id, { files: ws.files, batch: ws.imageBatch, paused: ws.submitting });
     const files = ws.imageBatch?.files;

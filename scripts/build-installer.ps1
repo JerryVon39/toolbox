@@ -5,7 +5,7 @@
 .DESCRIPTION
     前置：先运行 scripts/build-portable.ps1 生成 dist\Toolbox-Portable-<版本>-x64。
     ISCC.exe 查找顺序：-ISCC 参数 → PATH → Program Files (x86)\Inno Setup 6 → Program Files\Inno Setup 6。
-    未安装 Inno Setup 时只提示下载地址并退出（不算构建失败）。
+    未安装 Inno Setup 时返回构建失败，并提示下载地址。
 
 .EXAMPLE
     pwsh -File scripts/build-installer.ps1
@@ -64,10 +64,10 @@ function Resolve-Iscc {
 
 $iscc = Resolve-Iscc
 if (-not $iscc) {
-    Write-Host "[skip] 未安装 Inno Setup 6，跳过安装包编译。" -ForegroundColor Yellow
+    Write-Host "[FAIL] 未安装 Inno Setup，无法编译安装包。" -ForegroundColor Red
     Write-Host "       下载：https://jrsoftware.org/isdl.php（安装后重跑本脚本）"
     Write-Host "       或手动打开 installer\toolbox.iss 编译。"
-    exit 0
+    exit 1
 }
 
 $iss = Join-Path $Root "installer\toolbox.iss"

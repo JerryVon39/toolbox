@@ -132,7 +132,7 @@ def _configure_environment() -> None:
             path for path in os.environ.get("PATH", "").split(os.pathsep)
             if path and os.path.normcase(os.path.normpath(path)) not in bin_keys
         ]
-        # Whisper and pytesseract also launch their engines by name.
+        # Background tools resolve their engines from the same bundled paths.
         os.environ["PATH"] = os.pathsep.join(bin_dirs + system_dirs)
 
     # An explicit override wins over the configured bundled language data.

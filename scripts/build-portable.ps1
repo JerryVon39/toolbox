@@ -366,22 +366,27 @@ function Install-WhisperModels([string]$StageDir) {
     $python = Join-Path $StageDir "runtime\python.exe"
     $modelsDir = Join-Path $StageDir "models\whisper"
     New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
-    Write-Step "预下载 Whisper 模型：$WhisperModels（体积较大，请耐心等待）"
-    $code = @"
-import os, whisper
-models_dir = r'$modelsDir'
-names = '$WhisperModels'.split(',')
-for name in names:
+    Write-Step "准备 Whisper 模型：$WhisperModels"
+    $code = @'
+import os, shutil, sys, whisper
+from pathlib import Path
+models_dir = Path(sys.argv[1])
+cache = os.environ.get("TOOLBOX_WHISPER_DIR")
+for name in sys.argv[2].split(","):
     name = name.strip()
     if not name:
         continue
-    print('downloading', name)
-    whisper.load_model(name, download_root=models_dir)
+    if cache:
+        source = Path(cache) / whisper._MODELS[name].rsplit("/", 1)[-1]
+        if source.is_file():
+            shutil.copyfile(source, models_dir / source.name)
+    # Whisper verifies cached model bytes against its expected SHA-256.
+    whisper.load_model(name, device="cpu", download_root=str(models_dir))
 print('models ready:', os.listdir(models_dir))
-"@
+'@
     $tempScript = Join-Path $StageDir ".whisper-download.py"
     Set-Content -Path $tempScript -Value $code -Encoding UTF8
-    & $python $tempScript
+    & $python -B $tempScript $modelsDir $WhisperModels
     $exitCode = $LASTEXITCODE
     Remove-Item $tempScript -Force -ErrorAction SilentlyContinue
     if ($exitCode -ne 0) { Fail "Whisper 模型下载失败" }
@@ -440,6 +445,11 @@ pause >nul
 '@
     }
 
+    $speechInstructions = if ($IncludeWhisper) {
+        "  本包包含 Whisper 语音识别组件，内置模型：$WhisperModels。选用其他未缓存的模型时需要联网下载。"
+    } else {
+        "  本包未包含 Whisper 语音识别组件。需要语音识别时，请使用含 Whisper 的便携版。"
+    }
     $readme = @"
 多媒体工具箱 $Version —— 使用说明
 =================================
@@ -459,8 +469,7 @@ $webViewInstructions
 内置引擎
   ffmpeg / ffprobe、pandoc、tesseract（含常见语言包）
   缺失的引擎只影响对应工具，其余工具照常可用。
-  语音识别（Whisper）为可选组件：本包默认未包含；需要请在源码环境安装
-  requirements-whisper.txt 或使用 -IncludeWhisper 重新构建。
+$speechInstructions
 
 隐私
   文件处理在本机完成。
@@ -492,12 +501,20 @@ function Invoke-SmokeTest([string]$StageDir) {
     $toolbox = Join-Path $StageDir "Toolbox.exe"
     $process = Start-Process -FilePath $toolbox -ArgumentList @("--verify-backend", "--data-dir", ('"' + $dataDir + '"')) `
         -WorkingDirectory $StageDir -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout
+    $smokePassed = $false
     try {
         if (-not $process.WaitForExit(55000) -or $process.ExitCode -ne 0) {
             throw "桌面后端冒烟测试失败，请检查 $dataDir\logs"
         }
         $caps = Get-Content -Raw -Encoding UTF8 -LiteralPath $stdout | ConvertFrom-Json
         if (-not $caps.ok) { throw "桌面后端未返回引擎状态，请检查 $dataDir\logs" }
+        $failed = @($caps.data.engines | Where-Object {
+            $_.id -in @("ffmpeg", "pandoc", "tesseract") -and $_.available -and
+                [string]::IsNullOrWhiteSpace($_.version)
+        })
+        if ($failed.Count) {
+            throw ("引擎版本探测失败：" + ($failed.name -join ", ") + "。请检查 $dataDir\logs")
+        }
         $engines = ($caps.data.engines | ForEach-Object { "$($_.name)=$($_.available)" }) -join " "
         Write-OK "冒烟测试通过：version=$($caps.data.app.version) engines[$engines]"
         if (-not $SkipEngines) {
@@ -506,11 +523,12 @@ function Invoke-SmokeTest([string]$StageDir) {
                 Write-Warning ("包内仍有引擎缺失：" + (($missing | ForEach-Object { $_.name }) -join ", "))
             }
         }
+        $smokePassed = $true
     } finally {
         if (-not $process.HasExited) {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         }
-        if ($caps.ok -and (Split-Path -Parent (Resolve-Path -LiteralPath $dataDir).Path) -eq $temporary) {
+        if ($smokePassed -and (Split-Path -Parent (Resolve-Path -LiteralPath $dataDir).Path) -eq $temporary) {
             Remove-Item -Recurse -LiteralPath $dataDir -Force
         }
     }

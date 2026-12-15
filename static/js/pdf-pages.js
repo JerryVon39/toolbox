@@ -19,7 +19,7 @@ async function readPreview(file, signal, onRecord) {
   }
 }
 
-export function buildPdfPages(onChange) {
+export function buildPdfPages(onChange, draft, discard) {
   let file = null;
   let request = null;
   let pages = [];
@@ -35,8 +35,9 @@ export function buildPdfPages(onChange) {
   const next = h("button", { class: "btn btn-secondary", type: "button", onClick: () => showGroup(VISIBLE_PAGES) }, "下一组");
   const reset = h("button", { class: "btn btn-secondary", type: "button", onClick: resetPages }, "恢复原始页面");
   const controls = h("div", { class: "pdf-page-tools", hidden: true }, previous, summary, next, reset);
-  const retry = h("button", { class: "btn btn-secondary", type: "button", hidden: true, onClick: () => loadPreview(file) }, "重试读取 PDF");
-  panel.append(status, retry, controls, list);
+  const retry = h("button", { class: "btn btn-secondary", type: "button", hidden: true, onClick: () => loadPreview(file, snapshot()) }, "重试读取 PDF");
+  const discardButton = h("button", { class: "btn btn-ghost", type: "button", onClick: discard }, "放弃草稿");
+  panel.append(status, retry, controls, list, discardButton);
 
   function originalPages() {
     return Array.from({ length: total }, (_, index) => ({ page: index + 1, rotation: 0 }));
@@ -123,28 +124,42 @@ export function buildPdfPages(onChange) {
     reveal(destination, action);
   }
 
-  async function loadPreview(selected) {
+  function snapshot() {
+    return file && {
+      file, total, offset,
+      pages: pages.map((page) => ({ ...page })),
+      previews: new Map(previews),
+    };
+  }
+
+  async function loadPreview(selected, saved = null) {
     request?.abort();
     const controller = request = new AbortController();
     const { signal } = controller;
-    pages = [];
-    total = 0;
-    offset = 0;
+    pages = saved?.pages || [];
+    total = saved?.total || 0;
+    offset = saved?.offset || 0;
     previews.clear();
+    if (saved) for (const [page, jpeg] of saved.previews) previews.set(page, jpeg);
     panel.hidden = !selected;
     retry.hidden = true;
     status.textContent = selected ? "正在读取 PDF…" : "";
     render();
     if (!selected) return;
+    if (total > 0 && previews.size === total && [...previews.values()].every(Boolean)) {
+      status.textContent = "";
+      return;
+    }
 
     try {
       await readPreview(selected, signal, (record) => {
         if (signal.aborted) return;
         if (record.error) throw new Error(record.error);
         if (record.total) {
+          const restoreEdits = record.total === total && pages.length > 0;
           total = record.total;
           status.textContent = "正在生成缩略图…";
-          resetPages();
+          if (!restoreEdits) resetPages();
         } else {
           previews.set(record.page, record.jpeg);
           refreshThumbnail(record.page);
@@ -155,7 +170,7 @@ export function buildPdfPages(onChange) {
     } catch (error) {
       if (signal.aborted) return;
       status.textContent = error.message || "无法读取 PDF，请重试。";
-      retry.hidden = pages.length > 0;
+      retry.hidden = false;
     }
   }
 
@@ -164,8 +179,11 @@ export function buildPdfPages(onChange) {
     setFile(selected) {
       if (selected === file) return;
       file = selected;
-      loadPreview(file);
+      const saved = draft?.file === selected ? draft : null;
+      draft = null;
+      loadPreview(file, saved);
     },
+    snapshot,
     ready: () => pages.length > 0,
     appendEdits: (form) => form.append("pages", JSON.stringify(pages)),
     dispose: () => request?.abort(),

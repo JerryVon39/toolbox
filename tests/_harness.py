@@ -1,4 +1,4 @@
-"""Toolbox 2.0 QA 共用工具（纯 stdlib）。
+"""Toolbox QA 共用工具（纯 stdlib）。
 
 只被 tests/test_api.py 与 tests/ui_check.py 引用，不属于产品代码。
 提供：
@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from functools import partial
 from pathlib import Path
 
 if os.name == "nt":
@@ -30,6 +31,7 @@ if os.name == "nt":
 
 # ---------------------------------------------------------------- 路径常量
 ROOT = Path(__file__).resolve().parent.parent
+VERSION = re.search(r'^VERSION\s*=\s*"([\d.]+)"', (ROOT / "toolbox/config.py").read_text(encoding="utf-8"), re.M)[1]
 TESTS_DIR = Path(__file__).resolve().parent
 FIXTURES = TESTS_DIR / "fixtures"
 SCREENSHOTS = ROOT / "screenshots" / "qa"
@@ -37,6 +39,9 @@ SERVER_LOG_DIR = Path(tempfile.gettempdir()) / "toolbox-qa"
 
 DEFAULT_PORT = int(os.environ.get("TOOLBOX_TEST_PORT", "5099"))
 DEFAULT_BASE = "http://127.0.0.1:%d" % DEFAULT_PORT
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+background_run = partial(subprocess.run, creationflags=NO_WINDOW)
+background_output = partial(subprocess.check_output, creationflags=NO_WINDOW)
 
 # 不经过系统代理，避免 localhost 请求被代理拦截
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -306,7 +311,9 @@ def start_server(port: int = DEFAULT_PORT, timeout: float = 75, *, keep_data: bo
     cmd = [sys.executable, "-c", bootstrap, str(pid_file), "--port", str(int(port)), "--no-browser"]
     print(f"  [start] {base} 数据目录：{data_dir}")
     try:
-        proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            cmd, cwd=ROOT, env=env, stdout=log_file, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+        )
     except BaseException:
         log_file.close()
         if temp_data is not None:

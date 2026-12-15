@@ -201,7 +201,28 @@ def check_conversion_job(page) -> None:
     print("PASS desktop background conversion and status polling")
 
 
-def check_webview(stage: Path, data: Path, size_mib: int) -> None:
+def check_transcription(page, data: Path, sample: Path) -> None:
+    open_tool(page, "transcribe")
+    models = page.evaluate("async () => (await (await fetch('/api/models')).json()).data")
+    assert models["package_available"], "Whisper runtime missing"
+    assert any(m["name"] == "base" and m["cached"] for m in models["models"]), "base model missing"
+    page.locator("#field-model").select_option("base")
+    page.locator("#primary-file-input").set_input_files(str(sample.resolve()))
+    run_tool(page)
+    expect(page.locator("[data-status]")).to_contain_text("已完成", timeout=120_000)
+    subtitles = list((data / "output" / "transcriptions").glob("*.srt"))
+    assert len(subtitles) == 1 and "-->" in subtitles[0].read_text(encoding="utf-8")
+    page.get_by_role("button", name="用于字幕烧录").first.click(no_wait_after=True)
+    page.wait_for_selector('[data-tool="burn-subtitles"]')
+    upload_fixture(page, "sample.mp4")
+    run_tool(page)
+    wait_result(page)
+    expect(page.locator(".result-card video")).to_be_visible()
+    print("PASS pythonw Whisper base transcription, SRT handoff and burn")
+
+
+def check_webview(stage: Path, data: Path, size_mib: int, startup_only: bool = False,
+                  speech_sample: Path | None = None) -> None:
     documents = data / "output" / "documents"
     documents.mkdir(parents=True)
     (documents / "previous.txt").write_text("existing result", encoding="utf-8")
@@ -242,9 +263,13 @@ def check_webview(stage: Path, data: Path, size_mib: int) -> None:
             print("PASS existing preferences, history and output retained")
             assert_no_listener(set(process_tree(process.pid)) | {health["pid"]}, devtools)
             check_large_upload(page, data, size_mib)
+            if startup_only:
+                return
             check_pdf(page)
             check_subtitle_and_media(page)
             check_conversion_job(page)
+            if speech_sample:
+                check_transcription(page, data, speech_sample)
     finally:
         stop(stage, data, process)
 
@@ -254,17 +279,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path, help="unpacked Toolbox application directory")
     parser.add_argument("--upload-mib", type=int, default=32)
+    parser.add_argument("--speech-sample", type=Path, help="short spoken recording for a build with Whisper and base")
+    parser.add_argument("--startup-only", action="store_true", help="check the window, existing data and native upload without media engines")
     args = parser.parse_args()
     stage = args.stage.resolve()
     if os.name != "nt" or not (stage / "Toolbox.exe").is_file():
         parser.error("requires Windows and a staged Toolbox.exe")
     if not 1 <= args.upload_mib < 500:
         parser.error("test upload must range from 1 through 499 MiB")
+    if args.speech_sample and (args.startup_only or not args.speech_sample.is_file()):
+        parser.error("--speech-sample requires a recording and a full desktop check")
     with tempfile.TemporaryDirectory(prefix="toolbox-native-qa-", ignore_cleanup_errors=True) as workspace:
         data = Path(workspace)
         try:
             check_normal_launch(stage, data / "regular")
-            check_webview(stage, data / "diagnostics", args.upload_mib)
+            check_webview(stage, data / "diagnostics", args.upload_mib, args.startup_only, args.speech_sample)
         except Exception:
             for log in sorted(data.glob("*/logs/*.log")):
                 print(log.name, log.read_text(encoding="utf-8", errors="replace")[-5000:])

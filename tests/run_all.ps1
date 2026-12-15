@@ -1,6 +1,6 @@
 ﻿#!/usr/bin/env pwsh
 # ============================================================================
-# Toolbox 2.1 QA 一键复跑（Windows PowerShell 5.1+ / PowerShell 7+）
+# Toolbox QA 一键复跑（Windows PowerShell 5.1+ / PowerShell 7+）
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_all.ps1              # 生成夹具 → 静态检查/单元测试 → API 冒烟 → UI 巡检
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_all.ps1 -Base http://127.0.0.1:5000   # 复用 Lead 服务
@@ -27,7 +27,8 @@ if ($Base -ne "") { $env:TEST_BASE = $Base }
 
 Write-Host ""
 Write-Host "==============================================================" -ForegroundColor Cyan
-Write-Host " Toolbox 2.1 QA 一键复跑  (root=$root)" -ForegroundColor Cyan
+$version = & $Python -c "import sys; sys.path.insert(0, 'tests'); from _harness import VERSION; print(VERSION)"
+Write-Host " Toolbox $version QA 一键复跑  (root=$root)" -ForegroundColor Cyan
 Write-Host "==============================================================" -ForegroundColor Cyan
 
 $fixturesExit = 0

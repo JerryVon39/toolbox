@@ -7,7 +7,7 @@
   * pdf：加密 PDF 判定（pypdf 6.x decrypt("") 返回 NOT_DECRYPTED 且不抛异常）
   * capabilities / whisper_service：模型加载期间 capabilities 与模型名读取不阻塞
   * __init__：跨站 Origin/Referer 写请求 403、同源/无来源放行
-  * documents：OCR 超时 504（pytesseract timeout 参数 + RuntimeError 分支）
+  * documents：OCR 超时 504
   * media：截帧按 ffprobe 时长估算超 1200 帧 422
   * documents：/api/doc/formats 的 pandoc 探测结果进程内缓存
   * storage（WP4）：存储统计字段/分类求和、清理白名单与目录穿越防护、
@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from toolbox import capabilities, config, jobs, storage, textio, whisper_service  # noqa: E402
+from toolbox import capabilities, config, jobs, storage, subprocess_utils, textio, whisper_service  # noqa: E402
 from toolbox.helpers import ToolError  # noqa: E402
 
 
@@ -370,6 +370,72 @@ class ConversionJobTests(unittest.TestCase):
         self.assertEqual(terminal["status"], "done", terminal)
         self.assertEqual(self.client.delete(path).get_json()["data"]["status"], "done")
 
+    def _start_media(self, endpoint):
+        fields = {"file": (io.BytesIO(self.sample.read_bytes()), "media-job.mp4")}
+        if endpoint == "burn-subtitles":
+            fields["srt"] = (io.BytesIO(b"1\n00:00:00,000 --> 00:00:01,000\nTest\n"), "test.srt")
+        response = self.client.post("/api/media/" + endpoint + "/jobs", data=fields)
+        self.assertEqual(response.status_code, 202, response.get_json())
+        return "/api/media/jobs/" + response.get_json()["data"]["task_id"]
+
+    def test_cancel_gif_and_burn_keep_no_partial_results(self):
+        from toolbox import media_tasks
+
+        original_progress = media_tasks.run_with_progress
+        original_spawn = subprocess.Popen
+        subprocesses = []
+
+        def slowed(command, *args, **kwargs):
+            index = command.index("-i")
+            return original_progress(
+                [*command[:index], "-readrate", "0.25", *command[index:]], *args, **kwargs,
+            )
+
+        def spawn(command, *args, **kwargs):
+            process = original_spawn(command, *args, **kwargs)
+            if "-progress" in command:
+                subprocesses.append((process, Path(command[-1])))
+            return process
+
+        for endpoint in ("video-to-gif", "burn-subtitles"):
+            with self.subTest(endpoint=endpoint):
+                subprocesses.clear()
+                with mock.patch.object(media_tasks, "run_with_progress", side_effect=slowed), mock.patch.object(
+                    subprocess, "Popen", side_effect=spawn,
+                ):
+                    path = self._start_media(endpoint)
+                    try:
+                        self._wait_for(path, lambda job: subprocesses and job["status"] == "processing")
+                        process, partial = subprocesses[0]
+                        self.assertIsNone(process.poll())
+                    finally:
+                        self.client.delete(path)
+                        self._wait_for(path, lambda job: job["status"] == "cancelled")
+                self.assertIsNotNone(process.poll())
+                self.assertFalse(partial.exists())
+                self.assertFalse((config.OUTPUT_DIRS["media"] / partial.name).exists())
+                self.assertEqual(storage.storage_summary()["uploads"]["files"], 0)
+
+    def test_late_gif_cancel_reports_publication_and_keeps_result(self):
+        entered, release = threading.Event(), threading.Event()
+        original = storage.publish_output
+
+        def publish(category, path):
+            entered.set()
+            release.wait(10)
+            return original(category, path)
+
+        with mock.patch.object(storage, "publish_output", side_effect=publish):
+            path = self._start_media("video-to-gif")
+            try:
+                self.assertTrue(entered.wait(10))
+                self.assertEqual(self.client.delete(path).get_json()["data"]["status"], "publishing")
+            finally:
+                release.set()
+            result = self._wait_for(path, lambda job: job["status"] == "done")["result"]
+        file = result["files"][0]
+        self.assertTrue((config.OUTPUT_DIRS["media"] / file["name"]).is_file())
+
 
 class CleanupPathsTests(unittest.TestCase):
     def test_cleanup_paths_removes_files_and_dirs(self):
@@ -464,6 +530,25 @@ class PdfEncryptionTests(unittest.TestCase):
 
 # ================================================================== Whisper 离线与下载
 class WhisperCheckpointTests(unittest.TestCase):
+    def test_pythonw_transcription_disables_terminal_progress(self):
+        model = mock.Mock()
+        model.transcribe.return_value = {"text": "hello", "segments": []}
+        whisper = types.SimpleNamespace(audio=types.SimpleNamespace(SAMPLE_RATE=16000))
+        decoded = subprocess.CompletedProcess([], 0, stdout=b"\0\0", stderr=b"")
+        numpy = mock.Mock()
+        numpy.frombuffer.return_value.astype.return_value = 0.0
+        with (
+            mock.patch.object(sys, "stderr", None),
+            mock.patch.dict(sys.modules, {"numpy": numpy}),
+            mock.patch.object(whisper_service, "_import_whisper", return_value=whisper),
+            mock.patch.object(whisper_service, "ensure_model", return_value=model),
+            mock.patch.object(whisper_service, "run", return_value=decoded),
+        ):
+            result = whisper_service.transcribe_file("sample.wav", "base", "en")
+        self.assertEqual(result["text"], "hello")
+        self.assertIsNone(model.transcribe.call_args.kwargs["verbose"])
+        self.assertEqual(model.transcribe.call_args.kwargs["language"], "en")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="toolbox-whisper-test-")
         self.addCleanup(directory.cleanup)
@@ -725,6 +810,29 @@ class MarkdownSanitizeRouteTests(unittest.TestCase):
         self.assertIn("<h1", lowered, "正常 Markdown 结构不应被误删")
 
 
+class BackgroundToolTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows 控制台检查")
+    def test_sync_and_monitored_children_have_no_console(self):
+        command = [
+            sys._base_executable, "-c",
+            "import ctypes; print(bool(ctypes.windll.kernel32.GetConsoleWindow()))",
+        ]
+        for options in ({}, {"check": lambda: None}):
+            with self.subTest(monitored=bool(options)):
+                result = subprocess_utils.run(command, timeout=10, **options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "False")
+
+    def test_version_probe_logs_a_failed_process(self):
+        with self.assertLogs("toolbox", level="WARNING") as logs:
+            version = capabilities._run_version(
+                sys._base_executable, ["-c", "import sys; sys.stderr.write('probe failed'); sys.exit(7)"],
+            )
+        self.assertEqual(version, "")
+        self.assertIn("退出码 7", logs.output[0])
+        self.assertIn("probe failed", logs.output[0])
+
+
 class OcrTimeoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -738,16 +846,13 @@ class OcrTimeoutTests(unittest.TestCase):
     def test_ocr_timeout_504(self):
         from toolbox.blueprints import documents as documents_mod
 
-        fake = types.ModuleType("pytesseract")
-        fake.TesseractNotFoundError = type("TesseractNotFoundError", (Exception,), {})
         captured = {}
 
-        def fake_image_to_string(image, lang=None, timeout=None):  # noqa: ARG001
+        def time_out(cmd, timeout):  # noqa: ARG001
             captured["timeout"] = timeout
-            raise RuntimeError("Tesseract process timeout after 120 seconds")
+            raise ToolError("后台工具超时", "timeout", 504)
 
-        fake.image_to_string = fake_image_to_string
-        with mock.patch.dict(sys.modules, {"pytesseract": fake}), mock.patch.object(
+        with mock.patch.object(documents_mod, "run", time_out), mock.patch.object(
             documents_mod.capabilities, "require_engine", lambda *a, **k: None
         ), mock.patch.object(
             documents_mod.capabilities, "tesseract_languages", lambda *a, **k: ["eng"]
@@ -801,19 +906,37 @@ class DocFormatsCacheTests(unittest.TestCase):
 
         from toolbox.blueprints import documents as documents_mod
 
-        documents_mod._formats_cache["ts"] = 0.0
-        documents_mod._formats_cache["data"] = None
         completed = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="markdown\ndocx\n", stderr=""
         )
-        with mock.patch.object(
-            documents_mod.subprocess, "run", return_value=completed
-        ) as run_mock:
+        with mock.patch.object(documents_mod.shutil, "which", return_value="pandoc"), mock.patch.object(
+            documents_mod, "run", return_value=completed
+        ) as run_mock, mock.patch.object(documents_mod, "_formats_cache", {"ts": 0.0, "data": None}):
             first = documents_mod._pandoc_formats()
             second = documents_mod._pandoc_formats()
         self.assertEqual(first, second)
         # 第一次调用组 2 次探测（input/output），第二次命中缓存不再 spawn
         self.assertEqual(run_mock.call_count, 2, "pandoc 格式探测应被进程内缓存")
+
+
+class TableOutputTests(unittest.TestCase):
+    def test_output_limit_counts_utf8_bytes_and_removes_partial_file(self):
+        from toolbox import create_app
+
+        client = create_app().test_client()
+        pending = storage.pending_output_path("documents", "oversize.json")
+        with (
+            mock.patch.object(config, "TABLE_JSON_OUTPUT_LIMIT", 24),
+            mock.patch.object(storage, "pending_output_path", return_value=pending),
+            mock.patch.object(storage, "publish_output") as publish,
+        ):
+            response = client.post("/api/text/csv-to-json", data={
+                "file": (io.BytesIO("a\n中文测试\n".encode()), "input.csv"),
+            })
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json["code"], "table_too_large")
+        publish.assert_not_called()
+        self.assertFalse(pending.exists())
 
 
 class ConfigConstantsTests(unittest.TestCase):
@@ -985,6 +1108,16 @@ class StorageCleanTests(_StorageFixture):
         self.assertEqual(self.store.list(10)["total"], 0)
         self.assertTrue((self.dirs["documents"] / "a.pdf").is_file())
 
+    def test_failed_history_write_reports_failure_before_deleting_outputs(self):
+        path = self.write_file("documents", "a.pdf")
+        self.add_history(_file_ref("documents", path.name))
+        with mock.patch.object(self.store, "_write", side_effect=PermissionError("locked")):
+            with self.assertRaises(ToolError) as error:
+                storage.clean_storage(["documents", "history"])
+        self.assertEqual(error.exception.code, "history_clear_failed")
+        self.assertEqual(self.store.list(10)["total"], 1)
+        self.assertTrue(path.is_file())
+
     def test_clean_orphans_uses_abandoned_work_and_confirmed_ids(self):
         recent = self.write_file("documents", "ref.pdf")
         legacy = self.write_file("documents", "pre-upgrade.txt")
@@ -1128,6 +1261,35 @@ class HistoryRecoveryTests(unittest.TestCase):
 
     def _entry(self, entry_id: str = "e1") -> dict:
         return {"id": entry_id, "files": [], "meta": [], "title": "t"}
+
+    def test_read_error_preserves_history_and_blocks_mutations(self):
+        self.store.append(self._entry("original"))
+        original = self.path.read_bytes()
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("busy")):
+            for action in (self.store.list, self.store.clear, lambda: self.store.append(self._entry())):
+                with self.assertRaises(ToolError) as ctx:
+                    action()
+                assert_tool_error(self, ctx, status=503, code="history_unavailable")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(self.store.list()["items"], [self._entry("original")])
+        self.assertFalse(list(self.path.parent.glob(".history.corrupt-*")))
+
+    def test_backup_failure_never_replaces_unreadable_history(self):
+        self.path.write_bytes(b"{broken")
+        with mock.patch.object(storage.os, "replace", side_effect=PermissionError("busy")) as replace:
+            with self.assertRaises(ToolError) as ctx:
+                self.store.append(self._entry())
+        assert_tool_error(self, ctx, status=503, code="history_backup_failed")
+        self.assertEqual(replace.call_count, 1)
+        self.assertEqual(self.path.read_bytes(), b"{broken")
+
+    def test_lock_failure_never_writes_unlocked(self):
+        self.store.append(self._entry("original"))
+        with mock.patch("toolbox.storage.open", side_effect=PermissionError("lock unavailable")):
+            with self.assertRaises(ToolError) as ctx:
+                self.store.clear()
+        assert_tool_error(self, ctx, status=503, code="history_unavailable")
+        self.assertEqual(self.store.list()["items"], [self._entry("original")])
 
     def test_corrupt_json_backed_up_then_new_entry_written(self):
         self.path.write_text("{not json", encoding="utf-8")
@@ -1439,6 +1601,125 @@ class ImageOutputBudgetTests(unittest.TestCase):
         self.assertEqual(response.json["code"], "image_too_many_pixels")
 
 
+class PdfImageOutputTests(unittest.TestCase):
+    def setUp(self):
+        self.client = make_client()
+
+    def submit(self, endpoint, content, filename, **fields):
+        response = self.client.post(endpoint, data={"file": (io.BytesIO(content), filename), **fields})
+        self.assertEqual(response.status_code, 200, response.json)
+        return response.json["data"]
+
+    def download(self, result, index=0):
+        response = self.client.get(result["files"][index]["url"])
+        self.addCleanup(response.close)
+        return io.BytesIO(response.data)
+
+    def test_png_conversion_and_resize_keep_print_metadata(self):
+        from PIL import Image, ImageCms
+
+        icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        payload = io.BytesIO()
+        with Image.new("RGB", (300, 200)) as image:
+            image.save(payload, "PNG", dpi=(75, 125), icc_profile=icc)
+        for route, fields in (("convert", {"format": "jpg"}), ("resize", {"percent": "50"})):
+            with self.subTest(route=route):
+                data = self.submit(f"/api/image/{route}", payload.getvalue(), "source.png", **fields)
+                with Image.open(self.download(data)) as image:
+                    self.assertEqual(image.info["icc_profile"], icc)
+                    self.assertAlmostEqual(image.info["dpi"][0], 75, delta=0.1)
+                    self.assertAlmostEqual(image.info["dpi"][1], 125, delta=0.1)
+
+    def test_image_pdf_can_follow_original_dpi_or_fixed_paper(self):
+        from PIL import Image
+        from pypdf import PdfReader
+
+        buffers = []
+        for dpi in (100, 200):
+            payload = io.BytesIO()
+            with Image.new("RGB", (2 * dpi, dpi), "white") as image:
+                image.save(payload, "PNG", dpi=(dpi, dpi))
+            buffers.append(payload.getvalue())
+        for paper, expected in (("source", (144, 72)), ("a4", (595.276, 841.89)), ("letter", (612, 792))):
+            with self.subTest(paper=paper):
+                files = [(io.BytesIO(content), f"scan-{i}.png") for i, content in enumerate(buffers)]
+                response = self.client.post("/api/image/to-pdf", data={"file": files, "paper": paper})
+                self.assertEqual(response.status_code, 200, response.json)
+                with PdfReader(self.download(response.json["data"])) as reader:
+                    self.assertEqual(len(reader.pages), 2)
+                    for page in reader.pages:
+                        self.assertAlmostEqual(float(page.mediabox.width), expected[0], delta=0.1)
+                        self.assertAlmostEqual(float(page.mediabox.height), expected[1], delta=0.1)
+
+    def test_large_pdf_can_export_a_range_and_smaller_parts(self):
+        from pypdf import PdfReader, PdfWriter
+
+        source = io.BytesIO()
+        writer = PdfWriter()
+        for _ in range(config.PDF_PAGE_LIMIT + 1):
+            writer.add_blank_page(width=100, height=100)
+        writer.write(source)
+        total = config.PDF_PAGE_LIMIT + 1
+        part = self.submit("/api/pdf/split", source.getvalue(), "large.pdf", mode="range", pages=f"{total-1}-{total}")
+        with PdfReader(self.download(part)) as reader:
+            self.assertEqual(len(reader.pages), 2)
+        parts = self.submit("/api/pdf/split", source.getvalue(), "large.pdf", mode="parts", pages="2")
+        self.assertEqual([file["pages"] for file in parts["files"]], [total - total // 2, total // 2])
+
+    def test_pdf_reorder_keeps_original_page_labels(self):
+        from pypdf import PdfReader, PdfWriter
+
+        source = io.BytesIO()
+        writer = PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(width=100, height=100)
+        writer.set_page_label(0, 1, style="/r")
+        writer.set_page_label(2, 2, style="/D", start=1)
+        writer.write(source)
+        pages = json.dumps([{"page": 3}, {"page": 1, "rotation": 90}])
+        data = self.submit("/api/pdf/pages", source.getvalue(), "labels.pdf", pages=pages)
+        with PdfReader(self.download(data)) as reader:
+            self.assertEqual(reader.page_labels, ["1", "i"])
+            self.assertEqual(reader.pages[1].rotation, 90)
+
+    def test_scanned_pdf_without_ocr_does_not_export_empty_text(self):
+        from PIL import Image
+
+        source = io.BytesIO()
+        with Image.new("RGB", (30, 20), "white") as image:
+            image.save(source, "PDF")
+        data = self.submit("/api/pdf/extract-text", source.getvalue(), "scan.pdf")
+        self.assertEqual(data["files"], [])
+        self.assertEqual(data["pages_without_text"], [1])
+        self.assertEqual(data["ocr_pages"], [])
+        self.assertTrue(data["warnings"])
+
+    def test_scan_compression_is_opt_in_and_keeps_bookmark_and_labels(self):
+        import random
+
+        from PIL import Image
+        from pypdf import PdfReader, PdfWriter
+
+        photo = io.BytesIO()
+        with Image.frombytes("RGB", (250, 200), random.Random(7).randbytes(250 * 200 * 3)) as image:
+            image.save(photo, "PDF", quality=98)
+        source = io.BytesIO()
+        writer = PdfWriter(clone_from=photo)
+        writer.add_outline_item(title="Scan", page_number=0)
+        writer.set_page_label(0, 0, style="/r")
+        writer.write(source)
+        original = source.getvalue()
+        lossless = self.submit("/api/pdf/compress", original, "scan.pdf")
+        self.assertEqual(self.download(lossless).getvalue(), original)
+        compressed = self.submit("/api/pdf/compress", original, "scan.pdf", profile="balanced")
+        payload = self.download(compressed)
+        self.assertLess(len(payload.getvalue()), len(original) // 2)
+        with PdfReader(payload) as reader:
+            self.assertEqual(reader.outline[0].title, "Scan")
+            self.assertEqual(reader.page_labels, ["i"])
+            self.assertEqual(len(reader.pages[0].images), 1)
+
+
 class TranscribeAdmissionTests(unittest.TestCase):
     def test_capacity_error_drops_saved_upload(self):
         from toolbox.blueprints import transcribe
@@ -1633,7 +1914,7 @@ class TesseractLanguagesTessdataTests(unittest.TestCase):
             with mock.patch.object(
                 capabilities, "_which", return_value="tesseract"
             ), mock.patch.object(
-                capabilities.subprocess, "run", side_effect=fake_run
+                capabilities, "run", side_effect=fake_run
             ), mock.patch.object(
                 config, "TESSDATA_DIR", tessdata
             ), mock.patch.object(

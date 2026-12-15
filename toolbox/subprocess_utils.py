@@ -2,66 +2,83 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import subprocess
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from .helpers import ToolError
+
+_logger = logging.getLogger("toolbox")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def run(
     cmd: Sequence[str],
     timeout: float,
-    encoding: str = "utf-8",
+    encoding: str | None = "utf-8",
     errors: str = "replace",
     cwd: str | None = None,
     *,
     check=None,
     on_tick=None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
-    """运行外部命令；超时/缺失程序统一抛中文 ToolError。"""
+    """无窗口运行后台工具，记录启动失败、超时和非零退出。"""
+    program = Path(str(cmd[0])).name
     try:
         if check is not None:
             check()
-            return _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick)
-        return subprocess.run(
-            list(cmd),
-            capture_output=True,
-            text=True,
-            encoding=encoding,
-            errors=errors,
-            timeout=timeout,
-            cwd=cwd,
-        )
+            result = _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick, env)
+        else:
+            result = subprocess.run(
+                list(cmd),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+                cwd=cwd,
+                env=env,
+                creationflags=_NO_WINDOW,
+                **_text_options(encoding, errors),
+            )
     except subprocess.TimeoutExpired:
-        program = Path(str(cmd[0])).name
+        _logger.warning("后台工具 %s 超时（%.1f 秒）", program, timeout)
         raise ToolError(
             f"处理超时：{program} 未能在 {int(timeout)} 秒内完成，"
             "请缩小文件、截短时长或分段处理后重试。",
             "timeout",
             504,
         )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        _logger.warning("后台工具 %s 未找到：%s", program, exc)
         raise ToolError(
             f"未找到 {cmd[0]} 程序，请先安装并把它加入系统 PATH 后重启工具箱。",
             "engine_missing",
             503,
         )
     except OSError as exc:
+        _logger.warning("后台工具 %s 无法启动：%s", program, exc)
         raise ToolError(
             f"无法启动 {cmd[0]}：{exc}。请检查程序是否可执行。",
             "engine_error",
             500,
         )
+    if result.returncode != 0:
+        _logger.warning("后台工具 %s 退出码 %s：%s", program, result.returncode, stderr_tail(result))
+    return result
 
 
-def _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick):
+def _text_options(encoding, errors):
+    return {"encoding": encoding, "errors": errors} if encoding is not None else {}
+
+
+def _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick, env):
     deadline = time.monotonic() + timeout
     with subprocess.Popen(
         list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding=encoding, errors=errors, cwd=cwd,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        cwd=cwd, env=env, creationflags=_NO_WINDOW, **_text_options(encoding, errors),
     ) as process:
         try:
             while True:
@@ -84,11 +101,16 @@ def _run_monitored(cmd, timeout, encoding, errors, cwd, check, on_tick):
 
 def stderr_tail(result: subprocess.CompletedProcess, lines: int = 3) -> str:
     """取 stderr（没有则 stdout）的最后几行，用于错误提示。"""
-    raw = (result.stderr or "").strip() or (result.stdout or "").strip()
+    raw = result.stderr or ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    raw = raw.strip()
+    if not raw and isinstance(result.stdout, str):
+        raw = result.stdout.strip()
     if not raw:
         return "命令没有返回错误信息"
     tail = [line.strip() for line in raw.splitlines() if line.strip()][-lines:]
-    return " / ".join(tail)
+    return " / ".join(tail)[-2000:]
 
 
 def ensure_success(result: subprocess.CompletedProcess, action: str) -> None:
@@ -108,10 +130,7 @@ def media_duration(path: str | Path, timeout: float = 30, *, execute=None) -> fl
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ]
     try:
-        if execute is None:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        else:
-            result = execute(cmd, timeout=timeout)
+        result = (execute or run)(cmd, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired, ToolError):
         return None
     if result.returncode != 0:
@@ -120,7 +139,7 @@ def media_duration(path: str | Path, timeout: float = 30, *, execute=None) -> fl
         value = float(result.stdout.strip().splitlines()[0])
     except (ValueError, IndexError):
         return None
-    if value <= 0:
+    if not math.isfinite(value) or value < 0:
         return None
     return value
 
@@ -133,10 +152,12 @@ def media_sample_rate(path: str | Path, timeout: float = 30) -> int:
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = run(cmd, timeout=timeout)
+        if result.returncode != 0:
+            return 44100
         value = int(result.stdout.strip().splitlines()[0])
         if value > 0:
             return value
-    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+    except (ToolError, ValueError, IndexError):
         pass
     return 44100

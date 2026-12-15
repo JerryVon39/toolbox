@@ -4,7 +4,7 @@
 
 ## Overview
 
-本机多媒体工具箱：单进程 Flask + 原生 ES Modules 前端，23 个工具分 5 组（语音 / 音视频 / 文档 / 图片 / 文本与工具）。核心工具：Whisper 语音识别、FFmpeg 音视频转换与媒体处理、Pandoc 文档转换、Tesseract OCR、pypdf/pdfplumber PDF 工具、Pillow 图片工具、文本/二维码/校验和。全部处理在本机完成。
+本机多媒体工具箱：单进程 Flask + 原生 ES Modules 前端，24 个工具分 5 组（语音 / 音视频 / 文档 / 图片 / 文本与工具）。核心工具：Whisper 语音识别、FFmpeg 音视频转换与媒体处理、Pandoc 文档转换、Tesseract OCR、pypdf/pdfplumber PDF 工具、Pillow 图片工具、文本/二维码/校验和。全部处理在本机完成。
 
 交付三种形态：**源码运行**（`py app.py` / `run.bat`，本机开发与排障的保底方式）、**便携版 zip**（内置 Python + 引擎，解压即用）、**Inno Setup 安装包**（per-user，中文界面）。三种形态共用同一份代码；打包只改变数据目录与引擎查找路径。构建与合规说明见 `docs/DISTRIBUTION.md`。
 
@@ -19,7 +19,7 @@ py app.py --port 5055 --no-browser --debug
 # Windows 一键：双击 run.bat（检测 Python/引擎/依赖）
 
 # 桌面形态在 WebView2 中使用命名管道
-dist/Toolbox-Portable-2.3.0-x64/Toolbox.exe
+dist/Toolbox-Portable-2.3.2-x64/Toolbox.exe
 
 # 打包（详见 docs/DISTRIBUTION.md）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1   # 一键：先修编码 → 便携版 → 安装包
@@ -29,7 +29,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/normalize-encodings.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 # 停止运行中的桌面实例
-dist/Toolbox-Portable-2.3.0-x64/Toolbox.exe --stop
+dist/Toolbox-Portable-2.3.2-x64/Toolbox.exe --stop
 ```
 
 依赖引擎：`ffmpeg`、`pandoc`、`tesseract`（OCR 语言包可选）。缺失引擎只禁用对应工具，应用仍可启动；首页引擎状态灯可见。源码模式读 PATH；打包模式优先读 `bin/`（详见 `toolbox/config.py` 的 `BIN_DIRS`）。Whisper 为可选依赖（`requirements-whisper.txt`），源码模式缓存于 `~/.cache/whisper`，打包模式缓存于数据目录 `models/whisper`（`TOOLBOX_WHISPER_DIR`）。
@@ -44,14 +44,14 @@ dist/Toolbox-Portable-2.3.0-x64/Toolbox.exe --stop
 - `textio.py` — 大文件与输出安全助手：`read_upload_bytes`（413 `file_too_large`）、`read_text_file`、`chunked_hash`、`ensure_pdf_pages` / `ensure_image_count`（422）、`sanitize_html`（stdlib 白名单清洗 markdown/pandoc 生成的 HTML）。
 - `storage.py` — 上传保存、输出分类目录（transcriptions/conversions/documents/media）、`files[]` 条目、安全文件服务（防目录穿越、inline/attachment；`.html` 响应附加 `CSP sandbox + nosniff`）、按进程锁定临时上传与未完成输出，成品发布后可独立于历史保留，`output/.history.json` 历史存储（锁 + 原子写，最多 100 条；读取损坏时备份为 `.history.corrupt-*.json` 再重建，绝不静默覆盖）、`cleanup_paths` 失败清理、存储统计/清理（`GET /api/storage`、`POST /api/storage/clean`）。
 - `whisper_service.py` — Whisper 惰性加载/切换/缓存检测；**顶层绝不 import whisper/torch**，启动不加载模型；模型名用独立快照锁，加载期间读取不阻塞。
-- `jobs.py` — 转写后台任务注册表（线程安全；终态 1h 回收、上限 20、满则 503 `too_many_tasks`）。
+- `jobs.py` — 转写及媒体后台任务注册表（线程安全；终态 1h 回收、上限 20、满则 503 `too_many_tasks`）。
 - `subprocess_utils.py` — 子进程封装（超时 504 `timeout`、stderr 尾行、`ensure_success`、`media_duration`、`media_sample_rate`）。
 - `helpers.py` — `ToolError`、`ok()` 信封、`@tool_route`、参数解析、时间戳、文本解码、文件名安全化。
 - `blueprints/` — `pages`（页面/health/capabilities/history/files/reveal + 文件删除）、`transcribe`（models/model/transcribe 轮询）、`convert`（ffmpeg）、`documents`（pandoc/ocr，formats 探测缓存 300s）、`pdf`（统一加密 PDF 400、页数上限）、`images`（句柄 with 化、数量上限）、`text_tools`、`media`（截帧 fps/帧数上限、ffprobe 缺失 503）。
 
 ### 前端：`static/js/` 原生 ES Modules
 
-- `registry.js` — `GROUPS` + `TOOLS`（23 个工具的 accept/字段/endpoint/文案），是首页卡片、侧栏、命令面板、工作台的唯一数据源。**新增工具只需加注册表项 + 后端路由**。
+- `registry.js` — `GROUPS` + `TOOLS`（24 个工具的 accept/字段/endpoint/文案），是首页卡片、侧栏、命令面板、工作台的唯一数据源。**新增工具只需加注册表项 + 后端路由**。
 - `api.js` — fetch 信封解析、XHR 上传进度（可 abort）、转写轮询（可停止）、capabilities/models/history/storage。
 - `ui.js` — DOM helper、内联 SVG 图标（`ICONS`）、toast、格式化、复制/下载、overlay 与确认弹窗（`confirmDialog`：Esc、焦点圈定、危险操作红色）、滚动锁定。
 - `sanitize.js` — markdown 预览 HTML 白名单清洗（与后端 `textio.sanitize_html` 同规则），禁止直接 `innerHTML` 渲染用户内容。
@@ -80,7 +80,7 @@ dist/Toolbox-Portable-2.3.0-x64/Toolbox.exe --stop
 
 **存储管理**：`GET /api/storage` 返回 `data.fields`（4 个统计）、`data.categories`（四类明细）、`data.history{count,missing}`、`data.uploads`、`data.total`；`POST /api/storage/clean` body `{"targets":[...]}` 支持 `documents/media/transcriptions/conversions/uploads/history/orphans`，必须防目录穿越且绝不删 `output/.history.json`。`orphans` 仅针对已结束进程的未完成输出。
 
-**转写**：`POST /api/transcribe` 立即返回 `task_id`；`GET /api/transcribe/<id>` 轮询 `{status, stage: loading_model|transcribing, progress}`，完成后 `data.result`（kind=transcript）+ 三个输出文件（txt/srt/json，`output/transcriptions/`）+ 历史。任务表有 TTL 与容量上限。
+**转写**：`POST /api/transcribe` 立即返回 `task_id`；`GET /api/transcribe/<id>` 轮询 `{status, stage: loading_model|downloading_model|transcribing, progress}`，完成后 `data.result`（kind=transcript）及历史记录可用。识别到语音时输出 TXT、SRT 和 JSON，静音只输出诊断 JSON。任务表有 TTL 与容量上限。
 
 **模型管理**：`/api/models` 缓存检测；`/api/model` 同步切换（转写中 409）；`_MODEL_SPEED` 估算进度（tiny 1.5 … large-v3 30）。
 

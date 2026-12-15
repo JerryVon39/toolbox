@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Toolbox 2.1 API 冒烟测试（纯 stdlib urllib，不依赖 pytest）。
+"""Toolbox API 冒烟测试（纯 stdlib urllib，不依赖 pytest）。
 
 按 docs/API.md + docs/TOOLS.md 契约逐项验证：
   * 基础 GET 接口（health / capabilities / models / history / formats / languages）
@@ -34,7 +34,6 @@ import re
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -707,7 +706,7 @@ def check_conversion_job(ctx: Ctx):
 
 
 def _assert_audio_frequency(ffmpeg: str, path: Path, index: int, expected: int):
-    pcm = subprocess.run([
+    pcm = H.background_run([
         ffmpeg, "-v", "error", "-i", str(path), "-map", f"0:a:{index}",
         "-ss", "0.15", "-t", "0.4", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
     ], check=True, capture_output=True, timeout=10)
@@ -729,7 +728,8 @@ def check_convert_multi_audio(ctx: Ctx):
             (root / f"sub{index}.srt").write_text(
                 f"1\n00:00:00,000 --> 00:00:00,800\nCaption track {index}\n", encoding="utf-8",
             )
-        subprocess.run([
+        (root / "qa-font.ttf").write_bytes(b"Toolbox fixture for opaque font attachment copying.")
+        H.background_run([
             ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=96x64:d=1",
             "-f", "lavfi", "-i", "sine=f=440:d=1", "-f", "lavfi", "-i", "sine=f=660:d=1",
             "-i", "sub1.srt", "-i", "sub2.srt",
@@ -737,7 +737,8 @@ def check_convert_multi_audio(ctx: Ctx):
             "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn",
             "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=jpn",
             "-disposition:s:0", "0", "-disposition:s:1", "default",
-            "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt", "source.mkv",
+            "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt",
+            "-attach", "qa-font.ttf", "-metadata:s:t:0", "mimetype=application/x-truetype-font", "source.mkv",
         ], cwd=root, check=True, capture_output=True, timeout=30)
 
         for target in ("mkv", "mp4", "mov", "webm", "avi", "wmv"):
@@ -749,8 +750,9 @@ def check_convert_multi_audio(ctx: Ctx):
             _, inline = expect_file_result(ctx, f"多音轨转 {target}", data, category="conversions")
             converted = root / f"converted.{target}"
             converted.write_bytes(inline.body)
-            probe = subprocess.run([
-                ffprobe, "-v", "error", "-show_entries", "stream=codec_type:stream_tags=language:stream_disposition=default",
+            probe = H.background_run([
+                ffprobe, "-v", "error", "-show_entries",
+                "stream=codec_type:stream_tags=language,filename,mimetype:stream_disposition=default",
                 "-of", "json", str(converted),
             ], check=True, capture_output=True, timeout=10)
             streams = json.loads(probe.stdout)["streams"]
@@ -762,13 +764,25 @@ def check_convert_multi_audio(ctx: Ctx):
                 assert [stream["tags"]["language"] for stream in subtitles] == ["eng", "jpn"], target
                 assert [stream["disposition"]["default"] for stream in subtitles] == [0, 1], target
                 for index in range(2):
-                    content = subprocess.check_output([
+                    content = H.background_output([
                         ffmpeg, "-v", "error", "-i", str(converted), "-map", f"0:s:{index}",
                         "-c:s", "srt", "-f", "srt", "pipe:1",
                     ], timeout=10)
                     assert f"Caption track {index + 1}".encode() in content, (target, index)
             else:
                 assert not subtitles and any("2 条" in warning for warning in data["warnings"]), target
+            attachments = [stream for stream in streams if stream["codec_type"] == "attachment"]
+            if target == "mkv":
+                assert len(attachments) == 1, attachments
+                assert attachments[0]["tags"]["filename"] == "qa-font.ttf"
+                assert attachments[0]["tags"]["mimetype"] == "application/x-truetype-font"
+                H.background_run([
+                    ffmpeg, "-v", "error", "-dump_attachment:t:0", "exported.ttf", "-i", str(converted),
+                    "-map", "0:v:0", "-f", "null", "-",
+                ], cwd=root, check=True, capture_output=True, timeout=10)
+                assert (root / "exported.ttf").read_bytes() == (root / "qa-font.ttf").read_bytes()
+            else:
+                assert not attachments and any("附件" in warning for warning in data["warnings"]), target
             if target in {"mkv", "mp4"}:
                 assert [stream["tags"]["language"] for stream in audio] == ["eng", "jpn"], target
             for index, expected_frequency in enumerate((440, 660)):
@@ -1387,6 +1401,28 @@ def check_csv_duplicate_headers(ctx: Ctx):
     assert any("重名" in warning for warning in data["warnings"])
 
 
+def check_csv_source_encoding(ctx: Ctx):
+    route = "/api/text/csv-to-json"
+    for encoding, text in (("big5", "繁體中文"), ("shift_jis", "日本語")):
+        part = ("file", "legacy.csv", f"value\n{text}\n".encode(encoding), "text/csv")
+        response = ctx.post(route, files=[part])
+        assert jerr(response, "拒绝猜测歧义编码", allowed=(400,))["code"] == "ambiguous_csv_encoding"
+        response = ctx.post(route, fields={"encoding": encoding}, files=[part])
+        _, restored = expect_file_result(ctx, "按原编码导入 CSV", jdata(response, "按原编码导入 CSV"))
+        assert json.loads(restored.body) == [{"value": text}]
+
+    source = "列名\r\n繁體中文\r\n"
+    for encoding in ("utf-8-sig", "utf-16"):
+        response = ctx.post(route, files=[("file", "unicode.csv", source.encode(encoding), "text/csv")])
+        _, restored = expect_file_result(ctx, "按 BOM 导入 CSV", jdata(response, "按 BOM 导入 CSV"))
+        assert json.loads(restored.body) == [{"列名": "繁體中文"}]
+
+    malformed = b'name,value\r\n"open,1\r\nnext,2\r\n'
+    response = ctx.post(route, files=[("file", "malformed.csv", malformed, "text/csv")])
+    failure = jerr(response, "CSV 未闭合引号", allowed=(400,))
+    assert failure["code"] == "invalid_csv" and "第 3 行" in failure["error"]
+
+
 def check_csv_extra_cells(ctx: Ctx):
     source = b"name,null,_extra_columns,_extra_columns_2\nAlice,keep,x,y,first,,last\nBob,short\n"
     response = ctx.post(
@@ -1439,6 +1475,27 @@ def check_csv_options(ctx: Ctx):
     ):
         response = ctx.post(route, fields=fields, files=[("file", "invalid.csv", body, "text/csv")])
         assert jerr(response, "无效 CSV 参数或单元格", allowed=(400,))["code"] == code
+
+
+def check_csv_large_values(ctx: Ctx):
+    source = [{"note": "文本" * 70000 + '\n"end"'}]
+    response = ctx.post(
+        "/api/text/json-to-csv", fields={"values": "json", "encoding": "utf-8-sig"},
+        files=[("file", "long.json", json.dumps(source, ensure_ascii=False).encode(), "application/json")],
+    )
+    _, output = expect_file_result(ctx, "长字段导出", jdata(response, "长字段导出"))
+    response = ctx.post(
+        "/api/text/csv-to-json", fields={"values": "json"},
+        files=[("file", "long.csv", output.body, "text/csv")],
+    )
+    _, restored = expect_file_result(ctx, "长字段导入", jdata(response, "长字段导入"))
+    assert json.loads(restored.body) == source
+    sparse = [{str(i): i} for i in range(2300)]
+    response = ctx.post(
+        "/api/text/json-to-csv", fields={},
+        files=[("file", "sparse.json", json.dumps(sparse).encode(), "application/json")],
+    )
+    assert jerr(response, "稀疏表格上限", allowed=(413,))["code"] == "table_too_large"
 
 
 def check_json_to_csv(ctx: Ctx):
@@ -1538,7 +1595,7 @@ def check_docx_to_html_images(ctx: Ctx):
             "# Embedded pictures\n\n![Blue](blue.png)\n\n![Red](red.jpg)\n\n"
             "![Bitmap](blue.bmp)\n\n![Tiff](blue.tiff)\n\n![Vector](vector.svg)\n", encoding="utf-8",
         )
-        subprocess.run(
+        H.background_run(
             [pandoc, "source.md", "-o", "source.docx"], cwd=root, check=True, capture_output=True, timeout=30,
         )
         resp = ctx.post(
@@ -1561,6 +1618,34 @@ def check_docx_to_html_images(ctx: Ctx):
         with Image.open(io.BytesIO(embedded["Tiff"][1])) as image:
             assert image.size == (20, 16) and image.getpixel((0, 0)) == (0, 0, 255, 255)
 
+        for target, extension in (("md", ".md"), ("rst", ".rst"), ("latex", ".tex")):
+            resp = ctx.post(
+                "/api/doc/convert", fields=tool_fields("doc-convert", format=target),
+                files=[H.file_part("file", root / "source.docx")], timeout=60,
+            )
+            files, inline = expect_file_result(ctx, f"DOCX 转 {target} 资源包", jdata(resp, target))
+            assert files[0]["name"].endswith(".zip")
+            with zipfile.ZipFile(io.BytesIO(inline.body)) as archive:
+                document, = (name for name in archive.namelist() if name.endswith(extension))
+                resources = [name for name in archive.namelist() if name.startswith("assets/")]
+                text = archive.read(document).decode("utf-8")
+                assert "Embedded pictures" in text
+                assert len(resources) == 5
+                assert all(name in text for name in resources)
+                assert {archive.read(name) for name in resources} == {
+                    (root / name).read_bytes() for name in ("blue.png", "red.jpg", "blue.bmp", "blue.tiff", "vector.svg")
+                }
+
+        resp = ctx.post(
+            "/api/doc/convert", fields=tool_fields("doc-convert", format="docx"),
+            files=[H.file_part("file", root / "source.md")], timeout=60,
+        )
+        data = jdata(resp, "Markdown 转 DOCX 报告缺少的配套图片")
+        _, inline = expect_file_result(ctx, "Markdown 转 DOCX 报告缺少的配套图片", data)
+        assert any("blue.png" in warning for warning in data["warnings"])
+        with zipfile.ZipFile(io.BytesIO(inline.body)) as archive:
+            assert b"Embedded pictures" in archive.read("word/document.xml")
+
 
 def check_audio_trim(ctx: Ctx):
     resp = ctx.post(
@@ -1581,6 +1666,15 @@ def check_audio_trim(ctx: Ctx):
         raise AssertionError("裁剪输出不是可解析的 WAV（不重新编码契约）")
     if not (0.7 <= duration <= 1.3):
         raise AssertionError("裁剪 1s 后时长异常：%.2fs" % duration)
+    clipped = ctx.post(
+        "/api/media/audio-trim",
+        fields=tool_fields("audio-trim", start="1.5", duration="3"),
+        files=[H.file_part("file", fixture("sample.wav"))],
+    )
+    clipped_data = jdata(clipped, "media/audio-trim clipped")
+    _, clipped_file = expect_file_result(ctx, "media/audio-trim clipped", clipped_data, category="media")
+    assert audio_duration(clipped_file.body) == clipped_data["duration_seconds"] == 0.5, clipped_data
+    assert clipped_data["requested_duration_seconds"] == 3 and clipped_data["warnings"], clipped_data
 
 
 def check_pitch_speed(ctx: Ctx):
@@ -1655,6 +1749,23 @@ def check_extract_frames(ctx: Ctx):
         raise AssertionError(
             "zip 内文件数 %d 与 meta 帧数 %d 不一致" % (len(names), frame_count)
         )
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg
+    with tempfile.TemporaryDirectory(prefix="toolbox-qa-frames-") as tmp:
+        short = Path(tmp) / "short.mp4"
+        H.background_run([
+            ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=blue:s=96x64:r=25:d=0.24",
+            "-c:v", "libx264", str(short),
+        ], check=True, capture_output=True, timeout=15)
+        short_response = ctx.post(
+            "/api/media/extract-frames", fields=tool_fields("extract-frames", fps="1"),
+            files=[H.file_part("file", short)],
+        )
+        short_data = jdata(short_response, "extract-frames short clip")
+        _, short_file = expect_file_result(ctx, "extract-frames short clip", short_data, category="media")
+        with zipfile.ZipFile(io.BytesIO(short_file.body)) as archive:
+            assert len(archive.namelist()) == 1
+        assert short_data["warnings"], short_data
 
 
 def check_subtitle_convert(ctx: Ctx):
@@ -1771,7 +1882,7 @@ def check_burn_audio_tracks(ctx: Ctx):
         raise H.SkipTest("测试环境需要 FFmpeg 字幕滤镜和 FFprobe")
 
     def audio_metadata(path: Path) -> list[tuple[str, int]]:
-        result = subprocess.run([
+        result = H.background_run([
             ffprobe, "-v", "error", "-select_streams", "a",
             "-show_entries", "stream_tags=language:stream_disposition=default",
             "-of", "json", str(path),
@@ -1801,7 +1912,7 @@ def check_burn_audio_tracks(ctx: Ctx):
                     "-map", f"{index + 1}:a", f"-metadata:s:a:{index}", f"language={language}",
                     f"-disposition:a:{index}", "default" if default else "0",
                 ]
-            subprocess.run([*command, str(source)], check=True, capture_output=True, timeout=30)
+            H.background_run([*command, str(source)], check=True, capture_output=True, timeout=30)
             expected = [(language, default) for language, _, default in tracks]
             assert audio_metadata(source) == expected, (name, "unexpected fixture audio")
 
@@ -1875,7 +1986,7 @@ def check_ass_conversion_and_burn(ctx: Ctx):
         root = Path(directory)
         source = root / "plain.mp4"
         target = root / "burned.mp4"
-        subprocess.run([
+        H.background_run([
             ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=25:d=2",
             "-c:v", "libx264", str(source),
         ], check=True, capture_output=True, timeout=15)
@@ -1890,7 +2001,7 @@ def check_ass_conversion_and_burn(ctx: Ctx):
         target.write_bytes(output.body)
 
         def lit_pixels(at: str) -> int:
-            raw = subprocess.run([
+            raw = H.background_run([
                 ffmpeg, "-v", "error", "-ss", at, "-i", str(target),
                 "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
             ], check=True, capture_output=True, timeout=10).stdout
@@ -1907,7 +2018,10 @@ def check_burn_transcription_subtitle(ctx: Ctx):
     if not task_url:
         raise H.SkipTest("本次测试未生成转写结果")
     result = jdata(ctx.get(task_url), "转写结果")["result"]
-    subtitle = next(file for file in result["files"] if file["name"].endswith(".srt"))
+    subtitle = next((file for file in result["files"] if file["name"].endswith(".srt")), None)
+    if subtitle is None and result.get("empty"):
+        raise H.SkipTest("音调样本未检出语音，转写未生成 SRT")
+    assert subtitle is not None, result
     _check_burn_saved(ctx, subtitle)
 
 
@@ -2072,23 +2186,20 @@ def _validate_transcript(ctx: Ctx, result: dict):
         if not isinstance(segment["text"], str):
             raise AssertionError("segment.text 不是字符串：%r" % segment)
     files = result.get("files")
-    if not isinstance(files, list) or len(files) < 3:
-        raise AssertionError("转写应返回 txt/srt/json 三个文件，实际 %r" % (files,))
+    if not isinstance(files, list):
+        raise AssertionError("转写结果缺少文件列表")
     suffixes = set()
     for entry in files:
         validate_file_entry(entry, "transcribe", expect_category="transcriptions")
         suffixes.add(Path(entry["name"]).suffix.lower())
-    if not {".txt", ".srt", ".json"} <= suffixes:
-        raise AssertionError("转写输出缺少 txt/srt/json：%r" % suffixes)
-    # 纯音调样本可能得到空转写（无 segment），此时 SRT 允许为空；
-    # 有 segment 时必须包含时间轴标记。
-    srt = next(entry for entry in files if entry["name"].lower().endswith(".srt"))
-    inline, _ = download_and_check(ctx, srt, "transcribe:srt")
-    srt_text = inline.body.decode("utf-8", errors="replace")
-    if segments and "-->" not in srt_text:
-        raise AssertionError("转写 SRT 文件缺少时间轴标记 -->")
-    if (result.get("text") or "").strip() and not srt_text.strip():
-        raise AssertionError("转写有文本但 SRT 为空")
+    if result.get("empty"):
+        assert suffixes == {".json"}, "空转写只能导出诊断 JSON"
+        expect_meta(result, "transcribe.empty", ("提示",))
+    else:
+        assert suffixes == {".txt", ".srt", ".json"}, suffixes
+        srt = next(entry for entry in files if entry["name"].lower().endswith(".srt"))
+        inline, _ = download_and_check(ctx, srt, "transcribe:srt")
+        assert "-->" in inline.body.decode("utf-8"), "转写 SRT 缺少时间轴"
     json_file = next(entry for entry in files if entry["name"].lower().endswith(".json"))
     json_inline, _ = download_and_check(ctx, json_file, "transcribe:json")
     try:
@@ -3184,13 +3295,15 @@ def build_checks():
                 ("text/convert-encoding GBK→UTF-8", check_text_encoding),
                 ("text/convert-encoding auto→UTF-8", check_text_encoding_auto),
                 ("text/csv-to-json", check_csv_to_json),
+                ("CSV 多编码歧义、显式编码、BOM 与缺失引号", check_csv_source_encoding),
                 ("CSV 重名列与已有编号列保留所有数据", check_csv_duplicate_headers),
                 ("CSV 行多于表头仍保留单元格和原列", check_csv_extra_cells),
                 ("CSV 分隔符、BOM 与 JSON 类型往返", check_csv_options),
+                ("CSV 长字段往返与稀疏表展开限制", check_csv_large_values),
                 ("text/json-to-csv", check_json_to_csv),
                 ("doc/convert MD→DOCX", check_doc_convert_md_to_docx),
                 ("doc/convert DOCX→MD", check_doc_convert_docx_to_md),
-                ("DOCX 转 HTML 保留内嵌位图与矢量图", check_docx_to_html_images),
+                ("文档转换保留内嵌图片并报告缺少的资源", check_docx_to_html_images),
                 ("media/audio-trim", check_audio_trim),
                 ("media/pitch-speed", check_pitch_speed),
                 ("media/video-to-gif", check_video_to_gif),
@@ -3291,7 +3404,7 @@ def resolve_base(args) -> tuple[str, bool]:
 
 def main(argv=None) -> int:
     H.setup_stdout()
-    parser = argparse.ArgumentParser(description="Toolbox 2.1 API 冒烟测试")
+    parser = argparse.ArgumentParser(description=f"Toolbox {H.VERSION} API 冒烟测试")
     parser.add_argument("--port", type=int, default=H.DEFAULT_PORT, help="自动启动服务所用端口（默认 5099）")
     parser.add_argument("--base", default=None, help="复用已运行服务的 URL（也可用 TEST_BASE 环境变量）")
     parser.add_argument("--no-server", action="store_true", help="不自动启动服务，只连已有 base")
@@ -3333,7 +3446,7 @@ def main(argv=None) -> int:
             return 2
         print("复用已有服务：%s" % base)
 
-    reporter = H.Reporter("Toolbox 2.1 API 冒烟")
+    reporter = H.Reporter(f"Toolbox {H.VERSION} API 冒烟")
     ctx = Ctx(base, reporter, args, server.data_dir if server else None)
     print("测试服务：%s" % base)
     print("夹具目录：%s" % H.FIXTURES)

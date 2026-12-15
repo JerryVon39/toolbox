@@ -1,4 +1,4 @@
-# 工具箱 2.1 — API 与后端契约
+# 工具箱 API 与后端契约
 
 > 本文件是后端重构与前端调用之间的合同。**路径、字段名、状态码、响应信封以本文件为准。**
 > 设计目标：统一响应、可恢复的历史记录、统一安全文件服务、能力探测、惰性加载 Whisper、修复旧版缺陷、输出存储管理、可移植分发（源码/便携版/安装包）。
@@ -7,14 +7,16 @@
 
 ```
 app.py                     # 薄入口：create_app() + CLI（--server flask|waitress、--data-dir）
-launcher.py                # 桌面启动器：数据目录/单实例/自动端口/waitress/托盘/浏览器
+launcher.py                # 桌面后端入口，支持命名管道和兼容的 HTTP 模式
 toolbox/
   __init__.py              # create_app()：环境初始化（TESSDATA_PREFIX、打包日志）、Origin 拦截、蓝图注册、错误处理
   config.py                # 数据目录解析、路径/限制/格式常量、版本号、BIN_DIRS、超时
   capabilities.py          # 引擎探测（ffmpeg/pandoc/tesseract/whisper），缓存快照、锁外探测
   textio.py                # 大文件保护（read_upload_bytes/read_text_file/chunked_hash）、页数/张数上限、HTML 清洗
   storage.py               # ID、上传保存、输出分类、文件 URL/mime、安全文件服务（CSP）、历史存储、存储统计/清理
-  jobs.py                  # 转写任务注册表（线程安全、TTL、容量上限）
+  desktop_server.py        # Windows 命名管道、分块上传和流式响应
+  media_tasks.py           # FFmpeg 任务进度、取消及发布
+  jobs.py                  # 转写和媒体任务注册表（线程安全、TTL、容量上限）
   whisper_service.py       # Whisper 惰性模型加载/切换/缓存检测（顶层不 import whisper）
   subprocess_utils.py      # run() 封装：超时、错误尾行、返回码、引擎查找
   helpers.py               # 时间戳格式化、路径校验、文本解码探测、ToolError、ok() 信封
@@ -101,11 +103,13 @@ toolbox/
 | 403 | `cross_origin_forbidden` | 跨站写请求（Origin/Referer 的 Host 与 Host 头不一致） |
 | 404 | `not_found` / `file_not_found` | 路由或文件不存在（可能已被清理） |
 | 409 | `model_busy` | 正在转写时切换模型 |
+| 413 | `table_too_large` | 表格展开超过 500 万个数据单元格，或导出超过上限（CSV 32 MiB、JSON 128 MiB） |
 | 413 | `file_too_large` | 超过 500 MB 上传上限，或文本/CSV/JSON 超过 `TEXT_FILE_LIMIT`（32 MB） |
 | 415 | `unsupported_media_type` | 不支持的请求体类型 |
 | 422 | `pdf_too_many_pages` / `too_many_images` / `too_many_frames` / `fps_too_high` | PDF 页数、图片张数、截帧总帧数或抽帧频率超过上限 |
 | 500 | `*_failed` | 处理失败，`error` 含可操作原因 |
 | 503 | `engine_missing` / `too_many_tasks` | 引擎缺失（提示安装） / 转写任务数已达上限（20） |
+| 503 | `history_unavailable` / `history_backup_failed` | 历史暂时无法读取或加锁，或损坏文件无法备份。停止重建并保留原文件 |
 | 504 | `ocr_timeout` / `timeout` | OCR 超过 tesseract 120s；ffmpeg 600s / pandoc 300s 超时（`timeout`，中文提示缩小输入） |
 
 - 413：`{ok:false,error:"文件超过 500 MB 上限，请压缩或截取后再试。",code:"file_too_large"}`
@@ -214,7 +218,7 @@ toolbox/
 | 方法 | 路径 | 响应 `data` |
 |---|---|---|
 | GET | `/` | HTML（render_template） |
-| GET | `/api/health` | `{status:"up",version:"2.1.1",uptime_seconds:12,pid:4321}`（`pid` 位于 `data` 内，供启动器 `--stop` 核对进程身份） |
+| GET | `/api/health` | `{status:"up",version:"2.3.2",uptime_seconds:12,pid:4321}`（`pid` 位于 `data` 内，供启动器 `--stop` 核对进程身份） |
 | GET | `/api/capabilities` | 见下 |
 | POST | `/api/reveal` | JSON `{url:"/api/files/documents/x.pdf?download=1"}` → 在系统文件管理器中选中该文件；仅允许 output 目录内路径；非 Windows/失败返回 `{ok:false,...}` |
 | GET | `/api/history` | 见 §4 |
@@ -233,7 +237,7 @@ toolbox/
     {"id":"tesseract","name":"Tesseract","available":true,"version":"5.3.3","detail":"","hint":""}
   ],
   "whisper": {"package_available":true,"current_model":null,"models":[{"name":"base","cached":true,"size_mb":139}]},
-  "app": {"version":"2.1.0","python":"3.14.4"}
+  "app": {"version":"2.3.2","python":"3.14.4"}
 }
 ```
 
@@ -279,14 +283,15 @@ toolbox/
 }}}
 ```
 - 出错（500）：`{ok:false,error:"转写失败：…",code:"transcribe_failed"}`
-- 任务表：完成后保留 1 小时供轮询，最多同时保留 20 个任务；超过上限新任务返回 503 `too_many_tasks`；未知 task_id 404。
+- 转写与媒体任务共用 20 个名额。完成的任务最多保留 1 小时，容量不足时优先回收最早结束的任务。全部名额都在使用时，新任务返回 503 `too_many_tasks`。未知或已回收的任务返回 404。
 - 输出文件写入 `output/transcriptions/`：`<id>.txt`（带时间戳）、`<id>.srt`、`<id>.json`（完整结果，含 segments）。
+- 转写未检出语音时，返回 `empty: true`，仅提供诊断 JSON。提示保留在结果界面，避免被当作字幕内容烧录。
 - 完成后写历史（tool=`transcribe`, tool_name=`语音识别`, title=原文件名）。
-- 同一时刻只允许一个转写任务在跑？不需要；但 `_model` 全局单例，切换模型时若正在转写应返回 409 `{ok:false,error:"模型正在使用中，请等待当前转写完成。",code:"model_busy"}`（用锁标记）。
+- 多个转写任务可同时提交，模型加载与推理串行执行。模型正在使用时，切换请求返回 409 `model_busy`。
 
 ## 7. 工具接口
 
-下表列出各工具的请求字段、输出目录和 `data` 内容。转写和后台格式转换通过任务接口查询状态，其余处理接口同步返回。工具请求可通过 `tool` 和 `tool_name` 标记历史记录。
+下表列出各工具的请求字段、输出目录和 `data` 内容。转写、格式转换、视频转 GIF 和字幕烧录可通过任务接口查询状态。同步接口直接返回成品。工具请求可通过 `tool` 和 `tool_name` 标记历史记录。
 
 | 路径 | 字段 | 输出目录 | data 要点 |
 |---|---|---|---|
@@ -295,7 +300,7 @@ toolbox/
 | GET `/api/ffmpeg/convert/jobs/<task_id>` | – | – | 后台转换状态，完成时附带 `result` |
 | DELETE `/api/ffmpeg/convert/jobs/<task_id>` | – | – | `{status}`，处理中可请求取消 |
 | GET `/api/ffmpeg/formats` | – | – | `{audio:[…],video:[…]}` |
-| POST `/api/doc/convert` | `file`, `format` | documents | file |
+| POST `/api/doc/convert` | `file`, `format` | documents | file，可含资源 ZIP 或缺失资源警告 |
 | GET `/api/doc/formats` | – | – | `{input_formats,output_formats}` |
 | POST `/api/ocr` | `file`, `language` | documents | text + txt 文件 + meta（语言/耗时） |
 | GET `/api/ocr/languages` | – | – | `{languages:[…]}` |
@@ -303,26 +308,32 @@ toolbox/
 | POST `/api/pdf/split` | `file`, `mode`(range/parts), `pages` | documents | files[]（每份含 pages meta） |
 | POST `/api/pdf/pages/preview` | `file` | – | NDJSON，先返回 `{total}`，每页随后返回 `{page,jpeg}` |
 | POST `/api/pdf/pages` | `file`, `pages` | documents | 另存后的 PDF 和页数 |
-| POST `/api/pdf/extract-text` | `file` | documents | text + txt + meta 页数 |
-| POST `/api/pdf/compress` | `file` | documents | file + meta 原始/压缩后/压缩比 |
+| POST `/api/pdf/extract-text` | `file`，可选 `ocr=off/missing`、`language` | documents | text、页码、警告和有文字时的 TXT 下载 |
+| POST `/api/pdf/compress` | `file`，可选 `profile=lossless/balanced/small` | documents | file + meta 原始/压缩后/压缩比 |
 | POST `/api/image/convert` | `file`, `format`, `quality` | documents | file + preview image |
 | POST `/api/image/resize` | `file`, `percent` | documents | file + preview + meta 尺寸 |
 | POST `/api/image/batch-archive` | JSON `{tool,files:[{name,source_name}]}` | documents | file(zip) + meta 图片数 |
-| POST `/api/image/to-pdf` | `files[]`（表单名 `file`） | documents | file + meta 张数 |
+| POST `/api/image/to-pdf` | `files[]`（表单名 `file`），可选 `paper=pixels/source/a4/letter` | documents | file + meta 张数和纸张尺寸设置 |
 | POST `/api/text/convert-encoding` | `file`, `from`, `to` | documents | file + meta 编码 |
-| POST `/api/text/csv-to-json` | `file`，可选 `delimiter`、`values` | documents | file + meta 行数/列数 |
+| POST `/api/text/csv-to-json` | `file`，可选 `delimiter`、`values`、`encoding` | documents | file + meta 行数/列数。自动识别有歧义时返回 `ambiguous_csv_encoding` |
 | POST `/api/text/json-to-csv` | `file`，可选 `delimiter`、`values`、`encoding` | documents | file + meta 行数 |
 | POST `/api/tools/qrcode` | JSON `{text,tool,tool_name}` | media | file + preview image |
 | POST `/api/tools/checksum` | `file` | –（不落盘） | fields: MD5/SHA256/大小 + meta |
 | POST `/api/tools/markdown-preview` | JSON `{text}` | – | html（不写历史） |
-| POST `/api/media/audio-trim` | `file`, `start`, `duration` | media | file + preview audio |
-| POST `/api/media/video-to-gif` | `file`, `start`, `duration`, `fps`, `width` | media | file + preview image(gif) |
+| POST `/api/media/audio-trim` | `file`, `start`, `duration` | media | file + 音频预览 + `duration_seconds` |
+| POST `/api/media/video-to-gif` | `file`, `start`, `duration`, `fps`, `width` | media | file + GIF 预览 + `duration_seconds` |
+| POST `/api/media/video-to-gif/jobs` | 同同步接口 | media | `202` 和 `{task_id}` |
 | POST `/api/media/extract-frames` | `file`, `fps` | media | file(zip) + meta 帧数 |
 | POST `/api/media/burn-subtitles` | 视频 `file` 和字幕 `srt`（SRT/ASS/SSA），或视频 `file` 加 `srt_category` 和 `srt_name`。可选 `offset_ms` | media | file + preview video |
+| POST `/api/media/burn-subtitles/jobs` | 同同步接口 | media | `202` 和 `{task_id}` |
+| GET `/api/media/jobs/<task_id>` | – | – | GIF 或烧录任务状态，完成时含 `result` |
+| DELETE `/api/media/jobs/<task_id>` | – | – | `{status}`，处理中可请求取消 |
 | POST `/api/media/subtitle-convert` | 重复的 `file`（ASS/SSA/SRT），可选 `encoding` 和 `font_size` | media | files + 每个文件的 `text_preview` 和 `meta`，部分失败用 `warnings` 返回 |
 | POST `/api/media/pitch-speed` | `file`, `speed`, `pitch` | media | file + preview audio |
 
-后台格式转换的 `status` 可为 `processing`、`cancelling`、`publishing`、`done`、`cancelled` 或 `error`。`stage` 标记准备、转换或保存阶段。`progress` 为 `0` 至 `1`，源时长未知时在处理阶段为 `null`，仍可读取 `processed_seconds` 和 `elapsed_seconds`。`result` 与同步接口的输出结构一致。取消请求进入 `cancelling` 后，后台会终止 FFmpeg 并清理临时文件，再返回 `cancelled`。进入 `publishing` 后会继续保存结果。任务状态保存在当前服务进程中，任务过期或成品已删除时返回 `404`。
+后台格式转换、GIF 和烧录任务的 `status` 可为 `processing`、`cancelling`、`publishing`、`done`、`cancelled` 或 `error`。`stage` 标记准备、转换或保存阶段。`progress` 为 `0` 至 `1`，源时长未知时在处理阶段为 `null`，仍可读取 `processed_seconds` 和 `elapsed_seconds`。`result` 与同步接口的输出结构一致。取消请求进入 `cancelling` 后，后台会终止 FFmpeg 并清理临时文件，再返回 `cancelled`。进入 `publishing` 后会继续保存结果。任务状态保存在当前服务进程中，任务过期或成品已删除时返回 `404`。
+
+音频裁剪和视频转 GIF 的 `duration_seconds` 是实测输出时长，无法测量时为 `null`。`requested_duration_seconds` 记录请求值。起点到达或超过源文件末尾时返回 `400 invalid_time`，选段延伸到源文件末尾以外时通过 `warnings` 提示截断。视频截帧按选定频率取不到画面时会尝试保留首帧。MKV 格式转换保留兼容附件，省略附件时通过 `warnings` 提示。
 
 图片批量打包接收当前结果的 1 至 20 个成品名。`tool` 为 `image-convert` 或 `image-resize`，可选的 `source_name` 用来命名 ZIP 内的图片，扩展名取自成品。同名条目按请求顺序编号，成品缺失时返回 404。
 
@@ -338,7 +349,7 @@ CSV 的 `delimiter` 可为 `comma`（默认）、`semicolon`、`tab` 或 `pipe`�
 4. **text/encoding**：未知编码名 → 400；无法解码 → 400 明确提示；输出文件名安全（去路径分隔符）。
 5. **extract-frames**：失败/异常时清理 `frames_*` 临时目录；zip 名唯一；限制 fps 0.1–30（>30 返回 422 `fps_too_high`），并按「时长 × fps > 1200」提前返回 422 `too_many_frames`，ffmpeg 侧 `-frames:v 1200` 兜底。
 6. **字幕格式转换**支持每批 20 个文件、单个 4 MB。ASS/SSA 转为 SRT，SRT 转为 ASS，输出均使用带 BOM 的 UTF-8，按起始时间排序并提供前 5 条预览。SRT 转 ASS 的 `font_size` 默认为 48，可选 16 至 120。编码可以自动识别或手选。
-7. **字幕烧录**接受上传的 SRT 或已有 SRT。引用用 `srt_category`（`media` 或 `transcriptions`）和 `srt_name`（文件名）。同一请求只能使用一个字幕来源。文件缺失返回 404 `file_not_found`。FFmpeg 在私有工作目录读取字幕副本。
+7. **字幕烧录**接受上传或已生成的 SRT、ASS 和 SSA。引用用 `srt_category`（`media` 或 `transcriptions`）和 `srt_name`（文件名）。同一请求只能使用一个字幕来源。文件缺失返回 404 `file_not_found`。引用旧版静音转写生成的诊断字幕时返回 `422 no_speech_subtitle`。FFmpeg 在私有工作目录读取字幕副本。
 8. **pitch-speed**：`atempo` 只接受 0.5–2.0，超出时用链式 atempo；pitch 用 asetrate/aresample 保持时长可预期。
 9. **上传清理**：所有 `finally` 必须删除 `uploads/` 临时文件；文件名只取 basename，禁止 `..`。
 10. **并发**：历史写、任务字典加锁；输出文件名统一 `<原stem>_<id>.<ext>`，sanitize 掉非法字符。
@@ -373,7 +384,7 @@ py launcher.py --port 5099 --no-window --no-tray
 
 ## 10. 依赖
 
-- `requirements.txt`（源码模式核心）：flask、pypdf、pdfplumber、Pillow、pytesseract、markdown、openpyxl、qrcode[pil]。**不含 Whisper**（避免 torch 体积与启动开销）。
+- `requirements.txt`（源码模式核心）：flask、pypdf、pdfplumber、pypdfium2、Pillow、markdown、openpyxl、qrcode[pil]。OCR 通过 Tesseract 可执行文件完成。Whisper 使用单独的依赖清单。
 - `requirements-whisper.txt`（可选语音识别）：openai-whisper（需要 ffmpeg）。
 - `requirements-desktop.txt`（桌面/打包）：waitress、pystray、Pillow。
 - 打包版另需 Python 运行时（python-build-standalone）与引擎二进制（ffmpeg/ffprobe、pandoc、tesseract+tessdata），见 `docs/DISTRIBUTION.md`。

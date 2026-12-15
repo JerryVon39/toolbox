@@ -2,9 +2,9 @@ name: Windows regression
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -50,3 +50,21 @@ jobs:
         run: python tests/test_api.py
       - name: Run UI regression
         run: python tests/ui_check.py
+      - name: Stage and test the native desktop application
+        shell: pwsh
+        run: |
+          $runtime = python -c "from pathlib import Path; import sys; print(Path(sys.executable).parent)"
+          $output = Join-Path $env:RUNNER_TEMP 'toolbox-desktop'
+          ./scripts/build-portable.ps1 -RuntimePython $runtime -SkipDeps -SkipEngines -SkipZip -OutDir $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stages = @(Get-ChildItem -LiteralPath $output -Directory -Filter 'Toolbox-Portable-*-x64')
+          if ($stages.Count -ne 1) { throw 'Expected a single Toolbox desktop staging directory.' }
+          $stage = $stages[0]
+          $exe = Join-Path $stage.FullName 'Toolbox.exe'
+          $probe = Start-Process -FilePath $exe -ArgumentList '--runtime-check' -WindowStyle Hidden -Wait -PassThru
+          if ($probe.ExitCode -ne 0) {
+            $setup = Join-Path $stage.FullName 'prerequisites/MicrosoftEdgeWebview2Setup.exe'
+            $install = Start-Process -FilePath $setup -ArgumentList '/silent','/install' -WindowStyle Hidden -Wait -PassThru
+            if ($install.ExitCode -ne 0) { exit $install.ExitCode }
+          }
+          python tests/desktop_check.py $stage.FullName --startup-only --upload-mib 8

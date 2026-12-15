@@ -41,7 +41,7 @@ if defined MISSING (
 :: ---- Python packages ----------------------------------------------
 echo.
 echo [ .. ] Checking Python packages ...
-%PY% -c "import flask, PIL, pypdf, pdfplumber, pytesseract, markdown, qrcode" >nul 2>&1
+%PY% -c "import flask, PIL, pypdf, pdfplumber, markdown, qrcode" >nul 2>&1
 if errorlevel 1 (
     echo [WARN] Missing packages. Installing from requirements.txt ...
     %PY% -m pip install -r requirements.txt

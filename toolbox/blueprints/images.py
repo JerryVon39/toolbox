@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import math
 import re
 import time
 import unicodedata
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
@@ -93,8 +95,12 @@ def _oriented_page(image):
     from PIL import ImageOps
 
     image.load()  # The TIFF decoder may already have applied the orientation.
-    if image.getexif().get(274, 1) in (2, 3, 4, 5, 6, 7, 8):
+    orientation = image.getexif().get(274, 1)
+    if orientation in (2, 3, 4, 5, 6, 7, 8):
         with ImageOps.exif_transpose(image) as oriented:
+            dpi = _image_dpi(image)
+            if dpi and orientation in (5, 6, 7, 8):
+                oriented.info["dpi"] = dpi[::-1]
             yield oriented
     else:
         yield image
@@ -108,60 +114,132 @@ def _scaled_size(image, percent):
     return tuple(max(1, round(side * percent / 100.0)) for side in image.size)
 
 
+def _image_dpi(image):
+    value = image.info.get("dpi")
+    try:
+        x, y = map(float, value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return (x, y) if all(math.isfinite(n) and 1 <= n <= 65535 for n in (x, y)) else None
+
+
+_DPI_FORMATS = {"JPEG", "PNG", "TIFF", "BMP"}
+_ICC_FORMATS = {"JPEG", "PNG", "TIFF", "WEBP"}
+
+
+def _color_profile(image, mode):
+    from PIL import ImageCms
+
+    raw = image.info.get("icc_profile")
+    if not raw:
+        return None
+    try:
+        profile = ImageCms.ImageCmsProfile(io.BytesIO(raw))
+    except (ImageCms.PyCMSError, OSError, ValueError, TypeError):
+        return None
+    match = {"CMYK": "CMYK", "LAB": "Lab", "L": "GRAY"}
+    return profile if profile.profile.xcolor_space.strip() == match.get(mode, "RGB") else None
+
+
+def _image_metadata(image, target):
+    metadata = {}
+    dpi = _image_dpi(image)
+    if dpi and target in _DPI_FORMATS:
+        metadata["dpi"] = dpi
+    if target in _ICC_FORMATS:
+        mode = "L" if image.mode in ("1", "L", "LA", "I", "I;16", "I;16B", "I;16L") else image.mode
+        profile = _color_profile(image, mode)
+        # Pillow otherwise may copy an incompatible ICC from image.info.
+        metadata["icc_profile"] = profile.tobytes() if profile else None
+    return metadata
+
+
+def _to_srgb(image):
+    """Return an RGB/RGBA copy, converting tagged colours and retaining alpha."""
+    from PIL import ImageCms
+
+    alpha = image.has_transparency_data
+    source_mode = image.mode if image.mode in ("CMYK", "LAB") else (
+        "L" if image.mode in ("1", "L", "LA") else "RGB"
+    )
+    profile = _color_profile(image, source_mode)
+    if profile:
+        srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+        with image.convert(source_mode) as source:
+            try:
+                rgb = ImageCms.profileToProfile(source, profile, srgb, outputMode="RGB")
+            except (ImageCms.PyCMSError, OSError, ValueError):
+                rgb = None
+        if rgb is not None:
+            if alpha:
+                with image.convert("RGBA") as rgba, rgba.getchannel("A") as mask:
+                    rgb.putalpha(mask)
+            rgb.info.clear()
+            rgb.info["icc_profile"] = srgb.tobytes()
+            if dpi := _image_dpi(image):
+                rgb.info["dpi"] = dpi
+            return rgb
+    rgb = image.convert("RGBA" if alpha else "RGB")
+    rgb.info.pop("icc_profile", None)
+    return rgb
+
+
 def _save_tiff_pages(Image, image, out_path, percent=None):
+    from PIL.TiffImagePlugin import AppendingTiffWriter
+
     count = ensure_image_count(_tiff_page_count(image), "TIFF 页面")
     resampling = getattr(Image, "Resampling", Image)
-    pages = []
     input_pixels = output_pixels = 0
     limit = config.IMAGE_PDF_PIXEL_LIMIT
     try:
-        for index in range(count):
-            image.seek(index)
-            input_pixels += _page_pixels(image, input_pixels, limit)
-            with _oriented_page(image) as page:
-                width, height = page.size if percent is None else _scaled_size(page, percent)
-                pixels = width * height
-                _ensure_pixels(pixels, config.IMAGE_PIXEL_LIMIT, "缩放结果")
-                _ensure_pixels(output_pixels + pixels, limit, "TIFF 所有页面")
-                output_pixels += pixels
-                pages.append(page.copy() if percent is None else page.resize((width, height), resampling.LANCZOS))
-        pages[0].save(str(out_path), format="TIFF", save_all=True, append_images=pages[1:])
+        with AppendingTiffWriter(str(out_path), new=True) as destination:
+            for index in range(count):
+                image.seek(index)
+                input_pixels += _page_pixels(image, input_pixels, limit)
+                with _oriented_page(image) as page:
+                    width, height = page.size if percent is None else _scaled_size(page, percent)
+                    pixels = width * height
+                    _ensure_pixels(pixels, config.IMAGE_PIXEL_LIMIT, "缩放结果")
+                    _ensure_pixels(output_pixels + pixels, limit, "TIFF 所有页面")
+                    output_pixels += pixels
+                    with (page.copy() if percent is None else page.resize((width, height), resampling.LANCZOS)) as rendered:
+                        rendered.save(destination, format="TIFF", **_image_metadata(rendered, "TIFF"))
+                destination.newFrame()
     except (OSError, ValueError, EOFError) as exc:
         raise ToolError("无法读取或保存完整的 TIFF 页面，请检查原文件。", "invalid_tiff_pages", 400) from exc
-    finally:
-        for page in pages:
-            page.close()
 
 
 def _flatten_to_rgb(Image, image):
     """透明图片转 RGB（白底），供 JPEG/PDF 使用。"""
-    if image.mode in ("RGBA", "LA") or (
-        image.mode == "P" and "transparency" in image.info
-    ):
-        rgba = image.convert("RGBA")
-        background = Image.new("RGB", rgba.size, (255, 255, 255))
-        background.paste(rgba, mask=rgba.split()[-1])
-        return background
+    if image.has_transparency_data:
+        with image.convert("RGBA") as rgba, rgba.getchannel("A") as mask:
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=mask)
+            return background
     return image.convert("RGB")
 
 
 def _save_image(Image, image, out_path, target_fmt: str, quality: int | None = None) -> None:
     """按目标格式保存（含透明通道填白底、GIF 调色板等兼容处理）。"""
     try:
-        if target_fmt == "JPEG":
-            image = _flatten_to_rgb(Image, image)
-        elif target_fmt == "GIF":
-            if image.mode not in ("P", "L"):
-                image = image.convert("P", palette=Image.ADAPTIVE)
-        elif target_fmt == "BMP":
-            if image.mode == "RGBA":
-                image = image.convert("RGB")
-        kwargs: dict = {}
-        if target_fmt in ("JPEG", "WEBP") and quality is not None:
-            kwargs["quality"] = int(quality)
-        if target_fmt == "JPEG":
-            kwargs["optimize"] = True
-        image.save(str(out_path), format=target_fmt, **kwargs)
+        with ExitStack() as stack:
+            if (
+                target_fmt in ("BMP", "GIF") and image.info.get("icc_profile")
+                or target_fmt in ("JPEG", "WEBP") and image.mode not in ("RGB", "RGBA", "P")
+                or target_fmt == "PNG" and image.mode in ("CMYK", "LAB", "HSV", "YCbCr")
+            ):
+                image = stack.enter_context(_to_srgb(image))
+            kwargs = _image_metadata(image, target_fmt)
+            if target_fmt == "JPEG":
+                image = stack.enter_context(_flatten_to_rgb(Image, image))
+                kwargs["optimize"] = True
+            elif target_fmt == "GIF" and image.mode not in ("P", "L"):
+                image = stack.enter_context(image.convert("P", palette=Image.ADAPTIVE))
+            elif target_fmt == "BMP" and image.mode == "RGBA":
+                image = stack.enter_context(image.convert("RGB"))
+            if target_fmt in ("JPEG", "WEBP") and quality is not None:
+                kwargs["quality"] = int(quality)
+            image.save(str(out_path), format=target_fmt, **kwargs)
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -194,13 +272,23 @@ def _save_animation(Image, image, out_path, target_fmt, *, size=None, quality=No
             400,
         )
     resampling = getattr(Image, "Resampling", Image)
+    metadata = _image_metadata(image, target_fmt)
+    normalize_colors = bool(image.info.get("icc_profile")) and (
+        target_fmt == "GIF" or _color_profile(image, "RGB") is None
+    )
     frames = []
     durations = []
     try:
         for index in range(image.n_frames):
             image.seek(index)
             # Decode the displayed canvas, including any partial updates.
-            frame = image.convert("RGBA")
+            if normalize_colors:
+                with _to_srgb(image) as managed:
+                    if index == 0 and target_fmt in _ICC_FORMATS:
+                        metadata["icc_profile"] = managed.info.get("icc_profile")
+                    frame = managed.convert("RGBA")
+            else:
+                frame = image.convert("RGBA")
             if not default_image or index != 0:
                 durations.append(image.info.get("duration", 0))
             if size is not None:
@@ -210,7 +298,7 @@ def _save_animation(Image, image, out_path, target_fmt, *, size=None, quality=No
             frame.info.clear()
             frames.append(frame)
 
-        options = {"save_all": True, "append_images": frames[1:], "duration": durations}
+        options = {**metadata, "save_all": True, "append_images": frames[1:], "duration": durations}
         if target_fmt == "GIF":
             options.update(disposal=2, optimize=False)
             if image.format == "GIF" and repeat is not None:
@@ -450,6 +538,39 @@ def image_batch_archive():
 # ── 图片转 PDF ─────────────────────────────────────────────
 
 
+_PAPERS = {"a4": (210 * 72 / 25.4, 297 * 72 / 25.4), "letter": (612, 792)}
+_PAPER_LABELS = {"pixels": "按像素（150 DPI）", "source": "按原图 DPI", "a4": "A4", "letter": "Letter"}
+_DEFAULT_DPI = (150, 150)
+
+
+def _write_image_pdf(images, resolutions, paper, path):
+    if paper == "pixels":
+        images[0].save(str(path), "PDF", save_all=True, append_images=images[1:], resolution=150.0)
+        return
+
+    from pypdf import PdfReader, PdfWriter, Transformation
+    from pypdf.generic import RectangleObject
+
+    writer = PdfWriter()
+    for image, dpi in zip(images, resolutions):
+        with io.BytesIO() as page_pdf:
+            image.save(page_pdf, format="PDF", dpi=dpi)
+            with PdfReader(page_pdf) as reader:
+                page = writer.add_page(reader.pages[0])
+        if paper in _PAPERS:
+            width, height = _PAPERS[paper]
+            image_width, image_height = float(page.mediabox.width), float(page.mediabox.height)
+            # Scale proportionally within a quarter-inch border.
+            scale = min((width - 36) / image_width, (height - 36) / image_height)
+            page.add_transformation(
+                Transformation().scale(scale).translate(
+                    (width - scale * image_width) / 2, (height - scale * image_height) / 2
+                )
+            )
+            page.mediabox = RectangleObject((0, 0, width, height))
+    writer.write(str(path))
+
+
 @bp.post("/api/image/to-pdf")
 @tool_route
 def image_to_pdf():
@@ -464,9 +585,14 @@ def image_to_pdf():
             400,
         )
     ensure_image_count(len(storages))
+    paper = request.form.get("paper", "pixels")
+    if paper not in _PAPER_LABELS:
+        raise ToolError("请选择按像素、按原图 DPI、A4 或 Letter。", "invalid_paper", 400)
 
     upload_paths = []
     images = []
+    resolutions = []
+    missing_dpi = 0
     total_pixels = 0
     out_path = None
     try:
@@ -482,7 +608,12 @@ def image_to_pdf():
                     image.seek(index)
                     total_pixels += _page_pixels(image, total_pixels, config.IMAGE_PDF_PIXEL_LIMIT)
                     with _oriented_page(image) as oriented:
-                        images.append(_flatten_to_rgb(Image, oriented))
+                        dpi = _image_dpi(oriented)
+                        resolutions.append(dpi or _DEFAULT_DPI)
+                        if not dpi:
+                            missing_dpi += 1
+                        with _to_srgb(oriented) as managed:
+                            images.append(_flatten_to_rgb(Image, managed))
 
         if len(storages) == 1:
             stem = safe_stem(storages[0].filename, "images")
@@ -490,13 +621,7 @@ def image_to_pdf():
             stem = "images"
         out_name = f"{stem}_pdf_{make_id()}.pdf"
         out_path = storage.pending_output_path("documents", out_name)
-        images[0].save(
-            str(out_path),
-            "PDF",
-            save_all=True,
-            append_images=images[1:],
-            resolution=150.0,
-        )
+        _write_image_pdf(images, resolutions, paper, out_path)
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
             raise ToolError("图片转 PDF 没有生成有效输出，请重试。", "output_missing", 500)
@@ -504,13 +629,16 @@ def image_to_pdf():
         entry = storage.publish_output("documents", out_path)
         meta = [
             {"label": "张数", "value": str(len(images))},
+            {"label": "纸张", "value": _PAPER_LABELS[paper]},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
         ]
+        warnings = [f"{missing_dpi} 页没有有效 DPI，已按 150 DPI 生成。"] if paper == "source" and missing_dpi else []
         data = storage.result_data(
             "file",
             files=[entry],
             meta=meta,
             preview=storage.preview_for_file(entry),
+            extra={"warnings": warnings} if warnings else None,
         )
         storage.record_tool_history(
             data,

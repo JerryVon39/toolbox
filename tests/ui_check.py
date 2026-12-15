@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Toolbox 2.1 UI 巡检（Playwright chromium headless）。
+"""Toolbox UI 巡检（Playwright chromium headless）。
 
 覆盖：
   * 首页渲染（23 工具卡 / 5 分组 / 引擎状态条 / 主题令牌）
@@ -1608,6 +1608,12 @@ def check_pdf_pages(ui: UI):
     expect(cards.nth(1)).to_contain_text("90°")
     page.get_by_role("button", name="原第 1 页 移除").click()
     expect(cards).to_have_count(2)
+    page.evaluate("location.hash = '#/tool/pdf-compress'")
+    page.wait_for_selector('.tool-view[data-tool="pdf-compress"]')
+    page.evaluate("location.hash = '#/tool/pdf-pages'")
+    expect(cards).to_have_count(2)
+    expect(cards.first).to_have_attribute("data-pdf-page", "3")
+    expect(cards.first).to_contain_text("90°")
     with page.expect_response(lambda response: response.url.endswith("/api/pdf/pages")) as saved:
         page.get_by_role("button", name="另存 PDF").click()
     assert saved.value.ok, saved.value.text()
@@ -1615,6 +1621,9 @@ def check_pdf_pages(ui: UI):
     page.get_by_role("button", name="恢复原始页面").click()
     expect(cards).to_have_count(3)
     expect(cards.nth(2)).not_to_contain_text("90°")
+    page.get_by_role("button", name="放弃草稿").click()
+    expect(page.locator(".pdf-pages")).to_be_hidden()
+    expect(page.locator("[data-run]")).to_be_disabled()
 
 
 def check_conversion_resume(ui: UI):
@@ -1661,6 +1670,93 @@ def check_conversion_resume(ui: UI):
         page.evaluate("sessionStorage.removeItem('toolbox.conversion-task')")
         page.unroute(route_path, start)
         page.unroute(task_path, poll)
+
+
+def check_transcription_resume(ui: UI):
+    page = ui.page
+    start_path = "**/api/transcribe"
+    status_path = start_path + "/qa-transcription"
+    model_path = "**/api/models"
+    state = {"submitted": 0, "done": False}
+
+    def respond(route, data):
+        route.fulfill(content_type="application/json", body=json.dumps({"ok": True, "data": data}))
+
+    def start(route):
+        state["submitted"] += 1
+        respond(route, {"task_id": "qa-transcription"})
+
+    def status(route):
+        if state["done"]:
+            respond(route, {"status": "done", "result": {"kind": "transcript", "empty": True, "files": []}})
+        else:
+            respond(route, {"status": "processing", "stage": "transcribing", "progress": 0.4})
+
+    page.route(start_path, start)
+    page.route(status_path, status)
+    page.route(model_path, lambda route: respond(route, {
+        "package_available": True, "current": "base", "models": [{"name": "base", "cached": True}],
+    }))
+    try:
+        ui.goto("/#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
+        page.locator("[data-run]").click()
+        expect(page.locator("[data-status]")).to_contain_text("40%")
+        page.evaluate("location.hash = '#/tool/qrcode'")
+        page.wait_for_selector('.tool-view[data-tool="qrcode"]')
+        page.evaluate("location.hash = '#/tool/transcribe'")
+        expect(page.locator("[data-status]")).to_contain_text("40%")
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("[data-status]")).to_contain_text("40%")
+        state["done"] = True
+        expect(page.locator("[data-status]")).to_contain_text("已完成")
+        assert state["submitted"] == 1
+        assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
+    finally:
+        page.evaluate("sessionStorage.removeItem('toolbox.task.transcribe')")
+        page.unroute(start_path)
+        page.unroute(status_path)
+        page.unroute(model_path)
+
+
+def check_transcription_cancel_and_replace(ui: UI):
+    page = ui.page
+    submitted = []
+    start_path = "**/api/transcribe"
+    status_path = start_path + "/replace-*"
+
+    def start(route):
+        submitted.append(route.request.post_data_buffer)
+        route.fulfill(json={"ok": True, "data": {"task_id": f"replace-{len(submitted)}"}})
+
+    def status(route):
+        number = int(route.request.url.rsplit("-", 1)[-1])
+        route.fulfill(json={"ok": True, "data": {
+            "status": "processing", "stage": "transcribing", "progress": number / 10,
+        }})
+
+    page.route(start_path, start)
+    page.route(status_path, status)
+    page.route("**/api/models", lambda route: route.fulfill(json={"ok": True, "data": {
+        "package_available": True, "current": "base", "models": [{"name": "base", "cached": True}],
+    }}))
+    try:
+        ui.goto("/#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
+        for number, name in enumerate(("first.wav", "second.wav"), 1):
+            page.locator("#primary-file-input").set_input_files({
+                "name": name, "mimeType": "audio/wav", "buffer": H.fixture("sample.wav").read_bytes(),
+            })
+            page.locator("[data-run]").click()
+            expect(page.locator("[data-status]")).to_contain_text(f"{number * 10}%")
+            assert len(submitted) == number and name.encode() in submitted[-1]
+            page.locator("[data-cancel]").click()
+            expect(page.locator("[data-status]")).to_contain_text("已取消等待")
+            assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
+    finally:
+        page.evaluate("sessionStorage.removeItem('toolbox.task.transcribe')")
+        page.unroute(start_path)
+        page.unroute(status_path)
+        page.unroute("**/api/models")
 
 
 def check_global_progress_reset(ui: UI):
@@ -1866,7 +1962,7 @@ def resolve_base(args) -> tuple[str, bool]:
 
 def main(argv=None) -> int:
     H.setup_stdout()
-    parser = argparse.ArgumentParser(description="Toolbox 2.1 UI 巡检（Playwright）")
+    parser = argparse.ArgumentParser(description=f"Toolbox {H.VERSION} UI 巡检（Playwright）")
     parser.add_argument("--port", type=int, default=H.DEFAULT_PORT, help="自动启动服务端口（默认 5099）")
     parser.add_argument("--base", default=None, help="复用已运行服务 URL（也可 TEST_BASE）")
     parser.add_argument("--no-start-server", action="store_true", help="只连已有服务")
@@ -1917,7 +2013,7 @@ def main(argv=None) -> int:
             return 2
         print("复用已有服务：%s" % base)
 
-    reporter = H.Reporter("Toolbox 2.1 UI 巡检")
+    reporter = H.Reporter(f"Toolbox {H.VERSION} UI 巡检")
     print("被测服务：%s" % base)
     print("截图目录：%s" % H.SCREENSHOTS)
     start_time = time.time()
@@ -2119,6 +2215,8 @@ def main(argv=None) -> int:
             reporter.check("全局进度条回归 console 无 error", lambda: ui.check_no_console("全局进度条回归", index))
             index = ui.step("conversion-resume")
             reporter.check("后台转码切换恢复、刷新恢复与取消", lambda: check_conversion_resume(ui))
+            reporter.check("语音识别切换和刷新恢复同一任务", lambda: check_transcription_resume(ui))
+            reporter.check("语音识别取消等待后更换文件", lambda: check_transcription_cancel_and_replace(ui))
             reporter.check("PDF 页面缩略图、键盘重排、旋转删页与另存", lambda: check_pdf_pages(ui))
             reporter.check("后台转码 console 无 error", lambda: ui.check_no_console("后台转码", index))
             index = ui.step("r2-number")

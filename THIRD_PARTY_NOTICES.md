@@ -13,7 +13,7 @@
 | pdfplumber | PDF 文本提取 | [MIT](https://github.com/jsvine/pdfplumber/blob/stable/LICENSE.txt) |
 | pypdfium2 / PDFium | PDF 页面缩略图 | [pypdfium2 许可和 PDFium 第三方声明](https://github.com/pypdfium2-team/pypdfium2/tree/main/licenses) |
 | Pillow | 图片及动图处理 | [MIT-CMU](https://pillow.readthedocs.io/en/stable/about.html#license) |
-| pytesseract | 调用 Tesseract OCR | [Apache-2.0](https://github.com/madmaze/pytesseract/blob/master/LICENSE) |
+| pytesseract | 旧版依赖，复用旧运行时时可能随包保留。当前 OCR 直接调用 Tesseract | [Apache-2.0](https://github.com/madmaze/pytesseract/blob/master/LICENSE) |
 | Python-Markdown | Markdown 预览 | [BSD-3-Clause](https://github.com/Python-Markdown/markdown/blob/master/LICENSE.md) |
 | openpyxl | 项目运行依赖清单中的电子表格库 | [MIT](https://openpyxl.readthedocs.io/en/stable/) |
 | qrcode | 生成二维码 | [BSD-3-Clause](https://github.com/lincolnloop/python-qrcode/blob/main/LICENSE) |

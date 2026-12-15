@@ -2,6 +2,10 @@
 
 Toolbox 是一个面向 Windows 的本地多媒体和文档工作台，提供 24 项工具。双击 Toolbox.exe 打开独立的 WebView2 窗口，应用通过 Windows 命名管道调用本地处理功能，无需监听 TCP 端口。源码也可以在浏览器中运行。
 
+**当前源码版本 2.3.2** · [更新记录](CHANGELOG.md) · [工具说明](docs/TOOLS.md) · [Windows 构建指南](docs/DISTRIBUTION.md)
+
+仓库提供源码和构建脚本。标准构建会打包构建机上可用的媒体、文档和 OCR 引擎。使用语音识别时，请安装可选依赖或[构建带 Whisper 的便携版](docs/DISTRIBUTION.md#2-构建便携版开发者)。
+
 ![Toolbox 首页](docs/assets/home-light.png)
 
 ## 功能
@@ -16,9 +20,9 @@ Toolbox 是一个面向 Windows 的本地多媒体和文档工作台，提供 24
 
 转写或转换得到的字幕可以直接用于烧录。烧录支持 SRT、ASS、SSA 和时间偏移，字幕转换支持 SRT 转 ASS。视频转码和字幕烧录均保留多条音轨。图片缩放支持 GIF、APNG 和动图 WebP。可用格式、参数和输出位置见[工具说明](docs/TOOLS.md)。
 
-音视频格式转换在后台运行，显示实际进度并支持取消。切换工具后返回格式转换页即可继续查看任务。
+音视频格式转换、视频转 GIF 和字幕烧录支持后台处理与取消。切换工具后返回原页面即可继续查看进度。
 
-PDF 页面管理支持缩略图预览、重排、旋转和删页。CSV 转换可选择分隔符和单元格格式，导出时可选 Excel 适用的 UTF-8 BOM。
+PDF 页面管理支持缩略图预览、重排、旋转和删页，切换工具时保留草稿。提取文本时，可对没有文字层的页面启用 OCR。CSV 转换可选择分隔符和单元格格式，导出时可选 Excel 适用的 UTF-8 BOM。
 
 图片格式转换和缩放支持最多 20 张依次处理。切换工具时保留当前标签页的队列和失败原因，可用键盘或触屏排序，并将成功结果一键下载为 ZIP。
 
@@ -50,7 +54,7 @@ py -m venv .venv
 - 源码模式把结果放在仓库的 `output/`。本地构建的 Windows 安装版和便携版默认使用 `%LOCALAPPDATA%\Toolbox`。可通过 `TOOLBOX_DATA_DIR` 指定数据目录。
 - 右上角的历史记录可找回已处理的文件，侧栏存储管理可以查看占用和清理输出。
 - `Ctrl+K` 搜索工具，`Ctrl+Enter` 提交当前任务，`Esc` 关闭浮层。
-- 「取消转换」可停止后台转码。其他工具的「取消等待」让界面恢复操作，已经开始的任务可能继续运行，成品可在历史记录中找回。
+- 「取消转换」可停止后台转码。语音识别的「取消等待」会解除当前任务与页面的关联，重新运行会提交新任务。其他工具的「取消等待」让界面恢复操作，已经开始的任务可能继续运行，成品可在历史记录中找回。
 
 [深色界面](docs/assets/home-dark.png) · [窄窗口界面](docs/assets/home-mobile.png) · [语音识别结果](docs/assets/transcribe-result.png)
 
@@ -77,10 +81,12 @@ py -m venv .venv
 构建便携目录后，可用真实 WebView2 验证端口、文件传输和媒体预览。
 
 ```powershell
-.\.venv\Scripts\python.exe tests/desktop_check.py dist/Toolbox-Portable-2.3.0-x64
+.\.venv\Scripts\python.exe tests/desktop_check.py dist/Toolbox-Portable-2.3.2-x64
 ```
 
-GitHub Actions 在 Windows 上运行单元、API 和 Playwright 界面回归。需要可选引擎的用例按测试环境判断是否执行。
+测试含 Whisper 和 base 模型的便携版时，可在命令末尾加上 `--speech-sample .\spoken.wav`，用一段清晰的人声录音验证转写、SRT 生成和字幕烧录。
+
+[Windows 回归工作流](.github/workflows/regression.yml)运行单元、API、Playwright 界面测试和桌面启动检查。完整验证范围和跳过项见[测试报告](tests/REPORT.md)。需要可选引擎的用例按测试环境判断是否执行。
 
 [API](docs/API.md) · [界面设计](docs/DESIGN.md) · [本地构建和 Windows 打包](docs/DISTRIBUTION.md) · [第三方依赖与许可](THIRD_PARTY_NOTICES.md)
 

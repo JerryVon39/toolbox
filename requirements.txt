@@ -4,7 +4,6 @@ pypdf
 pdfplumber
 pypdfium2
 Pillow
-pytesseract
 markdown
 openpyxl
 qrcode[pil]

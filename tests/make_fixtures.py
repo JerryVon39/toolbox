@@ -27,7 +27,7 @@ import wave
 import zipfile
 from pathlib import Path
 
-from _harness import qa_whisper_cache_dir
+from _harness import background_run, qa_whisper_cache_dir
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +46,7 @@ def log(msg: str, quiet: bool = False):
 
 def run_cmd(cmd: list, cwd=None, timeout=120) -> tuple[int, str]:
     try:
-        proc = subprocess.run(
+        proc = background_run(
             cmd,
             cwd=str(cwd) if cwd else None,
             capture_output=True,

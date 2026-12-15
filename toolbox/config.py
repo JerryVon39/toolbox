@@ -1,4 +1,4 @@
-"""工具箱 2.1 全局配置：路径、限制、格式与版本常量。"""
+"""工具箱全局配置：路径、限制、格式与版本常量。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "2.3.0"
+VERSION = "2.3.2"
 APP_NAME = "多媒体工具箱"
 
 # ── 运行形态 ───────────────────────────────────────────────
@@ -61,6 +61,8 @@ MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 500 MB
 HISTORY_LIMIT = 100
 HISTORY_VERSION = 1
 TEXT_FILE_LIMIT = 32 * 1024 * 1024  # 文本 / JSON / CSV 类工具单文件上限（32 MB）
+CSV_CELL_LIMIT = 5_000_000  # 按表头展开后的数据单元格数，含缺失字段
+TABLE_JSON_OUTPUT_LIMIT = 128 * 1024 * 1024  # CSV 转 JSON 时每行都会重复列名
 PDF_PAGE_LIMIT = 500  # 单次 PDF 操作页数上限（防止大文件内存爆炸）
 IMAGE_PIXEL_LIMIT = 64_000_000  # 单张解码或缩放输出像素
 IMAGE_PDF_PIXEL_LIMIT = 96_000_000  # 单次图片转 PDF 的累计解码像素

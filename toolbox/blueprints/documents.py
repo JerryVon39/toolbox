@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import shutil
-import subprocess
 import threading
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
 
 from flask import Blueprint, request
 
@@ -24,7 +27,7 @@ from ..helpers import (
 )
 from ..subprocess_utils import ensure_success, run
 from ..textio import ensure_image_count, sanitize_html
-from .images import _open_image, _oriented_page, _page_pixels, _tiff_page_count
+from .images import _flatten_to_rgb, _open_image, _oriented_page, _page_pixels, _tiff_page_count
 
 bp = Blueprint("documents", __name__)
 
@@ -34,6 +37,9 @@ bp = Blueprint("documents", __name__)
 _FORMATS_TTL = 300.0
 _formats_lock = threading.Lock()
 _formats_cache: dict = {"ts": 0.0, "data": None}
+_BUNDLE_READERS = {"docx", "odt", "epub"}
+_BUNDLE_WRITERS = {"md", "rst", "latex"}
+_MAX_DOCUMENT_MEMBERS = 10_000
 
 
 def _pandoc_list(flag: str, fallback: list[str]) -> list[str]:
@@ -41,15 +47,10 @@ def _pandoc_list(flag: str, fallback: list[str]) -> list[str]:
     if not exe:
         return fallback
     try:
-        result = subprocess.run(
-            [exe, flag],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        result = run([exe, flag], timeout=15)
+    except ToolError:
+        return fallback
+    if result.returncode != 0:
         return fallback
     formats = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     return formats or fallback
@@ -121,6 +122,59 @@ def _sanitize_html_output(path, *, docx: bool = False) -> None:
             pass
 
 
+def _check_document_package(path: Path) -> None:
+    try:
+        with ZipFile(path) as archive:
+            members = archive.infolist()
+            if (len(members) > _MAX_DOCUMENT_MEMBERS
+                    or sum(member.file_size for member in members) > config.MAX_CONTENT_LENGTH):
+                raise ToolError("文档内嵌资源过多，请分批导出。", "doc_resources_too_large", 413)
+    except BadZipFile as exc:
+        raise ToolError("无法读取该文档的内嵌资源，请检查源文件。", "invalid_doc", 400) from exc
+
+
+def _resource_warnings(log_path: Path) -> list[str]:
+    try:
+        entries = json.loads(log_path.read_bytes())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    missing = list(dict.fromkeys(
+        entry["path"] for entry in entries
+        if isinstance(entry, dict) and entry.get("type") == "CouldNotFetchResource"
+        and isinstance(entry.get("path"), str)
+    ))
+    if not missing:
+        return []
+    warnings = [f"缺少图片或文档资源：{reference[:200]}。请嵌入该资源后重试。" for reference in missing[:10]]
+    if len(missing) > 10:
+        warnings.append(f"另有 {len(missing) - 10} 项资源未能读取。")
+    return warnings
+
+
+def _bundle_with_resources(work: Path, document: Path, bundle: Path) -> bool:
+    assets = work / "assets"
+    if assets.is_symlink():
+        raise ToolError("文档中的资源路径无效。", "invalid_doc_resource", 422)
+    if not assets.exists():
+        return False
+    asset_root = assets.resolve()
+    files = []
+    for item in assets.rglob("*"):
+        if item.is_symlink() or not item.resolve().is_relative_to(asset_root):
+            raise ToolError("文档中的资源路径无效。", "invalid_doc_resource", 422)
+        if item.is_file():
+            files.append(item)
+    if not files:
+        return False
+    with ZipFile(bundle, mode="w") as output:
+        output.write(document, document.name)
+        for item in sorted(files):
+            output.write(item, item.relative_to(work).as_posix())
+    return True
+
+
 @bp.get("/api/doc/formats")
 @tool_route
 def doc_formats():
@@ -155,6 +209,7 @@ def doc_convert():
     spec = config.DOC_OUTPUT_FORMATS[target]
     out_name = f"{safe_stem(upload.filename)}_doc_{make_id()}.{spec['ext']}"
     out_path = storage.pending_output_path("documents", out_name)
+    bundle = None
     try:
         started = time.perf_counter()
         # 审计 H2：0 字节文档会让 pandoc 返回晦涩的 process_failed 500，这里明确 400
@@ -168,32 +223,45 @@ def doc_convert():
                 "invalid_doc",
                 400,
             )
-        cmd = ["pandoc", str(upload_path), "-o", str(out_path), "-t", spec["writer"]]
         src_format = config.DOC_INPUT_FORMATS.get(src_ext)
-        if src_format:
-            cmd += ["-f", src_format]
-        if target == "html":
-            cmd.append("--standalone")
-            if src_format == "docx":
-                # Embedded Word images are in Pandoc's media bag. Sandbox external resources.
-                cmd.extend(["--sandbox", "--embed-resources"])
-        result = run(cmd, timeout=config.TIMEOUT_PANDOC)
-        ensure_success(result, "文档转换")
+        with_assets = src_format in _BUNDLE_READERS and target in _BUNDLE_WRITERS
+        if with_assets:
+            _check_document_package(upload_path)
+        with TemporaryDirectory(prefix="doc-", dir=upload_path.parent) as work_path:
+            work = Path(work_path)
+            log_path = work / "pandoc.json"
+            cmd = ["pandoc", str(upload_path.resolve()), "-o", str(out_path.resolve()),
+                   "-t", spec["writer"], "--sandbox", "--log", str(log_path.resolve())]
+            if src_format:
+                cmd += ["-f", src_format]
+            if target == "html":
+                cmd.append("--standalone")
+                if src_format == "docx":
+                    cmd.append("--embed-resources")
+            if with_assets:
+                cmd.append("--extract-media=assets")
+            result = run(cmd, timeout=config.TIMEOUT_PANDOC, cwd=work_path)
+            ensure_success(result, "文档转换")
+            warnings = _resource_warnings(log_path)
 
-        if target == "html":
-            _sanitize_html_output(out_path, docx=src_format == "docx")
+            if target == "html":
+                _sanitize_html_output(out_path, docx=src_format == "docx")
 
-        if not out_path.is_file() or out_path.stat().st_size == 0:
-            raise ToolError(
-                "文档转换没有生成有效输出。请确认源文档内容非空后重试。",
-                "output_missing",
-                500,
-            )
+            if not out_path.is_file() or out_path.stat().st_size == 0:
+                raise ToolError(
+                    "文档转换没有生成有效输出。请确认源文档内容非空后重试。",
+                    "output_missing",
+                    500,
+                )
+            if with_assets:
+                bundle = storage.pending_output_path("documents", f"{out_path.stem}.zip")
+                if not _bundle_with_resources(work, out_path, bundle):
+                    bundle = None
 
         elapsed = round(time.perf_counter() - started, 1)
-        entry = storage.publish_output("documents", out_path)
+        entry = storage.publish_output("documents", bundle or out_path)
         meta = [
-            {"label": "格式", "value": target.upper()},
+            {"label": "格式", "value": f"{target.upper()}（含资源 ZIP）" if bundle else target.upper()},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
             {"label": "耗时", "value": f"{elapsed}s"},
         ]
@@ -202,17 +270,17 @@ def doc_convert():
             files=[entry],
             meta=meta,
             preview=storage.preview_for_file(entry),
+            extra={"warnings": warnings} if warnings else None,
         )
         storage.record_tool_history(
-            data, title_for(upload.filename, [out_name]), "doc-convert", "文档转换"
+            data, title_for(upload.filename, [entry["name"]]), "doc-convert", "文档转换"
         )
-        return ok(data, "文档转换完成")
-    except Exception:
-        # 失败时清掉可能写了一半的输出文件（审计 D1）
-        storage.cleanup_paths(out_path)
-        raise
+        message = "文档转换完成，已打包配套图片" if bundle else "文档转换完成"
+        if warnings:
+            message = "文档已转换，部分资源未能读取"
+        return ok(data, message)
     finally:
-        storage.remove_quietly(upload_path)
+        storage.remove_quietly(upload_path, out_path, bundle)
 
 
 # ── OCR ────────────────────────────────────────────────────
@@ -243,6 +311,32 @@ def _validate_ocr_language(raw: str) -> str:
     return "+".join(tokens)
 
 
+def _recognize_image(image, language: str, timeout: float) -> str:
+    """Feed Tesseract an oriented image through the background runner."""
+    from PIL import Image
+
+    if timeout <= 0:
+        raise ToolError("OCR 识别超时，请缩小图片或分批识别。", "ocr_timeout", 504)
+    path = storage.temporary_upload_path(f"ocr_{make_id()}.png")
+    options = {"dpi": image.info["dpi"]} if image.info.get("dpi") else {}
+    try:
+        if image.mode not in {"1", "L", "P", "RGB", "I", "I;16"} or "transparency" in image.info:
+            with _flatten_to_rgb(Image, image) as prepared:
+                prepared.save(path, **options)
+        else:
+            image.save(path, **options)
+        try:
+            result = run(["tesseract", str(path), "stdout", "-l", language], timeout=timeout)
+        except ToolError as exc:
+            if exc.code == "timeout":
+                raise ToolError("OCR 识别超时，请缩小图片或分批识别。", "ocr_timeout", 504) from exc
+            raise
+        ensure_success(result, "OCR 识别")
+        return result.stdout.strip()
+    finally:
+        storage.remove_quietly(path)
+
+
 @bp.post("/api/ocr")
 @tool_route
 def ocr():
@@ -256,12 +350,10 @@ def ocr():
         "未检测到 Tesseract OCR，无法识别图片文字。",
     )
     try:
-        import pytesseract
         from PIL import Image
     except Exception:  # noqa: BLE001
         raise ToolError(
-            "OCR 组件缺失（pytesseract / Pillow）。"
-            "请运行 pip install pytesseract Pillow 后重启工具箱。",
+            "OCR 组件缺失（Pillow）。请重新安装工具箱依赖。",
             "engine_missing",
             503,
         )
@@ -282,31 +374,9 @@ def ocr():
                         timeout = config.TIMEOUT_TESSERACT
                         if count > 1:
                             timeout -= time.perf_counter() - started
-                        if timeout <= 0:
-                            raise RuntimeError("OCR timeout")
-                        pages.append(pytesseract.image_to_string(page, lang=language, timeout=timeout).strip())
+                        pages.append(_recognize_image(page, language, timeout))
         except ToolError:
             raise
-        except pytesseract.TesseractNotFoundError:
-            raise ToolError(
-                "未找到 Tesseract 可执行程序，无法识别图片文字。"
-                "请安装 Tesseract 并加入系统 PATH 后重启工具箱。",
-                "engine_missing",
-                503,
-            )
-        except RuntimeError as exc:
-            if "timeout" in str(exc).lower():
-                raise ToolError(
-                    f"OCR 识别超时：Tesseract 未能在 {config.TIMEOUT_TESSERACT} 秒内完成。"
-                    "请缩小图片尺寸、降低分辨率或分区域识别后重试。",
-                    "ocr_timeout",
-                    504,
-                )
-            raise ToolError(
-                f"无法识别该图片：{exc}。请换一张清晰的 PNG/JPG 图片重试。",
-                "ocr_failed",
-                500,
-            )
         except Exception as exc:  # noqa: BLE001
             raise ToolError(
                 f"无法识别该图片：{exc}。请换一张清晰的 PNG/JPG 图片重试。",

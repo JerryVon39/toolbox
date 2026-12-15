@@ -17,6 +17,7 @@ from urllib.request import urlopen
 
 from . import config
 from .helpers import ToolError
+from .subprocess_utils import ensure_success, run
 
 
 _state_lock = threading.RLock()
@@ -268,14 +269,30 @@ def transcribe_file(
         model = ensure_model(model_name, stage, download_callback or (lambda _, __: None))
         stage("transcribing")
         whisper = _import_whisper()
+        sample_rate = whisper.audio.SAMPLE_RATE
 
-        kwargs: dict = {"verbose": False}
+        # False enables Whisper's tqdm progress bar. pythonw has no stderr.
+        kwargs: dict = {"verbose": None}
         cleaned_language = str(language or "").strip()
         if cleaned_language and cleaned_language.lower() not in ("auto", "detect", "自动"):
             kwargs["language"] = cleaned_language
 
         try:
-            result = model.transcribe(str(audio_path), **kwargs)
+            import numpy as np
+
+            decoded = run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-threads", "0", "-i", str(audio_path),
+                 "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le", "-ar", str(sample_rate), "-"],
+                timeout=config.TIMEOUT_FFMPEG,
+                encoding=None,
+            )
+            ensure_success(decoded, "解码转写音频")
+            audio = np.frombuffer(decoded.stdout, dtype="<i2").astype(np.float32)
+            del decoded  # Release the PCM buffer before inference.
+            audio /= 32768.0
+            result = model.transcribe(audio, **kwargs)
+        except ToolError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ToolError(
                 f"转写失败：{exc}。请确认文件是有效的音频/视频，或换一个文件重试。",
@@ -301,5 +318,5 @@ def transcribe_file(
             "language": str(result.get("language", "") or ""),
             "segments": segments,
             "model": model_name,
-            "sample_rate": getattr(getattr(whisper, "audio", None), "SAMPLE_RATE", 16000),
+            "sample_rate": sample_rate,
         }

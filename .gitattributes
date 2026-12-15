@@ -1,0 +1,4 @@
+# Use Windows line endings for scripts on checkout, including on non-Windows builders.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

@@ -20,7 +20,7 @@
 ### 1.2 便携版（免安装）
 
 1. 完整解压 `Toolbox-<版本>-portable-x64.zip`。
-2. 双击 `Toolbox.exe` 启动。缺少 WebView2 时，首次运行会询问是否联网安装。用 `stop.cmd` 停止程序，或用 `Toolbox-debug.cmd` 查看调试输出。
+2. 双击 `Toolbox.exe` 启动。缺少 WebView2 时，首次运行会询问是否安装。包内有离线安装程序时优先使用它。用 `stop.cmd` 停止程序，或用 `Toolbox-debug.cmd` 查看调试输出。
 3. 数据写在 `%LOCALAPPDATA%\Toolbox`（不污染便携目录）；如需完全绿色，可在启动前设置 `TOOLBOX_DATA_DIR=<便携目录>\data`。
 
 ### 1.3 源码运行（开发者/本机使用，保持原方式）
@@ -49,6 +49,9 @@ py app.py --port 5055 --no-browser --debug
 # 推荐：一键构建便携版 + 安装包（会先自动修正脚本编码）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 
+# 带签名校验的 Microsoft WebView2 离线安装程序
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -OfflineWebViewInstaller C:\downloads\MicrosoftEdgeWebView2RuntimeInstallerX64.exe
+
 # 只构建便携版
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 # 快速迭代（跳过压缩）
@@ -59,9 +62,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -IncludeWhisper -WhisperModels "base"
 ```
 
+构建前可将 `TOOLBOX_WHISPER_DIR` 指向本地模型缓存目录。构建脚本只复制指定模型，并通过 Whisper 校验模型文件。模型缺失或校验不通过时，Whisper 会尝试重新下载。
+
+缺少 Inno Setup 或所请求的发行包未生成时，一键构建会返回失败。仅构建便携版时可加 `-SkipInstaller`。
+
 如需随包提供 WebView2 离线安装程序，构建便携目录时传入 `-OfflineWebViewInstaller <Microsoft 离线安装程序路径>`。构建会校验 Microsoft 签名。使用该目录构建的安装程序也会优先从包内补装运行时。
 
-> **脚本编码注意**：`.ps1/.iss/.cmd` 必须是 UTF-8 with BOM，否则 Windows PowerShell 5.1 会把中文按 ANSI 解析而产生假的语法错误。部分编辑器/AI 工具保存时会丢 BOM——改过脚本后先跑 `scripts/normalize-encodings.ps1`（`build-release.ps1` 会自动执行）。
+> **脚本编码注意**：含中文的 `.ps1/.iss` 使用 UTF-8 BOM，`.bat/.cmd` 使用无 BOM 的 UTF-8。请保留 PowerShell 脚本的 BOM，否则 Windows PowerShell 5.1 会把中文按 ANSI 解析而产生假的语法错误。部分编辑器/AI 工具保存时会丢 BOM——改过脚本后先跑 `scripts/normalize-encodings.ps1`（`build-release.ps1` 会自动执行）。
 
 产物：
 
@@ -93,7 +100,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-inno.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
-- 需要 [Inno Setup 6](https://jrsoftware.org/isdl.php)（`ISCC.exe` 在 PATH、默认安装位置或 `%LOCALAPPDATA%\Programs\Inno Setup 6` 即可；未安装时脚本只提示并跳过）。
+- 需要 [Inno Setup 6](https://jrsoftware.org/isdl.php)（`ISCC.exe` 在 PATH、默认安装位置或 `%LOCALAPPDATA%\Programs\Inno Setup 6` 即可；未安装时构建安装包会失败，可通过 -SkipInstaller 仅构建便携版）。
 - 脚本把 `dist\Toolbox-Portable-<版本>-x64` 编译为 `dist\Toolbox-Setup-<版本>-x64.exe`（中文/英文双语安装界面）。
 - 安装包配置在 `installer/toolbox.iss`：per-user 安装、可选桌面/开机启动、卸载保留数据目录；中文语言文件为 `installer/ChineseSimplified.isl`。
 - 支持静默安装/卸载（用于自动化验证）：`Toolbox-Setup-<版本>-x64.exe /VERYSILENT /CURRENTUSER`；卸载 `%LOCALAPPDATA%\Programs\Toolbox\unins000.exe /VERYSILENT`。静默模式不弹任何确认框（`InitializeUninstall` 里只允许用 `UninstallSilent` 判断，**不能用 `WizardSilent`**，后者在卸载脚本中运行时会报 fatal）。

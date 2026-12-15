@@ -355,7 +355,7 @@ class HistoryStore:
         self.lock = threading.Lock()
         self.lock_path = self.path.with_name(self.path.name + ".lock")
 
-    # -- 跨进程锁（不可用时退化为进程内锁，不影响主流程） --
+    # -- 拿不到跨进程锁时禁止无锁读改写，成品仍可独立保存。 --
     @contextlib.contextmanager
     def _file_guard(self):
         handle = None
@@ -389,6 +389,8 @@ class HistoryStore:
         except OSError:
             handle = None
         try:
+            if not locked:
+                raise ToolError("历史记录暂时无法加锁，请稍后重试。", "history_unavailable", 503)
             yield
         finally:
             if handle is not None:
@@ -418,7 +420,7 @@ class HistoryStore:
         except Exception:  # pragma: no cover - 无应用上下文时
             _logger.warning(message, *args)
 
-    def _backup_corrupt(self, reason: str) -> Path | None:
+    def _backup_corrupt(self, reason: str) -> Path:
         """把无法解析的历史文件重命名备份（审计 B6），绝不静默覆盖旧数据。"""
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         backup = self.path.with_name(f"{self.path.stem}.corrupt-{stamp}.json")
@@ -430,11 +432,9 @@ class HistoryStore:
             index += 1
         try:
             os.replace(self.path, backup)
-        except FileNotFoundError:
-            return None
         except OSError as exc:
             self._log_warning("历史记录文件损坏且无法备份（%s）：%s", reason, exc)
-            return None
+            raise ToolError("无法备份损坏的历史记录，已停止重建。请检查目录权限。", "history_backup_failed", 503) from exc
         self._log_warning(
             "历史记录文件无法读取（%s），已备份为 %s，将重建新历史。",
             reason,
@@ -447,9 +447,9 @@ class HistoryStore:
             raw_bytes = self.path.read_bytes()
         except FileNotFoundError:
             return []
-        except OSError:
-            self._backup_corrupt("读取失败")
-            return []
+        except OSError as exc:
+            self._log_warning("历史记录暂时无法读取：%s", exc)
+            raise ToolError("暂时无法读取历史记录，请检查文件占用或目录权限后重试。", "history_unavailable", 503) from exc
         try:
             raw = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
@@ -949,6 +949,15 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
     deleted_files = 0
     deleted_bytes = 0
     deleted_outputs = []
+    if "history" in selected:
+        try:
+            history_store.clear()
+        except OSError as exc:
+            raise ToolError(
+                "无法清空历史记录。请关闭正在使用历史文件的程序或检查目录权限后重试。",
+                "history_clear_failed",
+                409,
+            ) from exc
     for target in selected:
         if target in _STORAGE_CATEGORY_ORDER:
             names, bytes_ = _clear_category(target)
@@ -957,13 +966,6 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
         elif target == "uploads":
             files, bytes_ = _clear_uploads()
         elif target == "history":
-            try:
-                history_store.clear()
-            except Exception:  # noqa: BLE001 - 历史损坏时 clear 内部已备份，仍继续
-                try:
-                    current_app.logger.warning("清空历史记录失败", exc_info=True)
-                except Exception:  # pragma: no cover
-                    pass
             files, bytes_ = 0, 0
         else:  # orphans
             files, bytes_ = _clean_orphans(candidates)

@@ -1,4 +1,4 @@
-# 工具箱 2.0 — 设计与前端契约
+# 工具箱设计与前端契约
 
 > 本文件是 UI 设计师与前端工程师的唯一视觉/结构契约。**颜色令牌、组件类名、DOM 结构、路由、交互规则以本文件为准**；可以在此基础上增强细节，但不得擅自改名或偏离方向。
 
@@ -166,7 +166,7 @@ Hash 路由（刷新可恢复）：
 
 快捷键汇总：`Ctrl/Cmd+K` 搜索、`Esc` 关闭最上层浮层、`[` 折叠/展开侧栏（可选）。
 
-## 4. 工具清单（23 个）
+## 4. 工具清单（24 个）
 
 工具定义写在 `static/js/registry.js`，字段 schema 见 §6。分组与顺序：
 
@@ -174,7 +174,7 @@ Hash 路由（刷新可恢复）：
 |---|---|---|
 | `voice` | 语音 | `transcribe` 语音识别 |
 | `media` | 音视频 | `convert` 格式转换 · `audio-trim` 音频裁剪 · `pitch-speed` 变速变调 · `video-gif` 视频转 GIF · `extract-frames` 视频截帧 · `burn-subtitles` 字幕烧录 · `subtitle-convert` 字幕格式转换 |
-| `document` | 文档 | `doc-convert` 文档转换 · `ocr` 图片转文字 · `pdf-merge` PDF 合并 · `pdf-split` PDF 拆分 · `pdf-extract` 提取文本 · `pdf-compress` PDF 压缩 |
+| `document` | 文档 | `doc-convert` 文档转换 · `ocr` 图片转文字 · `pdf-merge` PDF 合并 · `pdf-split` PDF 拆分 · `pdf-pages` PDF 页面管理 · `pdf-extract` 提取文本 · `pdf-compress` PDF 压缩 |
 | `image` | 图片 | `image-convert` 图片格式转换 · `image-resize` 图片缩放 · `image-to-pdf` 图片转 PDF |
 | `text` | 文本与工具 | `text-encoding` 编码转换 · `csv-to-json` CSV 转 JSON · `json-to-csv` JSON 转 CSV · `qrcode` 二维码 · `checksum` 文件校验 · `markdown` Markdown 预览 |
 
@@ -189,7 +189,7 @@ Hash 路由（刷新可恢复）：
   <header class="home-hero">
     <p class="eyebrow">LOCAL WORKBENCH · 本机运行</p>
     <h1 class="home-title">本机媒体工作台</h1>
-    <p class="home-lede">23 个工具，音频、视频、文档、图片、文本。文件不出这台电脑。</p>
+    <p class="home-lede">24 个工具，音频、视频、文档、图片、文本。文件不出这台电脑。</p>
     <button class="home-search" id="homeSearch">⌕ 搜索工具、格式、功能… <kbd>Ctrl K</kbd></button>
     <div class="system-strip" id="systemStrip">（JS 渲染 4 个引擎 + 版本）</div>
   </header>

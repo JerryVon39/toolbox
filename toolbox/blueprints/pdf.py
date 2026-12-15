@@ -14,7 +14,7 @@ from pathlib import PurePath
 
 from flask import Blueprint, Response, current_app, request
 
-from .. import storage
+from .. import capabilities, config, storage
 from ..helpers import (
     ToolError,
     clean_basename,
@@ -138,6 +138,16 @@ def _copy_attachments(reader, writer, used_names: set[str]) -> None:
             number += 1
         writer.add_attachment(name, attachment.content)
         used_names.add(name.casefold())
+
+
+def _copy_page_labels(reader, writer, order) -> None:
+    if "/PageLabels" not in reader.root_object:
+        return
+    labels = reader.page_labels
+    for index, original in enumerate(order):
+        # A literal prefix preserves the displayed original label even when
+        # adjacent output pages have unrelated numbering systems.
+        writer.set_page_label(index, index, prefix=labels[original])
 
 
 def _prefix_form_fields(reader, document_number: int) -> None:
@@ -308,7 +318,11 @@ def _parse_page_groups(pages_raw: str, total: int) -> list[tuple[int, int]]:
             )
         output_pages += end - start + 1
         # Each part has at least one page, so the same limit bounds file count.
-        ensure_pdf_pages(output_pages, "拆分后的累计输出")
+        if output_pages > config.PDF_PAGE_LIMIT:
+            raise ToolError(
+                f"所选范围共 {output_pages} 页，单次最多导出 {config.PDF_PAGE_LIMIT} 页。请缩小范围或分次导出。",
+                "pdf_too_many_pages", 422,
+            )
         groups.append((start - 1, end))
     if not groups:
         raise ToolError(
@@ -341,8 +355,6 @@ def split():
         total = len(reader.pages)
         if total == 0:
             raise ToolError("该 PDF 没有可拆分的页面。", "empty_pdf", 400)
-        ensure_pdf_pages(total, "该 PDF")
-
         if mode == "parts":
             if not pages_raw:
                 raise ToolError(
@@ -364,6 +376,18 @@ def split():
                 raise ToolError("份数必须大于 0，请修改后重试。", "invalid_parts", 400)
             count = min(count, total)  # 份数超过总页数时按总页数
             base, remainder = divmod(total, count)
+            limit = config.PDF_PAGE_LIMIT
+            if count > limit or total > limit * 4:
+                raise ToolError(
+                    f"按份数拆分最多处理 {limit * 4} 页并生成 {limit} 份。请改按页码范围分批导出。",
+                    "pdf_too_many_pages", 422,
+                )
+            if base + bool(remainder) > limit:
+                needed = (total + limit - 1) // limit
+                raise ToolError(
+                    f"每份最多 {limit} 页。请至少拆成 {needed} 份，或改按页码范围导出。",
+                    "pdf_too_many_pages", 422,
+                )
             groups: list[tuple[int, int]] = []
             start = 0
             for index in range(count):
@@ -391,6 +415,7 @@ def split():
             else:
                 writer = PdfWriter()
                 writer.append(reader, pages=(start, end))
+                _copy_page_labels(reader, writer, range(start, end))
                 attachments_omitted |= has_attachments
             out_name = f"{stem}_part{index}_{make_id()}.pdf"
             out_path = storage.pending_output_path("documents", out_name)
@@ -551,6 +576,7 @@ def edit_pages():
             if reader.metadata:
                 writer.add_metadata(reader.metadata)
             _copy_attachments(reader, writer, set())
+            _copy_page_labels(reader, writer, order)
         for page, (_, rotation) in zip(writer.pages, edits):
             if rotation:
                 page.rotate(rotation)
@@ -572,10 +598,66 @@ def edit_pages():
 # ── 提取文本 ───────────────────────────────────────────────
 
 
+def _render_ocr_page(document, index):
+    with _PDFIUM_LOCK:
+        page = document[index]
+        try:
+            width, height = page.get_size()
+            if not all(math.isfinite(side) and side > 0 for side in (width, height)):
+                raise ValueError("invalid page size")
+            scale = min(240 / 72, math.sqrt(12_000_000 / width / height), 8192 / max(width, height))
+            bitmap = page.render(scale=scale)
+            try:
+                return bitmap.to_pil().convert("RGB")
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+
+
+def _ocr_missing_pages(path, pages_text, missing, language):
+    from .documents import _recognize_image, _validate_ocr_language
+
+    capabilities.require_engine("tesseract", "未检测到 Tesseract，无法识别扫描页。")
+    language = _validate_ocr_language(language)
+    try:
+        from pypdfium2 import PdfDocument
+    except ImportError as exc:
+        raise ToolError("PDF OCR 组件不可用，请重新安装工具箱依赖。", "engine_missing", 503) from exc
+
+    scanned = []
+    deadline = time.monotonic() + config.TIMEOUT_TESSERACT
+    try:
+        with _PDFIUM_LOCK:
+            document = PdfDocument(path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ToolError("无法渲染 PDF 扫描页，请检查文件后重试。", "invalid_pdf", 400) from exc
+    try:
+        for number in missing:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                with _render_ocr_page(document, number - 1) as rendered:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    scanned.append(number)
+                    pages_text[number - 1] = _recognize_image(rendered, language, remaining)
+            except (ToolError, OSError, ValueError, RuntimeError):
+                current_app.logger.warning("PDF 第 %d 页 OCR 未完成", number, exc_info=True)
+    finally:
+        with _PDFIUM_LOCK:
+            document.close()
+    return scanned
+
+
 @bp.post("/api/pdf/extract-text")
 @tool_route
 def extract_text():
     upload = _pdf_file_storage()
+    ocr = request.form.get("ocr", "off")
+    if ocr not in ("off", "missing"):
+        raise ToolError("请选择仅提取文字层或识别没有文字的页面。", "invalid_ocr_mode", 400)
     try:
         import pdfplumber  # noqa: PLC0415 - 惰性导入
     except Exception:  # noqa: BLE001
@@ -598,7 +680,8 @@ def extract_text():
             pages_text: list[str] = []
             with pdfplumber.open(str(upload_path)) as pdf:
                 for page in pdf.pages:
-                    pages_text.append(page.extract_text() or "")
+                    pages_text.append((page.extract_text() or "").strip())
+                    page.close()
         except Exception as exc:  # noqa: BLE001
             raise ToolError(
                 f"无法提取该 PDF 的文本：{exc}。"
@@ -606,36 +689,56 @@ def extract_text():
                 "extract_failed",
                 500,
             )
-        elapsed = round(time.perf_counter() - started, 1)
+        missing = [index for index, text in enumerate(pages_text, 1) if not text]
+        scanned = []
+        if ocr == "missing" and missing:
+            scanned = _ocr_missing_pages(upload_path, pages_text, missing, request.form.get("language", "eng"))
+        no_text = [index for index in missing if not pages_text[index - 1]]
+        warnings = []
+        if no_text:
+            shown = "、".join(str(index) for index in no_text[:20])
+            suffix = f"等 {len(no_text)} 页" if len(no_text) > 20 else "页"
+            hint = "可开启扫描页 OCR。" if ocr == "off" else "可检查扫描清晰度、识别语言或拆分后重试。"
+            warnings.append(f"第 {shown} {suffix}没有提取到文字。{hint}")
         full_text = "\n\n".join(pages_text).strip()
 
-        out_name = f"{safe_stem(upload.filename, _FALLBACK_STEM)}_text_{make_id()}.txt"
-        out_path = storage.pending_output_path("documents", out_name)
-        out_path.write_text(full_text, encoding="utf-8")
-
-        entry = storage.publish_output("documents", out_path)
+        files = []
+        preview = None
+        if full_text:
+            if missing:
+                full_text = "\n\n".join(
+                    f"第 {index} 页\n{text}" for index, text in enumerate(pages_text, 1) if text
+                )
+            out_name = f"{safe_stem(upload.filename, _FALLBACK_STEM)}_text_{make_id()}.txt"
+            out_path = storage.pending_output_path("documents", out_name)
+            out_path.write_text(full_text, encoding="utf-8")
+            entry = storage.publish_output("documents", out_path)
+            files = [entry]
+            preview = storage.preview_for_file(entry)
         meta = [
             {"label": "页数", "value": str(len(pages_text))},
             {"label": "字数", "value": str(len(full_text))},
-            {"label": "耗时", "value": f"{elapsed}s"},
+            {"label": "耗时", "value": f"{time.perf_counter() - started:.1f}s"},
         ]
         data = storage.result_data(
             "text",
-            files=[entry],
+            files=files,
             text=full_text,
             meta=meta,
-            preview=storage.preview_for_file(entry),
+            preview=preview,
+            extra={"warnings": warnings, "pages_without_text": missing, "ocr_pages": scanned},
         )
-        storage.record_tool_history(
-            data,
-            f"{clean_basename(upload.filename)} → {out_name}",
-            "pdf-extract",
-            "提取文本",
-        )
+        if files:
+            storage.record_tool_history(
+                data,
+                f"{clean_basename(upload.filename)} → {out_name}",
+                "pdf-extract",
+                "提取文本",
+            )
         message = (
             "文本提取完成"
             if full_text
-            else "提取完成，但没有找到文字（可能是扫描版 PDF，可尝试 OCR）"
+            else "该 PDF 没有提取到文字。"
         )
         return ok(data, message)
     except Exception:
@@ -648,11 +751,79 @@ def extract_text():
 # ── 压缩 ───────────────────────────────────────────────────
 
 
+_IMAGE_PROFILES = {"balanced": (1800, 72), "small": (1200, 57)}
+_SIMPLE_IMAGE_FIELDS = {
+    "/Type", "/Subtype", "/Length", "/Width", "/Height", "/BitsPerComponent",
+    "/ColorSpace", "/Filter", "/DecodeParms", "/Interpolate",
+}
+
+
+def _compress_page_images(pages, profile):
+    """Re-encode simple scan images while leaving page contents and other resources intact."""
+    from PIL import Image
+    from pypdf.errors import PdfReadError
+    from pypdf.generic import DictionaryObject, IndirectObject, NameObject
+
+    side, quality = _IMAGE_PROFILES[profile]
+    seen = set()
+    changed = used_pixels = 0
+    for page in pages:
+        resources = page.get("/Resources")
+        objects = resources.get_object().get("/XObject") if resources is not None else None
+        if objects is None or not isinstance(xobjects := objects.get_object(), DictionaryObject):
+            continue
+        for name, reference in xobjects.items():
+            if not isinstance(reference, IndirectObject) or reference.idnum in seen:
+                continue
+            seen.add(reference.idnum)
+            try:
+                original = reference.get_object()
+                if (
+                    not isinstance(original, DictionaryObject)
+                    or original.get("/Subtype") != "/Image"
+                    or set(original) - _SIMPLE_IMAGE_FIELDS
+                    or original.get("/ColorSpace") not in ("/DeviceRGB", "/DeviceGray")
+                    or original.get("/BitsPerComponent") != 8
+                ):
+                    continue
+                width, height = int(original["/Width"]), int(original["/Height"])
+                pixels = width * height
+                if min(width, height) < 1 or pixels > config.IMAGE_PIXEL_LIMIT:
+                    continue
+                if used_pixels + pixels > config.IMAGE_PDF_PIXEL_LIMIT:
+                    return changed
+                used_pixels += pixels
+                # Keep the original indirect object and the original page
+                # drawing instructions. Replacement only changes image data.
+                entry = page.images[name]
+                if entry.image is None or entry.image.mode not in ("RGB", "L") or entry.image.info.get("icc_profile"):
+                    continue
+                with entry.image.copy() as resized:
+                    resized.thumbnail((side, side), Image.Resampling.LANCZOS)
+                    with io.BytesIO() as jpeg:
+                        resized.save(jpeg, "JPEG", quality=quality)
+                        # Compare actual compressed lengths. In particular do
+                        # not replace already small JPEGs with larger images.
+                        if jpeg.tell() >= len(original._data):
+                            continue
+                    entry.replace(resized, quality=quality)
+                if "/Interpolate" in original:
+                    replacement = reference.get_object()
+                    replacement[NameObject("/Interpolate")] = original["/Interpolate"]
+                changed += 1
+            except (Image.DecompressionBombError, PdfReadError, OSError, ValueError, TypeError, KeyError, NotImplementedError):
+                current_app.logger.warning("无法压缩 PDF 内嵌图片", exc_info=True)
+    return changed
+
+
 @bp.post("/api/pdf/compress")
 @tool_route
 def compress():
     PdfReader, PdfWriter = _pypdf()
     upload = _pdf_file_storage()
+    profile = request.form.get("profile", "lossless")
+    if profile != "lossless" and profile not in _IMAGE_PROFILES:
+        raise ToolError("请选择无损、均衡或较小的 PDF 压缩档位。", "invalid_compression_profile", 400)
     upload_path = storage.save_upload(upload, "pdf")
     reader = None
     out_path = None
@@ -667,6 +838,7 @@ def compress():
         from pypdf.errors import PdfReadError
 
         writer = PdfWriter(clone_from=reader)
+        compressed_images = _compress_page_images(writer.pages, profile) if profile != "lossless" else 0
         skipped_pages = 0
         for page in writer.pages:
             try:
@@ -687,6 +859,7 @@ def compress():
             message = "PDF 压缩完成"
         else:
             shutil.copyfile(upload_path, out_path)
+            compressed_images = 0
             status = "体积未缩小，已保留原文件内容"
             message = "PDF 体积未缩小"
         entry = storage.publish_output("documents", out_path)
@@ -698,6 +871,10 @@ def compress():
             {"label": "压缩结果", "value": status},
         ]
         warnings = [f"{skipped_pages} 页的内容流无法压缩。"] if skipped_pages else []
+        if profile != "lossless":
+            meta.append({"label": "重压缩图片", "value": str(compressed_images)})
+            if not compressed_images:
+                warnings.append("未找到可以缩小的兼容扫描图片，保留了原图。")
         data = storage.result_data(
             "file",
             files=[entry],

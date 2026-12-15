@@ -6,12 +6,12 @@ import os
 import platform
 import re
 import shutil
-import subprocess
 import threading
 import time
 
 from . import config, whisper_service
 from .helpers import ToolError
+from .subprocess_utils import run
 
 _CACHE_TTL = 60.0
 _cache_lock = threading.Lock()          # 只保护缓存快照，绝不在持锁时跑探测/加载模型
@@ -48,15 +48,10 @@ def _run_version(exe: str | None, args: list[str]) -> str:
     if not exe:
         return ""
     try:
-        result = subprocess.run(
-            [exe, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=config.TIMEOUT_PROBE,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        result = run([exe, *args], timeout=config.TIMEOUT_PROBE)
+    except ToolError:
+        return ""
+    if result.returncode != 0:
         return ""
     output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
     if not output:
@@ -257,25 +252,15 @@ def tesseract_languages(force: bool = False) -> list[str]:
                 env = dict(os.environ)
                 env["TESSDATA_PREFIX"] = str(tessdata)
             try:
-                result = subprocess.run(
-                    [exe, "--list-langs"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=config.TIMEOUT_PROBE,
-                    env=env,
-                )
-                output = "\n".join(
-                    part for part in (result.stdout, result.stderr) if part
-                )
+                result = run([exe, "--list-langs"], timeout=config.TIMEOUT_PROBE, env=env)
+                output = "\n".join(part for part in (result.stdout, result.stderr) if part) if result.returncode == 0 else ""
                 for line in output.splitlines():
                     line = line.strip()
                     if not line or line.lower().startswith("list of available"):
                         continue
                     if re.fullmatch(r"[a-z][a-z0-9_+\-]{1,20}", line):
                         languages.append(line)
-            except (OSError, subprocess.TimeoutExpired):
+            except ToolError:
                 languages = []
         if not languages:
             languages = ["eng"]

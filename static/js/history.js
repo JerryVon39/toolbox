@@ -194,7 +194,8 @@ function buildHistoryFileRows(item, files, onChanged) {
         Number.isFinite(file && file.size_bytes)
           ? h("span", { class: "history-file-size" }, fmtBytes(file.size_bytes))
           : null,
-        subtitleBurnButton(item.tool, file),
+        item.meta?.some?.((field) => field?.label === "提示" && field?.value === "未识别到语音内容")
+          ? null : subtitleBurnButton(item.tool, file),
         del
       )
     );

@@ -10,7 +10,7 @@ import math
 
 from flask import Blueprint, request
 
-from .. import storage
+from .. import config, storage
 from ..textio import chunked_hash, read_text_file, read_upload_bytes, sanitize_html
 from ..helpers import (
     ToolError,
@@ -167,6 +167,68 @@ def convert_encoding():
 # ── CSV → JSON ─────────────────────────────────────────────
 
 _CSV_DELIMITERS = {"comma": ",", "semicolon": ";", "tab": "\t", "pipe": "|"}
+# Process-wide parser setting. A single field may occupy the entire upload.
+csv.field_size_limit(max(csv.field_size_limit(), config.TEXT_FILE_LIMIT))
+_CSV_LEGACY_ENCODINGS = ("gb18030", "big5", "shift-jis")
+_CSV_ENCODINGS = {
+    "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "gbk",
+    "latin-1", *_CSV_LEGACY_ENCODINGS,
+}
+
+
+def _read_csv(upload) -> tuple[str, str]:
+    selected = _canonical_encoding(request.form.get("encoding", "auto"))
+    if selected != "auto" and selected not in _CSV_ENCODINGS:
+        raise ToolError("请选择支持的 CSV 原始编码。", "invalid_encoding", 400)
+
+    raw = read_upload_bytes(upload, "CSV 文件")
+    encoding = selected
+    if encoding == "auto":
+        if raw.startswith(codecs.BOM_UTF8):
+            encoding = "utf-8-sig"
+        elif raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+            encoding = "utf-32"
+        elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            encoding = "utf-16"
+        else:
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            else:
+                if "\0" in text:
+                    raise ToolError("该 CSV 含空字节，请选择文件的原始编码。", "unknown_csv_encoding", 400)
+                return text, "utf-8"
+
+        if encoding == "auto":
+            match = None
+            for candidate in _CSV_LEGACY_ENCODINGS:
+                try:
+                    text = raw.decode(candidate)
+                except UnicodeDecodeError:
+                    continue
+                if match is None:
+                    match = (text, candidate)
+                elif text != match[0]:
+                    raise ToolError(
+                        "该 CSV 可按多种编码解读，结果不同。请选择文件的原始编码后重试。",
+                        "ambiguous_csv_encoding",
+                        400,
+                    )
+            if match is not None:
+                return match
+            raise ToolError("无法自动识别 CSV 编码。请选择文件的原始编码。", "unknown_csv_encoding", 400)
+
+    try:
+        # Explicit UTF-8 imports must also strip a BOM, so it is never a column name.
+        codec = "utf-8-sig" if encoding == "utf-8" else encoding
+        return raw.decode(codec), encoding
+    except UnicodeError as exc:
+        raise ToolError(
+            f"无法按 {display_encoding(encoding)} 解码该 CSV，请选择正确的原始编码。",
+            "decode_failed",
+            400,
+        ) from exc
 
 
 def _csv_options() -> tuple[str, bool]:
@@ -215,6 +277,34 @@ def _csv_cell(value, typed: bool):
     return value
 
 
+def _check_table_size(cells: int) -> None:
+    if cells > config.CSV_CELL_LIMIT:
+        raise ToolError(
+            f"表格展开后超过 {config.CSV_CELL_LIMIT:,} 个单元格，请拆分文件或减少列数。",
+            "table_too_large", 413,
+        )
+
+
+class _TableOutput:
+    """Write UTF-8 a row at a time, bounding quoting and repeated header expansion."""
+
+    def __init__(self, stream, limit):
+        self.stream = stream
+        self.limit = limit
+        self.written = 0
+
+    def write(self, text):
+        data = text.encode("utf-8")
+        if self.written + len(data) > self.limit:
+            raise ToolError(
+                f"转换结果超过 {format_size(self.limit)}，请拆分文件后重试。",
+                "table_too_large", 413,
+            )
+        self.stream.write(data)
+        self.written += len(data)
+        return len(text)
+
+
 @bp.post("/api/text/csv-to-json")
 @tool_route
 def csv_to_json():
@@ -222,10 +312,13 @@ def csv_to_json():
     if upload is None or not upload.filename:
         raise ToolError("请选择要转换的 CSV 文件。", "missing_file", 400)
     delimiter, typed = _csv_options()
-    text, encoding = read_text_file(upload, "CSV 文件")
+    text, encoding = _read_csv(upload)
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+    out_name = f"{safe_stem(upload.filename)}_json_{make_id()}.json"
+    out_path = storage.pending_output_path("documents", out_name)
     try:
-        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
         columns = list(reader.fieldnames or [])
+        _check_table_size(len(columns))
         # Reserve original headers so a generated name cannot overwrite a real column.
         reserved = set(columns)
         seen = set()
@@ -249,31 +342,40 @@ def csv_to_json():
             extra_column = f"_extra_columns_{suffix}"
             suffix += 1
         reader.restkey = extra_column
-        rows = [_typed_csv_row(row, extra_column, reader.line_num) if typed else row for row in reader]
+        row_count = extra_rows = cells = 0
+        with out_path.open("wb") as stream:
+            output = _TableOutput(stream, config.TABLE_JSON_OUTPUT_LIMIT)
+            output.write("[\n")
+            for row in reader:
+                cells += len(columns) + len(row.get(extra_column, ()))
+                _check_table_size(cells)
+                if typed:
+                    row = _typed_csv_row(row, extra_column, reader.line_num)
+                if extra_column in row:
+                    extra_rows += 1
+                if row_count:
+                    output.write(",\n")
+                output.write("  " + json.dumps(row, ensure_ascii=False))
+                row_count += 1
+            if not row_count:
+                raise ToolError(
+                    "CSV 内容为空，或没有可解析的数据行。请换一个有数据的 CSV 文件重试。",
+                    "empty_csv", 400,
+                )
+            output.write("\n]")
+        entry = storage.publish_output("documents", out_path)
     except csv.Error as exc:
         raise ToolError(
-            f"无法解析该 CSV：{exc}。请核对分隔符和文件内容后重试。",
+            f"无法解析该 CSV（第 {reader.reader.line_num} 行附近）：{exc}。请核对分隔符和引号。",
             "invalid_csv",
             400,
-        )
-    if not rows:
-        raise ToolError(
-            "CSV 内容为空，或没有可解析的数据行。请换一个有数据的 CSV 文件重试。",
-            "empty_csv",
-            400,
-        )
-    try:
-        result = json.dumps(rows, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError) as exc:
-        raise ToolError(f"无法把 CSV 转换为 JSON：{exc}。", "convert_failed", 500)
-
-    out_name = f"{safe_stem(upload.filename)}_json_{make_id()}.json"
-    out_path = storage.pending_output_path("documents", out_name)
-    out_path.write_text(result, encoding="utf-8")
-
-    entry = storage.publish_output("documents", out_path)
+        ) from exc
+    except (ValueError, RecursionError) as exc:
+        raise ToolError("CSV 包含无法导出的单元格值。", "invalid_csv_cell", 400) from exc
+    finally:
+        storage.remove_quietly(out_path)
     meta = [
-        {"label": "行数", "value": str(len(rows))},
+        {"label": "行数", "value": str(row_count)},
         {"label": "列数", "value": str(len(columns))},
         {"label": "原始编码", "value": display_encoding(encoding)},
         {"label": "大小", "value": format_size(entry["size_bytes"])},
@@ -281,7 +383,6 @@ def csv_to_json():
     warnings = []
     if columns != unique_columns:
         warnings.append("发现重名列，已为重复列添加编号后缀，保留了所有列的值。")
-    extra_rows = sum(extra_column in row for row in rows)
     if extra_rows:
         warnings.append(f"{extra_rows} 行比表头多出的值已按原顺序保存在「{extra_column}」数组中。")
     data_payload = storage.result_data(
@@ -294,7 +395,7 @@ def csv_to_json():
         "csv-to-json",
         "CSV 转 JSON",
     )
-    return ok(data_payload, f"已转换 {len(rows)} 行数据为 JSON")
+    return ok(data_payload, f"已转换 {row_count} 行数据为 JSON")
 
 
 # ── JSON → CSV ─────────────────────────────────────────────
@@ -340,19 +441,23 @@ def json_to_csv():
     fieldnames = list(dict.fromkeys(key for row in parsed for key in row))
     if not fieldnames:
         raise ToolError("JSON 对象没有可用的列名。", "empty_csv_columns", 400)
-    buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames, delimiter=delimiter)
-    writer.writeheader()
-    try:
-        writer.writerows({name: _csv_cell(value, typed) for name, value in row.items()} for row in parsed)
-    except (ValueError, RecursionError, csv.Error) as exc:
-        raise ToolError("JSON 包含无法导出的单元格值，请检查文件内容。", "invalid_json", 400) from exc
-
+    _check_table_size(len(parsed) * len(fieldnames))
     out_name = f"{safe_stem(upload.filename)}_csv_{make_id()}.csv"
     out_path = storage.pending_output_path("documents", out_name)
-    out_path.write_text(buffer.getvalue(), encoding=encoding, newline="")
-
-    entry = storage.publish_output("documents", out_path)
+    try:
+        with out_path.open("wb") as stream:
+            output = _TableOutput(stream, config.TEXT_FILE_LIMIT)
+            if encoding == "utf-8-sig":
+                output.write("\ufeff")
+            writer = csv.DictWriter(output, fieldnames=fieldnames, delimiter=delimiter)
+            writer.writeheader()
+            for row in parsed:
+                writer.writerow({name: _csv_cell(value, typed) for name, value in row.items()})
+        entry = storage.publish_output("documents", out_path)
+    except (ValueError, RecursionError, csv.Error) as exc:
+        raise ToolError("JSON 包含无法导出的单元格值，请检查文件内容。", "invalid_json", 400) from exc
+    finally:
+        storage.remove_quietly(out_path)
     meta = [
         {"label": "行数", "value": str(len(parsed))},
         {"label": "列数", "value": str(len(fieldnames))},

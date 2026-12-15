@@ -27,7 +27,6 @@ from ..subprocess_utils import media_duration
 
 bp = Blueprint("transcribe", __name__)
 
-_EMPTY_NOTICE = "（未识别到语音内容，请确认音频中包含清晰人声。）"
 
 
 # ── 模型 ───────────────────────────────────────────────────
@@ -201,7 +200,7 @@ def transcribe():
 @tool_route
 def transcribe_status(task_id: str):
     task = jobs.get(task_id)
-    if task is None or task.get("kind") == "conversion":
+    if task is None or task.get("kind") is not None:
         raise ToolError(
             "任务不存在，可能已完成或已被清理。",
             "task_not_found",
@@ -249,22 +248,15 @@ def transcribe_status(task_id: str):
 def _render_transcript_outputs(
     text: str, segments: list[dict], duration: float
 ) -> tuple[str, str, bool]:
-    """生成 TXT（带时间戳）与 SRT；空转写也保证文件非空、SRT 合法。
-
-    返回 (txt_content, srt_content, is_empty)。
-    """
-    if segments:
-        timed = build_timed_txt(segments)
-        srt = build_srt(segments)
-        return (timed or text), srt, not text
+    """生成带时间戳的 TXT 和字幕正文。"""
+    spoken = [segment for segment in segments if str(segment.get("text") or "").strip()]
+    if spoken:
+        return build_timed_txt(spoken) or text, build_srt(spoken), False
     if text:
         end = max(float(duration or 0.0), 0.5)
         srt = f"1\n{fmt_srt(0.0)} --> {fmt_srt(end)}\n{text}\n"
         return text, srt, False
-    end = max(float(duration or 0.0), 1.0)
-    txt = _EMPTY_NOTICE + "\n"
-    srt = f"1\n{fmt_srt(0.0)} --> {fmt_srt(min(end, 1.0))}\n{_EMPTY_NOTICE}\n"
-    return txt, srt, True
+    return "", "", True
 
 
 def _run_transcription(
@@ -295,7 +287,7 @@ def _run_transcription(
         )
         processing_time = round(time.perf_counter() - started, 1)
         segments = result.get("segments") or []
-        text = str(result.get("text") or "")
+        text = str(result.get("text") or "").strip()
         detected_language = str(result.get("language") or "")
 
         result_id = make_id()
@@ -305,12 +297,16 @@ def _run_transcription(
         json_name = f"{result_id}.json"
 
         timed_text, srt_text, is_empty = _render_transcript_outputs(text, segments, duration)
-        txt_path = storage.pending_output_path("transcriptions", txt_name)
-        srt_path = storage.pending_output_path("transcriptions", srt_name)
         json_path = storage.pending_output_path("transcriptions", json_name)
-        written.extend([txt_path, srt_path, json_path])
-        txt_path.write_text(timed_text, encoding="utf-8")
-        srt_path.write_text(srt_text, encoding="utf-8")
+        outputs = []
+        if not is_empty:
+            for name, content in ((txt_name, timed_text), (srt_name, srt_text)):
+                path = storage.pending_output_path("transcriptions", name)
+                written.append(path)
+                path.write_text(content, encoding="utf-8")
+                outputs.append(path)
+        written.append(json_path)
+        outputs.append(json_path)
         json_path.write_text(
             json.dumps(
                 {
@@ -329,9 +325,9 @@ def _run_transcription(
         )
 
         files = []
-        for path in (txt_path, srt_path, json_path):
+        for path in outputs:
             entry = storage.publish_output("transcriptions", path)
-            if path == srt_path and filename:
+            if path.suffix == ".srt" and filename:
                 entry["source_name"] = filename
             files.append(entry)
             written.append(storage.output_path("transcriptions", path.name))

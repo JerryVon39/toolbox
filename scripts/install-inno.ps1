@@ -37,7 +37,7 @@ if (-not (Test-Path $tmp) -or (Get-Item $tmp).Length -lt 1000000) {
 }
 
 Write-Host "[install] 静默安装到 $target（用户级）…" -ForegroundColor Cyan
-$p = Start-Process -FilePath $tmp -ArgumentList "/VERYSILENT /CURRENTUSER /NORESTART /SUPPRESSMSGBOXES /DIR=`"$target`"" -Wait -PassThru
+$p = Start-Process -FilePath $tmp -ArgumentList "/VERYSILENT /CURRENTUSER /NORESTART /SUPPRESSMSGBOXES /DIR=`"$target`"" -WindowStyle Hidden -Wait -PassThru
 if ($p.ExitCode -ne 0) {
     Write-Host "[FAIL] 安装失败（退出码 $($p.ExitCode)）" -ForegroundColor Red
     exit $p.ExitCode

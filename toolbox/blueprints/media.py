@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import zipfile
+from functools import partial
 
 from flask import Blueprint, request
 from werkzeug.datastructures import FileStorage
 
-from .. import capabilities, config, storage, subtitles
+from .. import capabilities, config, jobs, media_tasks, storage, subtitles
 from ..helpers import (
     ToolError,
     clean_basename,
@@ -16,6 +17,7 @@ from ..helpers import (
     ok,
     parse_float,
     parse_int,
+    request_tool,
     safe_ext,
     safe_stem,
     title_for,
@@ -51,6 +53,33 @@ def _audio_output_ext(filename: str) -> str:
     return ext if ext in _AUDIO_EXTS else "mp3"
 
 
+def _check_clip_start(start, source_duration, label):
+    if source_duration is not None and start >= source_duration:
+        raise ToolError(
+            f"起始时间 {start:g}s 已到达或超过{label}末尾（{source_duration:.3f}s）。"
+            "请把起始时间调小后重试。",
+            "invalid_time",
+            400,
+        )
+
+
+def _clip_result(start, requested, source_duration, actual):
+    warnings = []
+    if source_duration is not None and start + requested > source_duration + 0.001:
+        warnings.append("所选片段超过源文件末尾，已截取到末尾。")
+    if actual is None:
+        warnings.append("无法测量输出时长，请用播放器核对。")
+    return {
+        "duration_seconds": actual,
+        "requested_duration_seconds": requested,
+        "warnings": warnings,
+    }
+
+
+def _duration_text(duration):
+    return f"{duration:.3f}".rstrip("0").rstrip(".") + "s" if duration is not None else "无法测量"
+
+
 # ── 音频裁剪 ───────────────────────────────────────────────
 
 
@@ -74,13 +103,7 @@ def audio_trim():
             source_duration = media_duration(upload_path)
         except Exception:  # noqa: BLE001 - 探测失败不阻断正常裁剪
             source_duration = None
-        if source_duration and start >= source_duration - 0.05:
-            raise ToolError(
-                f"起始时间 {start:g}s 超出了音频总时长 {source_duration:.2f}s。"
-                "请把起始时间调小后重试。",
-                "invalid_time",
-                400,
-            )
+        _check_clip_start(start, source_duration, "音频")
         cmd = [
             "ffmpeg", "-y", "-ss", f"{start}", "-i", str(upload_path),
             "-t", f"{duration}", "-vn", "-c:a", "copy", str(out_path),
@@ -114,7 +137,7 @@ def audio_trim():
                         out_duration = handle.getnframes() / float(rate)
             except Exception:  # noqa: BLE001 - 非 wav 时只依赖 ffprobe
                 out_duration = None
-        if out_duration is not None and out_duration <= 0.05:
+        if out_duration is not None and out_duration <= 0:
             raise ToolError(
                 "起始时间超出音频时长，没有生成有效音频。请把起始时间调小后重试。",
                 "invalid_time",
@@ -124,11 +147,12 @@ def audio_trim():
         entry = storage.publish_output("media", out_path)
         meta = [
             {"label": "起始", "value": f"{start:g}s"},
-            {"label": "时长", "value": f"{duration:g}s"},
+            {"label": "时长", "value": _duration_text(out_duration)},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
         ]
         data = storage.result_data(
-            "file", files=[entry], meta=meta, preview=storage.preview_for_file(entry)
+            "file", files=[entry], meta=meta, preview=storage.preview_for_file(entry),
+            extra=_clip_result(start, duration, source_duration, out_duration),
         )
         storage.record_tool_history(
             data, title_for(upload.filename, [out_name]), "audio-trim", "音频裁剪"
@@ -227,9 +251,7 @@ def pitch_speed():
 # ── 视频转 GIF ─────────────────────────────────────────────
 
 
-@bp.post("/api/media/video-to-gif")
-@tool_route
-def video_to_gif():
+def _gif_upload():
     upload = _require_file("视频文件")
     start = parse_float(request.form.get("start"), "起始时间", default=0.0, minimum=0.0)
     duration = parse_float(
@@ -239,34 +261,46 @@ def video_to_gif():
     width = parse_int(request.form.get("width"), "宽度", default=320, minimum=16, maximum=1920)
     _require_ffmpeg()
 
-    upload_path = storage.save_upload(upload, safe_ext(upload.filename, "mp4"))
-    out_name = f"{safe_stem(upload.filename)}_gif_{make_id()}.gif"
+    tool_info = request_tool("video-gif", "视频转 GIF")
+    path = storage.save_upload(upload, safe_ext(upload.filename, "mp4"))
+    return path, upload.filename, start, duration, fps, width, tool_info
+
+
+def _make_gif(upload_path, filename, start, duration, fps, width, tool_info, task_id=None):
+    execute = media_tasks.monitored(task_id, run)
+    out_name = f"{safe_stem(filename)}_gif_{make_id()}.gif"
     out_path = storage.pending_output_path("media", out_name)
     palette_path = storage.temporary_upload_path(f"palette_{make_id()}.png")
     try:
-        palette_filter = (
-            f"fps={fps},scale={width}:-1:flags=lanczos,palettegen"
-        )
-        result = run(
-            [
-                "ffmpeg", "-y", "-ss", f"{start}", "-t", f"{duration}",
-                "-i", str(upload_path), "-vf", palette_filter, str(palette_path),
-            ],
-            timeout=config.TIMEOUT_FFMPEG,
-        )
+        source_duration = media_duration(upload_path, timeout=15, execute=execute)
+        _check_clip_start(start, source_duration, "视频")
+        clip_duration = min(duration, source_duration - start) if source_duration is not None else duration
+        filter_chain = f"fps={fps}:round=up,scale={width}:-1:flags=lanczos"
+        source = ["ffmpeg", "-y", "-ss", str(start), "-t", str(duration), "-i", str(upload_path)]
+        palette_cmd = [
+            *source, "-map", "0:V:0", "-vf", filter_chain + ",palettegen", "-frames:v", "1",
+            str(palette_path),
+        ]
+        if task_id:
+            jobs.update(task_id, stage="preparing", duration_seconds=clip_duration)
+        result = execute(palette_cmd, timeout=config.TIMEOUT_FFMPEG)
         ensure_success(result, "生成 GIF 调色板")
+        if not palette_path.is_file():
+            raise ToolError(
+                "选定时间段没有视频画面，请减小起始时间或延长截取时长。",
+                "no_video_frames",
+                400,
+            )
 
-        use_filter = (
-            f"fps={fps},scale={width}:-1:flags=lanczos[x];[x][1:v]paletteuse"
-        )
-        result = run(
-            [
-                "ffmpeg", "-y", "-ss", f"{start}", "-t", f"{duration}",
-                "-i", str(upload_path), "-i", str(palette_path),
-                "-lavfi", use_filter, "-loop", "0", str(out_path),
-            ],
-            timeout=config.TIMEOUT_FFMPEG,
-        )
+        cmd = [
+            *source, "-i", str(palette_path), "-lavfi", f"[0:V:0]{filter_chain}[x];[x][1:v]paletteuse",
+            "-loop", "0", str(out_path),
+        ]
+        if task_id:
+            jobs.update(task_id, stage="converting", progress=0.0)
+            result = media_tasks.run_with_progress(cmd, execute, task_id, clip_duration)
+        else:
+            result = execute(cmd, timeout=config.TIMEOUT_FFMPEG)
         ensure_success(result, "视频转 GIF")
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
@@ -276,25 +310,44 @@ def video_to_gif():
                 500,
             )
 
+        actual_duration = media_duration(out_path, timeout=15, execute=execute)
+        media_tasks.begin_publish(task_id)
         entry = storage.publish_output("media", out_path)
         meta = [
             {"label": "帧率", "value": f"{fps}fps"},
             {"label": "宽度", "value": f"{width}px"},
-            {"label": "时长", "value": f"{duration:g}s"},
+            {"label": "时长", "value": _duration_text(actual_duration)},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
         ]
         data = storage.result_data(
-            "file", files=[entry], meta=meta, preview=storage.preview_for_file(entry)
+            "file", files=[entry], meta=meta, preview=storage.preview_for_file(entry),
+            extra=_clip_result(start, duration, source_duration, actual_duration),
         )
-        storage.record_tool_history(
-            data, title_for(upload.filename, [out_name]), "video-gif", "视频转 GIF"
+        tool, tool_name = tool_info
+        storage.record_history(
+            tool=tool, tool_name=tool_name, title=title_for(filename, [out_name]), files=[entry], meta=meta,
         )
-        return ok(data, "GIF 生成完成")
-    except Exception:
-        storage.cleanup_paths(out_path)
-        raise
+        return data
     finally:
-        storage.remove_quietly(upload_path, palette_path)
+        storage.remove_quietly(out_path, palette_path)
+
+
+@bp.post("/api/media/video-to-gif")
+@tool_route
+def video_to_gif():
+    args = _gif_upload()
+    try:
+        return ok(_make_gif(*args), "GIF 生成完成")
+    finally:
+        storage.remove_quietly(args[0])
+
+
+@bp.post("/api/media/video-to-gif/jobs")
+@tool_route
+def start_gif():
+    args = _gif_upload()
+    task_id = media_tasks.start("media", partial(_make_gif, *args), args[0])
+    return ok({"task_id": task_id}, "已提交 GIF 转换任务", status=202)
 
 
 # ── 视频截帧 ───────────────────────────────────────────────
@@ -340,20 +393,25 @@ def extract_frames():
                 422,
             )
         frames_dir.mkdir(parents=True, exist_ok=True)
-        result = run(
-            [
-                "ffmpeg", "-y", "-i", str(upload_path),
-                "-vf", f"fps={fps}", "-frames:v", str(_MAX_FRAMES), "-q:v", "2",
-                str(frames_dir / "frame_%04d.jpg"),
-            ],
-            timeout=config.TIMEOUT_FFMPEG,
-        )
-        ensure_success(result, "视频截帧")
-
-        frames = sorted(
-            child for child in frames_dir.iterdir()
-            if child.is_file() and child.suffix.lower() == ".jpg"
-        )
+        command = ["ffmpeg", "-y", "-i", str(upload_path), "-map", "0:V:0"]
+        frame_path = str(frames_dir / "frame_%04d.jpg")
+        if duration is None or duration * fps >= 1:
+            result = run(
+                [*command, "-vf", f"fps={fps}", "-frames:v", str(_MAX_FRAMES), "-q:v", "2", frame_path],
+                timeout=config.TIMEOUT_FFMPEG,
+            )
+        else:
+            result = None
+        frames = sorted(frames_dir.glob("frame_*.jpg"))
+        using_first_frame = not frames
+        if using_first_frame:
+            fallback = run([*command, "-frames:v", "1", "-q:v", "2", frame_path], timeout=config.TIMEOUT_FFMPEG)
+            if fallback.returncode != 0 and result is not None:
+                ensure_success(result, "视频截帧")
+            ensure_success(fallback, "提取首帧")
+            frames = sorted(frames_dir.glob("frame_*.jpg"))
+        elif result is not None:
+            ensure_success(result, "视频截帧")
         if not frames:
             raise ToolError(
                 "没有截取到任何画面，请确认视频有效且抽帧频率大于 0 后重试。",
@@ -371,7 +429,8 @@ def extract_frames():
             {"label": "抽帧频率", "value": f"{fps:g} 帧/秒"},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
         ]
-        data = storage.result_data("file", files=[entry], meta=meta)
+        extra = {"warnings": ["按所选频率未得到画面，已保留视频首帧。"]} if using_first_frame else None
+        data = storage.result_data("file", files=[entry], meta=meta, extra=extra)
         storage.record_tool_history(
             data, title_for(upload.filename, [out_name]), "extract-frames", "视频截帧"
         )
@@ -474,9 +533,7 @@ def subtitle_convert():
     return ok(data, f"已转换 {len(files)} 个字幕文件")
 
 
-@bp.post("/api/media/burn-subtitles")
-@tool_route
-def burn_subtitles():
+def _burn_upload():
     video = _require_file("视频文件")
     upload = request.files.get("srt")
     stored_category = request.form.get("srt_category", "")
@@ -503,8 +560,9 @@ def burn_subtitles():
         if not stored_path.is_file():
             raise ToolError("选中的字幕已不存在，请重新选择字幕。", "file_not_found", 404)
     _require_ffmpeg()
+    tool_info = request_tool("burn-subtitles", "字幕烧录")
 
-    video_path = out_path = None
+    video_path = None
     # Copy to private working storage with a filter-safe ASCII filename.
     subtitle_path = storage.temporary_upload_path(f"subtitle_{make_id()}.{extension}")
     try:
@@ -516,18 +574,36 @@ def burn_subtitles():
                     raw = read_upload_bytes(FileStorage(source), "字幕文件")
             except FileNotFoundError as exc:
                 raise ToolError("选中的字幕已不存在，请重新选择字幕。", "file_not_found", 404) from exc
+            if stored_category == "transcriptions" and raw.decode("utf-8-sig", errors="replace").strip().splitlines() == [
+                "1", "00:00:00,000 --> 00:00:01,000", "（未识别到语音内容，请确认音频中包含清晰人声。）",
+            ]:
+                raise ToolError("该转写没有识别到语音，无法用于字幕烧录。请选择含有效字幕的文件。", "no_speech_subtitle", 422)
         subtitle_path.write_text(subtitles.prepare_burn_subtitles(raw, extension, offset), encoding="utf-8-sig", newline="")
         video_path = storage.save_upload(video, safe_ext(video.filename, "mp4"))
-        out_name = f"{safe_stem(video.filename)}_subtitled_{make_id()}.mp4"
-        out_path = storage.pending_output_path("media", out_name)
+    except Exception:
+        storage.remove_quietly(video_path, subtitle_path)
+        raise
+    return video_path, subtitle_path, video.filename, subtitle_name, offset, tool_info
 
+
+def _burn_file(video_path, subtitle_path, filename, subtitle_name, offset, tool_info, task_id=None):
+    execute = media_tasks.monitored(task_id, run)
+    out_name = f"{safe_stem(filename)}_subtitled_{make_id()}.mp4"
+    out_path = storage.pending_output_path("media", out_name)
+    try:
         cmd = [
             "ffmpeg", "-y", "-i", str(video_path.resolve()),
             "-map", "0:V:0", "-map", "0:a?", "-vf", f"subtitles={subtitle_path.name}",
             "-c:v", "libx264", "-preset", "fast", "-crf", "23",
             "-c:a", "aac", "-b:a", "192k", str(out_path.resolve()),
         ]
-        result = run(cmd, timeout=config.TIMEOUT_FFMPEG, cwd=str(subtitle_path.parent))
+        cwd = str(subtitle_path.parent)
+        if task_id:
+            duration = media_duration(video_path, timeout=15, execute=execute)
+            jobs.update(task_id, stage="converting", duration_seconds=duration, progress=0.0 if duration else None)
+            result = media_tasks.run_with_progress(cmd, execute, task_id, duration, cwd=cwd)
+        else:
+            result = execute(cmd, timeout=config.TIMEOUT_FFMPEG, cwd=cwd)
         ensure_success(result, "字幕烧录")
 
         if not out_path.is_file() or out_path.stat().st_size == 0:
@@ -537,6 +613,7 @@ def burn_subtitles():
                 500,
             )
 
+        media_tasks.begin_publish(task_id)
         entry = storage.publish_output("media", out_path)
         meta = [
             {"label": "字幕", "value": clean_basename(subtitle_name)},
@@ -547,12 +624,40 @@ def burn_subtitles():
         data = storage.result_data(
             "file", files=[entry], meta=meta, preview=storage.preview_for_file(entry)
         )
-        storage.record_tool_history(
-            data, title_for(video.filename, [out_name]), "burn-subtitles", "字幕烧录"
+        tool, tool_name = tool_info
+        storage.record_history(
+            tool=tool, tool_name=tool_name, title=title_for(filename, [out_name]), files=[entry], meta=meta,
         )
-        return ok(data, "字幕烧录完成")
-    except Exception:
-        storage.cleanup_paths(out_path)
-        raise
+        return data
     finally:
-        storage.remove_quietly(video_path, subtitle_path)
+        storage.remove_quietly(out_path)
+
+
+@bp.post("/api/media/burn-subtitles")
+@tool_route
+def burn_subtitles():
+    args = _burn_upload()
+    try:
+        return ok(_burn_file(*args), "字幕烧录完成")
+    finally:
+        storage.remove_quietly(*args[:2])
+
+
+@bp.post("/api/media/burn-subtitles/jobs")
+@tool_route
+def start_burn():
+    args = _burn_upload()
+    task_id = media_tasks.start("media", partial(_burn_file, *args), *args[:2])
+    return ok({"task_id": task_id}, "已提交字幕烧录任务", status=202)
+
+
+@bp.get("/api/media/jobs/<task_id>")
+@tool_route
+def media_job_status(task_id):
+    return ok(media_tasks.status(task_id, "media"), "媒体任务状态")
+
+
+@bp.delete("/api/media/jobs/<task_id>")
+@tool_route
+def cancel_media_job(task_id):
+    return ok({"status": media_tasks.cancel(task_id, "media")}, "媒体任务状态")

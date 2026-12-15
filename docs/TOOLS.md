@@ -1,4 +1,4 @@
-# 工具注册表规格（23 个工具）
+# 工具注册表规格（24 个工具）
 
 > 前端 `static/js/registry.js` 的权威内容。后端字段名必须与此一致（multipart 表单字段）。
 > 每个工具在请求里额外携带 `tool`（id）与 `tool_name`（中文名）用于历史记录。
@@ -43,7 +43,7 @@
 - fields：
   - `{type:"select", name:"model", label:"模型", optionsSource:"models", value:"", note:"模型越大越准，速度越慢；首次使用未缓存模型需要下载。"}`
 - 规格条额外：`语言 自动检测`。
-- 结果：`kind=transcript`，展示正文、可折叠时间轴 segments、复制、三个下载（TXT/SRT/JSON）和历史。
+- 返回语音识别页或刷新界面后，可以继续查看同一后台任务。点击「取消等待」后可提交新文件，已提交的旧任务可能继续运行。检出语音时可复制正文、下载 TXT/SRT/JSON 和直接烧录 SRT。未检出语音时显示提示，并提供诊断 JSON。
 
 ---
 
@@ -58,7 +58,7 @@
 - 结果：file + 预览（音频播放器/视频播放器）。
 - 可查看实际转换进度和耗时。源时长未知时显示已处理的媒体时间。服务持续运行时，在同一工作台切换工具或刷新后可继续查看已提交的任务。
 - 「取消转换」会终止正在运行的转换并清理临时文件。进入保存阶段后会保留成品。
-- 视频输出保留全部音轨。MKV、WebM、MP4 和 MOV 保留兼容的字幕轨。AVI 和 WMV 输出音视频，省略字幕时结果区会提示。
+- 视频输出保留全部音轨。MKV、WebM、MP4 和 MOV 保留兼容的字幕轨。MKV 同时保留兼容附件，包括内嵌字幕字体。省略字幕轨或附件时，结果区会提示。
 
 ### `audio-trim` 音频裁剪
 - desc：按起始时间和时长截取音频片段，不重新编码，速度快。
@@ -67,7 +67,7 @@
 - fields：
   - `{type:"number", name:"start", label:"起始时间", value:"0", min:0, step:0.1, suffix:"秒"}`
   - `{type:"number", name:"duration", label:"截取时长", value:"30", min:0.1, step:0.1, suffix:"秒"}`
-- 结果：file + 音频预览。
+- 结果为音频文件和播放器。时长显示实测值，选段延伸到源文件末尾以外时提示截断。
 
 ### `pitch-speed` 变速变调
 - desc：调整播放速度与音调，适合做加速、降速或变声。
@@ -87,7 +87,8 @@
   - `{type:"number", name:"duration", label:"时长", value:"5", min:0.1, step:0.1, suffix:"秒"}`
   - `{type:"number", name:"fps", label:"帧率", value:"10", min:1, max:30, step:1, suffix:"fps"}`
   - `{type:"number", name:"width", label:"宽度", value:"320", min:80, max:1920, step:10, suffix:"px"}`
-- 结果：file + 图片预览（GIF）。
+- 结果为 GIF 和预览，并显示实测动图时长。起始时间到达或超过视频末尾时可调小起始时间重试。
+- 转换在后台运行，处理中可以取消。切换工具后可返回查看进度。
 
 ### `extract-frames` 视频截帧
 - desc：按固定帧率抽取视频画面，打包成 ZIP 下载。
@@ -95,7 +96,7 @@
 - engine `FFmpeg`；outputHint `output/media/`；primary `截取画面`；endpoint `/api/media/extract-frames`
 - fields：
   - `{type:"number", name:"fps", label:"抽帧频率", value:"1", min:0.1, max:30, step:0.1, suffix:"帧/秒"}`（>30 后端 422 `fps_too_high`；总帧数上限 1200）
-- 结果：file(zip) + meta 帧数；无预览。
+- 结果为 ZIP 并显示帧数。按所选频率取不到画面时尝试保留首帧。
 
 ### `burn-subtitles` 字幕烧录
 - 将 SRT、ASS 或 SSA 渲染进视频画面，导出 MP4。ASS 和 SSA 保留源样式，实际字形取决于系统可用字体。
@@ -105,6 +106,7 @@
   - `srt` 可上传 `.srt`、`.ass` 或 `.ssa`。可填写字幕偏移量，正值延后，负值提前，单位为毫秒。
 - 结果：file + 视频预览。输出保留全部音轨、顺序、MP4 支持的语言标签和已有的默认音轨。源文件未指定默认音轨时，MP4 将第一条音轨作为默认轨。无音轨的视频仍可烧录。
 - 字幕转换和语音识别的结果卡及历史记录可将成品直接送到烧录工具。
+- 烧录在后台运行，处理中可以取消。进入保存阶段后会保留成品。
 
 ---
 
@@ -124,7 +126,8 @@
 - engine `Pandoc`；outputHint `output/documents/`；primary `开始转换`；endpoint `/api/doc/convert`
 - fields：
   - `{type:"select", name:"format", label:"输出格式", value:"docx", options:[docx DOCX (Word), md Markdown, html HTML, epub EPUB, rst reStructuredText, latex LaTeX, txt 纯文本, odt ODT]}`
-- 结果：file。
+- 含内嵌图片的 DOCX、ODT 或 EPUB 转 Markdown、reStructuredText 或 LaTeX 时，结果会把文档和相对路径引用的图片一起打包。解压后从包内打开文档即可读取图片。
+- 单文件转换时，请将配图嵌入原文档。Markdown 转 DOCX 等需要嵌入资源的输出，会在结果中列出无法读取的图片或资源。
 
 ### `ocr` 图片转文字
 - desc：识别图片中的文字，支持中英日韩，结果可直接复制或下载。
@@ -140,6 +143,7 @@
 - icon `merge`；accept `.pdf`；acceptLabel `PDF · 可添加多个文件`
 - engine `pypdf`；outputHint `output/documents/`；primary `合并 PDF`；endpoint `/api/pdf/merge`
 - upload：`{field:"files", multiple:true}`；fields 无（多文件队列 UI）。
+- 合并顺序以队列为准。支持拖拽和使用「上移」「下移」按钮排序。
 - 结果为带页数的 PDF。合并保留书签、页内链接、表单与附件。同名表单字段按来源加前缀，同名附件保留并加编号。
 
 ### `pdf-split` PDF 拆分
@@ -151,26 +155,28 @@
   - `{type:"text", name:"pages", label:"页码 / 份数", value:"1-3", placeholder:"如 1-3,5 或 份数 3"}`
   - `{type:"note", text:"按页码范围时填 1-3,5；按份数时填数字，例如 3。"}`
 - 结果为多个独立下载。片段保留范围内的书签、页内链接与表单。完整范围保留文档级附件，导出片段时结果区会提示从原 PDF 访问附件。
+- 超过 500 页的源 PDF 可按范围分批导出，每次累计导出不超过 500 页。按份数拆分时，每个结果最多 500 页。
 
 ### `pdf-pages` PDF 页面管理
 
 - 选择单个 PDF 后逐页生成缩略图。通过页面按钮前移、后移、顺时针旋转 90 度或移除，至少保留一页。
 - 「恢复原始页面」会重置页序、角度和移除操作。「另存 PDF」会生成新文件。
-- 保留指向导出页面的书签和页内链接，以及文档附件。
+- 同一窗口切换工具后仍可恢复编辑内容和当前分组。「放弃草稿」会清空所选文件和编辑内容。
+- 保留指向导出页面的书签和页内链接，以及文档附件和自定义页标签。
 
 ### `pdf-extract` 提取文本
 - desc：从 PDF 中提取全部文字，导出为 TXT 并可直接复制。
 - icon `extract`；accept `.pdf`；acceptLabel `PDF`
 - engine `pdfplumber`；outputHint `output/documents/`；primary `提取文本`；endpoint `/api/pdf/extract-text`
-- fields：无。
-- 结果：text + txt + meta 页数。
+- 可以选择对没有文字层的页面使用 OCR，并指定识别语言。原有文字层按原页序提取。
+- 结果显示没有文字的页码。有文字时可复制和下载 TXT。
 
 ### `pdf-compress` PDF 压缩
 - desc：压缩 PDF 内的内容流，减小体积后下载。
 - icon `compress`；accept `.pdf`；acceptLabel `PDF`
 - engine `pypdf`；outputHint `output/documents/`；primary `压缩 PDF`；endpoint `/api/pdf/compress`
-- fields：无；note `压缩效果取决于 PDF 内部结构，扫描件通常变化不大。`
-- 结果：file + meta 原始大小/压缩后/压缩比。
+- 默认使用无损档位。均衡和更小档位可降低适合处理的扫描图像体积，可能影响清晰度。
+- 结果显示原始大小、输出大小和压缩比。试压无法节省空间时保留原文件内容。
 
 ---
 
@@ -188,6 +194,7 @@
 - 单张结果保留图片预览。批量成功项可逐张下载，也可用「下载 ZIP」一键打包。同名成品会在 ZIP 中自动加编号，ZIP 保存在输出目录并出现在历史中。
 - GIF、APNG 和动图 WebP 可输出为保留动画的兼容格式。有独立封面的 APNG 使用 PNG 输出可保留封面。
 - 手机照片会按 EXIF 方向处理。多页 TIFF 可保存为完整 TIFF，也可通过「图片转 PDF」导出全部页面。
+- 转换和缩放会保留目标格式支持的色彩配置和打印分辨率。
 
 ### `image-resize` 图片缩放
 - desc：按百分比批量缩放图片，保持宽高比。
@@ -203,7 +210,7 @@
 - icon `image-pdf`；accept `image/*`；acceptLabel `PNG · JPG · WEBP · BMP · TIFF · GIF`
 - engine `Pillow`；outputHint `output/documents/`；primary `生成 PDF`；endpoint `/api/image/to-pdf`
 - upload：`{field:"file", multiple:true}`（字段名仍是 `file`，可重复 append）——注意后端用 `request.files.getlist("file")`。
-- fields：无。
+- 支持拖拽、键盘和触屏排序。纸张可按像素生成（150 DPI）、按原图打印尺寸，或统一适应 A4、Letter。
 - 结果：file + meta 张数。
 
 ---
@@ -220,10 +227,14 @@
 - 结果：file + meta 编码。
 
 ### `csv-to-json` CSV 转 JSON
-- desc：把 CSV 表格转换成 JSON 数组，自动识别常见编码。
+
+CSV 与 JSON 双向转换最多处理 500 万个数据单元格，按展开后的列数计算，包含缺失字段。单个字段可超过 131,072 个字符。输入文件和导出的 CSV 上限均为 32 MiB。CSV 转 JSON 时每行会重复列名，输出上限为 128 MiB。若要将结果重新导入，请分批控制在 32 MiB 以内。
+
+- desc：把 CSV 表格转换成 JSON 数组，支持自动识别或指定原始编码。
 - icon `table`；accept `.csv`；acceptLabel `CSV`
 - engine `Python`；outputHint `output/documents/`；primary `转换为 JSON`；endpoint `/api/text/csv-to-json`
 - 分隔符支持逗号、分号、Tab 和竖线。选择「JSON 值」可还原布尔值、数组、对象、`null` 等类型，普通表格模式按文本读取数值。
+- 自动识别优先处理 UTF-8 和带 BOM 的 Unicode 文件。遇到可解读为不同内容的旧编码时，需手动选择原始编码。CSV 有未闭合的引号时，会提示出错位置。
 - 结果：file + meta 行数/列数。
 
 ### `json-to-csv` JSON 转 CSV

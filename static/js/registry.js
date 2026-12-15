@@ -13,6 +13,17 @@ export const GROUPS = [
   { id: "text", name: "文本与工具", code: "TXT", icon: "braces", en: "TEXT & TOOLS" },
 ];
 
+const OCR_LANGUAGES = [
+  { value: "eng", label: "英语" },
+  { value: "chi_sim", label: "简体中文" },
+  { value: "chi_tra", label: "繁体中文" },
+  { value: "jpn", label: "日语" },
+  { value: "kor", label: "韩语" },
+  { value: "eng+chi_sim", label: "中英混合" },
+  { value: "eng+chi_tra", label: "英繁混合" },
+  { value: "chi_sim+chi_tra", label: "简繁混合" },
+];
+
 const CSV_DELIMITER = {
   type: "select",
   name: "delimiter",
@@ -348,16 +359,7 @@ export const TOOLS = [
         name: "language",
         label: "识别语言",
         value: "eng",
-        options: [
-          { value: "eng", label: "英语" },
-          { value: "chi_sim", label: "简体中文" },
-          { value: "chi_tra", label: "繁体中文" },
-          { value: "jpn", label: "日语" },
-          { value: "kor", label: "韩语" },
-          { value: "eng+chi_sim", label: "中英混合" },
-          { value: "eng+chi_tra", label: "英繁混合" },
-          { value: "chi_sim+chi_tra", label: "简繁混合" },
-        ],
+        options: OCR_LANGUAGES,
       },
     ],
     result: { preview: "auto", kind: "text" },
@@ -371,7 +373,7 @@ export const TOOLS = [
     keywords: "pdf 合并 merge 拼接 整合 pypdf",
     accept: ".pdf",
     acceptLabel: "PDF · 可添加多个文件",
-    upload: { field: "files", multiple: true },
+    upload: { field: "files", multiple: true, reorder: true },
     endpoint: "/api/pdf/merge",
     body: "multipart",
     engine: "pypdf",
@@ -454,7 +456,19 @@ export const TOOLS = [
     outputHint: "output/documents/",
     primary: "提取文本",
     custom: null,
-    fields: [],
+    fields: [
+      {
+        type: "select", name: "ocr", label: "扫描页识别", value: "off",
+        options: [
+          { value: "off", label: "仅提取已有文字" },
+          { value: "missing", label: "对无文字页使用 OCR" },
+        ],
+      },
+      {
+        type: "select", name: "language", label: "OCR 语言", value: "eng",
+        options: OCR_LANGUAGES, note: "仅在启用扫描页识别时使用。",
+      },
+    ],
     result: { preview: "none", kind: "text" },
   },
   {
@@ -474,7 +488,15 @@ export const TOOLS = [
     primary: "压缩 PDF",
     custom: null,
     fields: [
-      { type: "note", text: "压缩效果取决于 PDF 内部结构，扫描件通常变化不大。" },
+      {
+        type: "select", name: "profile", label: "压缩档位", value: "lossless",
+        options: [
+          { value: "lossless", label: "无损（默认）" },
+          { value: "balanced", label: "扫描件 · 均衡" },
+          { value: "small", label: "扫描件 · 更小体积" },
+        ],
+        note: "扫描件档位可能降低图像清晰度。",
+      },
     ],
     result: { preview: "auto", kind: "file" },
   },
@@ -545,14 +567,24 @@ export const TOOLS = [
     keywords: "图片 pdf 合成 转换 多图 相册 jpg png",
     accept: "image/*",
     acceptLabel: "PNG · JPG · WEBP · BMP · TIFF · GIF",
-    upload: { field: "file", multiple: true },
+    upload: { field: "file", multiple: true, reorder: true },
     endpoint: "/api/image/to-pdf",
     body: "multipart",
     engine: "Pillow",
     outputHint: "output/documents/",
     primary: "生成 PDF",
     custom: null,
-    fields: [],
+    fields: [
+      {
+        type: "select", name: "paper", label: "输出纸张", value: "pixels",
+        options: [
+          { value: "pixels", label: "按像素生成（150 DPI）" },
+          { value: "source", label: "按原图打印尺寸" },
+          { value: "a4", label: "A4 · 适应页面" },
+          { value: "letter", label: "Letter · 适应页面" },
+        ],
+      },
+    ],
     result: { preview: "auto", kind: "file" },
   },
 
@@ -617,7 +649,21 @@ export const TOOLS = [
     outputHint: "output/documents/",
     primary: "转换为 JSON",
     custom: null,
-    fields: [CSV_DELIMITER, CSV_VALUES],
+    fields: [
+      CSV_DELIMITER, CSV_VALUES,
+      {
+        type: "select", name: "encoding", label: "源文件编码", value: "auto",
+        options: [
+          { value: "auto", label: "自动识别" },
+          { value: "utf-8", label: "UTF-8" },
+          { value: "utf-16", label: "UTF-16（带 BOM）" },
+          { value: "gb18030", label: "GB18030 / GBK" },
+          { value: "big5", label: "Big5（繁体中文）" },
+          { value: "shift_jis", label: "Shift-JIS（日语）" },
+          { value: "latin-1", label: "Latin-1" },
+        ],
+      },
+    ],
     result: { preview: "none", kind: "file" },
   },
   {

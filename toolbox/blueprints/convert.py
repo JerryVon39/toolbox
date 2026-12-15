@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import json
 import math
-import threading
 import time
 from functools import partial
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from uuid import uuid4
 
-from flask import Blueprint, current_app, request
+from flask import Blueprint, request
 
-from .. import capabilities, config, jobs, storage
+from .. import capabilities, config, jobs, media_tasks, storage
 from ..helpers import (
     ToolError,
     format_size,
@@ -26,6 +22,7 @@ from ..helpers import (
     tool_route,
 )
 from ..subprocess_utils import ensure_success, media_duration, run
+from ..media_tasks import run_with_progress as _run_with_progress
 
 bp = Blueprint("convert", __name__)
 
@@ -61,22 +58,37 @@ _TEXT_SUBTITLE_CODECS = {
 }
 
 
+def _probe_tracks(path, execute):
+    probe = capabilities.ffprobe_executable()
+    if not probe:
+        return None
+    result = execute(
+        [probe, "-v", "error", "-show_entries",
+         "stream=index,codec_name,codec_type:stream_tags=filename,mimetype:stream_disposition=default",
+         "-of", "json", str(path)],
+        timeout=15,
+    )
+    ensure_success(result, "读取媒体轨道")
+    return json.loads(result.stdout).get("streams", [])
+
+
+def _attachment_warning(target, dropped):
+    return f"{target.upper()} 输出省略了 {dropped} 个不兼容的附件（可能包含字幕字体）。"
+
+
 def _video_stream_args(path, target: str, execute=run) -> tuple[list[str], list[str]]:
     args = ["-map", "0:V:0?", "-map", "0:a?"]
     subtitle_encoder = _VIDEO_SUBTITLE_ENCODERS.get(target)
-    probe = capabilities.ffprobe_executable()
-    if not probe:
+    tracks = _probe_tracks(path, execute)
+    if tracks is None:
         if subtitle_encoder:
-            encoder = "copy" if target == "mkv" else subtitle_encoder
-            return args + ["-map", "0:s?", "-codec:s", encoder], []
-        return args, [f"缺少 FFprobe，无法检查源视频的字幕轨。{target.upper()} 输出仅包含音视频。"]
-    result = execute(
-        [probe, "-v", "error", "-select_streams", "s",
-         "-show_entries", "stream=index,codec_name:stream_disposition=default", "-of", "json", str(path)],
-        timeout=15,
-    )
-    ensure_success(result, "读取字幕轨")
-    streams = json.loads(result.stdout).get("streams", [])
+            if target == "mkv":
+                return args + ["-map", "0:s?", "-codec:s", "copy", "-map", "0:t?", "-codec:t", "copy"], []
+            return args + ["-map", "0:s?", "-codec:s", subtitle_encoder], [
+                "缺少 FFprobe，无法检查输出是否省略了源视频附件。"
+            ]
+        return args, [f"缺少 FFprobe，无法检查源视频的字幕轨和附件。{target.upper()} 输出仅包含音视频。"]
+    streams = [track for track in tracks if track.get("codec_type") == "subtitle"]
     kept = 0
     for stream in streams:
         codec = stream.get("codec_name")
@@ -94,6 +106,17 @@ def _video_stream_args(path, target: str, execute=run) -> tuple[list[str], list[
         kept += 1
     dropped = len(streams) - kept
     warnings = [f"{target.upper()} 输出省略了 {dropped} 条不兼容的字幕轨。"] if dropped else []
+    attachments = [track for track in tracks if track.get("codec_type") == "attachment"]
+    compatible = [
+        track for track in attachments
+        if target == "mkv" and track.get("tags", {}).get("mimetype", "").strip()
+    ]
+    for track in compatible:
+        args += ["-map", f"0:{track['index']}"]
+    if compatible:
+        args += ["-codec:t", "copy"]
+    if len(attachments) > len(compatible):
+        warnings.append(_attachment_warning(target, len(attachments) - len(compatible)))
     return args, warnings
 
 
@@ -136,50 +159,8 @@ def _conversion_upload():
     return upload.filename, target, storage.save_upload(upload, safe_ext(upload.filename, "bin")), tool_info
 
 
-class _ConversionCancelled(Exception):
-    pass
-
-
-def _check_cancelled(task_id):
-    task = jobs.get(task_id)
-    if task is None or task["status"] == "cancelling":
-        raise _ConversionCancelled()
-
-
-def _run_with_progress(cmd, execute, task_id, duration):
-    offset = 0
-    pending = b""
-    seconds = 0.0
-    with TemporaryDirectory(prefix="toolbox-convert-progress-") as directory:
-        progress_path = Path(directory) / "progress.txt"
-
-        def read_progress():
-            nonlocal offset, pending, seconds
-            try:
-                with progress_path.open("rb") as source:
-                    source.seek(offset)
-                    chunk = source.read()
-                    offset = source.tell()
-            except FileNotFoundError:
-                return
-            *lines, pending = (pending + chunk).split(b"\n")
-            for line in lines:
-                key, _, value = line.strip().partition(b"=")
-                if key == b"out_time_us" and value.isdigit():
-                    seconds = max(seconds, int(value) / 1_000_000)
-            if lines:
-                progress = min(0.99, seconds / duration) if duration else None
-                jobs.update(task_id, processed_seconds=round(seconds, 2), progress=progress)
-
-        command = [cmd[0], "-nostdin", "-nostats", "-loglevel", "error",
-                   "-progress", "file:" + str(progress_path), *cmd[1:]]
-        result = execute(command, timeout=config.TIMEOUT_FFMPEG, on_tick=read_progress)
-        read_progress()
-        return result
-
-
 def _convert_file(upload_path, filename, target, tool_info, task_id=None):
-    execute = partial(run, check=partial(_check_cancelled, task_id)) if task_id else run
+    execute = media_tasks.monitored(task_id, run)
     out_name = f"{safe_stem(filename)}_convert_{make_id()}.{target}"
     out_path = storage.pending_output_path("conversions", out_name)
     try:
@@ -188,6 +169,10 @@ def _convert_file(upload_path, filename, target, tool_info, task_id=None):
         warnings = []
         if target in config.AUDIO_FORMATS:
             cmd += ["-vn", *_AUDIO_CODEC_ARGS[target]]
+            tracks = _probe_tracks(upload_path, execute)
+            attachments = sum(track.get("codec_type") == "attachment" for track in tracks or ())
+            if attachments:
+                warnings.append(_attachment_warning(target, attachments))
         else:
             stream_args, warnings = _video_stream_args(upload_path, target, execute)
             cmd += [*stream_args, *_VIDEO_CODEC_ARGS[target]]
@@ -210,8 +195,7 @@ def _convert_file(upload_path, filename, target, tool_info, task_id=None):
             )
 
         elapsed = round(time.perf_counter() - started, 1)
-        if task_id and not jobs.transition(task_id, "processing", status="publishing", stage="publishing"):
-            raise _ConversionCancelled()
+        media_tasks.begin_publish(task_id)
         entry = storage.publish_output("conversions", out_path)
         meta = [
             {"label": "格式", "value": target.upper()},
@@ -245,74 +229,21 @@ def convert():
         storage.remove_quietly(upload_path)
 
 
-def _conversion_worker(app, task_id, upload_path, filename, target, tool_info):
-    with app.app_context():
-        try:
-            data = _convert_file(upload_path, filename, target, tool_info, task_id)
-        except _ConversionCancelled:
-            final = {"status": "cancelled"}
-        except ToolError as exc:
-            final = {"status": "error", "error": exc.message}
-        except Exception:
-            app.logger.exception("后台转换失败：%s", task_id)
-            final = {"status": "error", "error": "转换失败，请检查文件或查看日志。"}
-        else:
-            final = {"status": "done", "progress": 1.0, "result": data}
-        finally:
-            storage.remove_quietly(upload_path)
-        if not jobs.transition(task_id, "processing", **final):
-            if not jobs.transition(task_id, "cancelling", status="cancelled"):
-                jobs.update(task_id, **final)
-
-
 @bp.post("/api/ffmpeg/convert/jobs")
 @tool_route
 def start_conversion():
     filename, target, upload_path, tool_info = _conversion_upload()
-    task_id = uuid4().hex
-    try:
-        jobs.create(task_id, {
-            "kind": "conversion", "stage": "preparing", "progress": None, "processed_seconds": 0,
-        })
-        threading.Thread(
-            target=_conversion_worker,
-            args=(current_app._get_current_object(), task_id, upload_path, filename, target, tool_info),
-            daemon=True,
-        ).start()
-    except Exception:
-        jobs.remove(task_id)
-        storage.remove_quietly(upload_path)
-        raise
+    task_id = media_tasks.start("conversion", partial(_convert_file, upload_path, filename, target, tool_info), upload_path)
     return ok({"task_id": task_id}, "已提交转换任务", status=202)
-
-
-def _conversion_task(task_id):
-    task = jobs.get(task_id)
-    if task is None or task.get("kind") != "conversion":
-        raise ToolError("转换任务不存在，可能已过期或工具箱已重启。", "task_not_found", 404)
-    return task
 
 
 @bp.get("/api/ffmpeg/convert/jobs/<task_id>")
 @tool_route
 def conversion_status(task_id):
-    task = _conversion_task(task_id)
-    data = {key: task.get(key) for key in (
-        "status", "stage", "progress", "processed_seconds", "duration_seconds", "error",
-    )}
-    if task["status"] == "done":
-        result = task["result"]
-        file = result["files"][0]
-        if not storage.resolve_output_file(file["category"], file["name"]).is_file():
-            raise ToolError("转换结果已被删除。", "file_not_found", 404)
-        data["result"] = result
-    data["elapsed_seconds"] = round((task.get("finished_at") or time.time()) - task["created_at"], 1)
-    return ok(data, "转换任务状态")
+    return ok(media_tasks.status(task_id, "conversion"), "转换任务状态")
 
 
 @bp.delete("/api/ffmpeg/convert/jobs/<task_id>")
 @tool_route
 def cancel_conversion(task_id):
-    _conversion_task(task_id)
-    jobs.transition(task_id, "processing", status="cancelling")
-    return ok({"status": _conversion_task(task_id)["status"]}, "转换任务状态")
+    return ok({"status": media_tasks.cancel(task_id, "conversion")}, "转换任务状态")
