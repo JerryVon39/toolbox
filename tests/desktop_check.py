@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -221,6 +222,36 @@ def check_transcription(page, data: Path, sample: Path) -> None:
     print("PASS pythonw Whisper base transcription, SRT handoff and burn")
 
 
+def check_startup(stage: Path, data: Path, size_mib: int) -> None:
+    """Run the CI probe inside a disposable copy, without a DevTools TCP listener."""
+    copy = data.parent / "startup-app"
+    shutil.copytree(stage, copy)
+    probe = Path(__file__).with_name("desktop_startup.js")
+    shutil.copyfile(probe, copy / "static" / "js" / probe.name)
+    template = copy / "templates" / "index.html"
+    script = f'<script type="module" src="/static/js/{probe.name}?size={size_mib}"></script>'
+    html = template.read_text(encoding="utf-8")
+    template.write_text(html.replace("</body>", script + "</body>"), encoding="utf-8")
+    expected = hashlib.sha256()
+    for _ in range(size_mib):
+        expected.update(bytes(range(256)) * 4096)
+    process = launch(copy, data)
+    try:
+        deadline = time.monotonic() + 60
+        while process.poll() is None and time.monotonic() < deadline:
+            prefs = json.loads((data / "preferences.json").read_text(encoding="utf-8"))
+            result = prefs.get("params.desktop-check")
+            if result is not None:
+                assert result.get("digest") == expected.hexdigest(), result
+                assert_no_listener(set(process_tree(process.pid)))
+                print(f"PASS desktop UI, saved data and {size_mib} MiB in-memory upload without DevTools")
+                return
+            time.sleep(0.25)
+        raise RuntimeError(f"Desktop startup probe did not finish (exit={process.poll()})")
+    finally:
+        stop(copy, data, process)
+
+
 def check_webview(stage: Path, data: Path, size_mib: int, startup_only: bool = False,
                   speech_sample: Path | None = None) -> None:
     documents = data / "output" / "documents"
@@ -232,6 +263,9 @@ def check_webview(stage: Path, data: Path, size_mib: int, startup_only: bool = F
         "items": [{"id": "previous-test", "tool": "pdf-extract", "tool_name": "PDF",
                    "title": "Previous result", "files": [{"category": "documents", "name": "previous.txt"}]}],
     }), encoding="utf-8")
+    if startup_only:
+        check_startup(stage, data, size_mib)
+        return
     devtools = free_local_port()
     process = launch(stage, data, devtools)
     try:
@@ -263,8 +297,6 @@ def check_webview(stage: Path, data: Path, size_mib: int, startup_only: bool = F
             print("PASS existing preferences, history and output retained")
             assert_no_listener(set(process_tree(process.pid)) | {health["pid"]}, devtools)
             check_large_upload(page, data, size_mib)
-            if startup_only:
-                return
             check_pdf(page)
             check_subtitle_and_media(page)
             check_conversion_job(page)
@@ -280,7 +312,7 @@ def main() -> None:
     parser.add_argument("stage", type=Path, help="unpacked Toolbox application directory")
     parser.add_argument("--upload-mib", type=int, default=32)
     parser.add_argument("--speech-sample", type=Path, help="short spoken recording for a build with Whisper and base")
-    parser.add_argument("--startup-only", action="store_true", help="check the window, existing data and native upload without media engines")
+    parser.add_argument("--startup-only", action="store_true", help="check the window, saved data and in-memory upload without DevTools or media engines")
     args = parser.parse_args()
     stage = args.stage.resolve()
     if os.name != "nt" or not (stage / "Toolbox.exe").is_file():
