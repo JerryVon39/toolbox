@@ -507,8 +507,8 @@ def check_capabilities(ctx: Ctx):
     if not isinstance(engines, list):
         raise AssertionError("capabilities.engines 不是数组")
     ids = [e.get("id") for e in engines if isinstance(e, dict)]
-    if len(ids) != 4 or set(ids) != {"whisper", "ffmpeg", "pandoc", "tesseract"}:
-        raise AssertionError("capabilities.engines 应仅含四个本机引擎，实际 %r" % ids)
+    if len(ids) != 5 or set(ids) != {"whisper", "ffmpeg", "ffprobe", "pandoc", "tesseract"}:
+        raise AssertionError("capabilities.engines 应含五个本机引擎，实际 %r" % ids)
     for engine in engines:
         for key in ("id", "name", "available", "version", "detail", "hint"):
             if key not in engine:
@@ -637,10 +637,10 @@ def check_doc_formats(ctx: Ctx):
 def check_ocr_languages(ctx: Ctx):
     data = jdata(ctx.get("/api/ocr/languages"), "/api/ocr/languages")
     languages = data.get("languages")
-    if not isinstance(languages, list) or not languages:
-        raise AssertionError("ocr.languages 缺失或为空")
-    if "eng" not in [str(x) for x in languages]:
-        raise AssertionError("ocr.languages 缺少 eng：%r" % (languages,))
+    if not isinstance(languages, list) or any(not isinstance(x, str) for x in languages):
+        raise AssertionError("ocr.languages 应为实际检测到的语言列表")
+    if not _engine_status(ctx, "tesseract").get("available") and languages:
+        raise AssertionError("未安装 Tesseract 时不应报告已安装的语言")
     ctx.ocr_languages = languages
 
 

@@ -57,7 +57,7 @@ def health():
 @bp.get("/api/capabilities")
 @tool_route
 def capabilities_view():
-    return ok(capabilities.probe(), "能力探测完成")
+    return ok(capabilities.probe(force=request.args.get("refresh") == "1"), "能力探测完成")
 
 
 # ── 历史记录 ───────────────────────────────────────────────

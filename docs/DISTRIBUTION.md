@@ -7,6 +7,8 @@
 
 ## 1. 使用方式
 
+从 [GitHub 稳定版](https://github.com/JerryVon39/toolbox/releases/latest) 下载时，文件名带 Core 或 Whisper。两种公开版均需要自行安装外部引擎，缺少 WebView2 时需联网补装。下文未标注版本类型的文件名对应开发者本地标准构建。
+
 ### 1.1 安装包（推荐给普通用户）
 
 1. 下载 `Toolbox-Setup-<版本>-x64.exe`，双击安装（**无需管理员权限**，装到当前用户目录）。
@@ -198,3 +200,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 | 静默安装 | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=…` → exit 0，5652 个文件 / 710 MB，`runtime\python.exe`、`bin\ffmpeg.exe`、`bin\pandoc.exe`、`bin\tesseract.exe`、`bin\tessdata`、启动脚本齐全 |
 | 静默卸载 | `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES` → exit 0，安装目录被完全删除（修复了旧版 `InitializeUninstall` 在静默模式仍弹确认框导致挂起的问题） |
 | 自动化回归 | `tests/run_all.ps1` → fixtures 11 / 静态检查 0 / unit 75（1 skip） / API 68 / UI 95，exit 0 |
+
+## GitHub 公开发行候选包
+
+在 Windows x64 上准备 Python 3.10+、PowerShell 7 和 Inno Setup 6。安装构建依赖后，在仓库根目录运行以下命令。脚本不提交、不上传也不创建标签。
+
+```powershell
+py scripts/build_public.py --edition Both
+```
+
+- 输出到 `dist/public-<版本>/assets`。Core 生成安装包和便携 ZIP，Whisper 生成带 base 模型的便携 ZIP。只需要其中一种时指定 `--edition Core` 或 `--edition Whisper`。用 `--out` 指定新目录，脚本拒绝覆盖旧目录。构建中间文件和 pending 目录不用于上传。
+- 默认下载独立 Python 并安装依赖。也可通过 `--core-runtime` 和 `--whisper-runtime` 指定经过审核、已安装完整依赖的独立 Python 目录，勿使用日常开发环境。使用缓存模型时设置 `TOOLBOX_WHISPER_DIR` 指向含 base.pt 的目录。
+- 构建时跳过本机外部引擎，核对 Python 依赖清单、许可文件和模型。依赖有增减时先检查来源与分发要求，再更新脚本清单。每个压缩包包含 `COMPONENTS.txt`。检查 [第三方说明](../THIRD_PARTY_NOTICES.md) 和 [发布准备](OPEN_SOURCE.md)。
+- 在隔离 Windows 环境验证安装、升级、卸载和两种便携包。无外部引擎时检查 15 项内置工具，补齐引擎后用真实音频检查转写与烧录。只将 assets 中的文件放入 Release，核对标签、版本及 SHA-256 后手动发布。

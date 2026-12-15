@@ -1930,6 +1930,49 @@ class TesseractLanguagesTessdataTests(unittest.TestCase):
         self.assertEqual(captured["env"].get("TESSDATA_PREFIX"), str(tessdata))
 
 
+class EngineDiagnosticsTests(unittest.TestCase):
+    def tearDown(self):
+        capabilities.invalidate()
+
+    def test_missing_broken_and_no_languages(self):
+        with mock.patch.object(capabilities, "_which", return_value=None):
+            data = capabilities.probe(force=True)
+            self.assertEqual(capabilities.tesseract_languages(), [])
+            missing = next(item for item in data["engines"] if item["id"] == "ffprobe")
+            self.assertFalse(missing["found"])
+            self.assertFalse(missing["available"])
+        with mock.patch.object(capabilities, "_which", return_value="broken"), mock.patch.object(
+            capabilities, "_run_version", return_value=""
+        ):
+            broken = capabilities.get_engine("ffprobe", force=True)
+            self.assertTrue(broken["found"])
+            self.assertFalse(broken["available"])
+            self.assertIn("检查失败", broken["hint"])
+
+    def test_filter_and_language_refresh(self):
+        def answer(cmd, **kwargs):
+            output = "eng" if "--list-langs" in cmd else " ... ass V->V Render ASS"
+            return mock.Mock(returncode=0, stdout=output, stderr="")
+
+        with mock.patch.object(capabilities, "_which", return_value="program"), mock.patch.object(
+            capabilities, "_run_version", return_value="1.2"
+        ), mock.patch.object(capabilities, "run", side_effect=answer) as runner:
+            first = capabilities.probe(force=True)
+            self.assertFalse(capabilities.get_engine("ffmpeg")["subtitles"])
+            self.assertEqual(capabilities.get_engine("tesseract")["languages"], ["eng"])
+            first["engines"].clear()
+            self.assertEqual(len(capabilities.probe()["engines"]), 5)
+            self.assertEqual(runner.call_count, 2)
+            runner.side_effect = lambda cmd, **kw: mock.Mock(
+                returncode=0, stderr="", stdout="chi_sim" if "--list-langs" in cmd else " ... subtitles V->V Render"
+            )
+            self.assertTrue(capabilities.get_engine("ffmpeg", force=True)["subtitles"])
+            self.assertEqual(capabilities.tesseract_languages(), ["chi_sim"])
+        with mock.patch.object(capabilities, "_which", return_value=None):
+            self.assertEqual(capabilities.get_engine("tesseract", force=True)["languages"], [])
+            self.assertEqual(capabilities.tesseract_languages(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

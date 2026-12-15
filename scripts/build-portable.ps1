@@ -445,6 +445,11 @@ pause >nul
 '@
     }
 
+    $engineInstructions = if ($SkipEngines) {
+        "本包未附外部引擎。请在首页打开「管理引擎」查看安装说明。音视频和转写需 FFmpeg 与 FFprobe，文档转换需 Pandoc，OCR 需 Tesseract 与语言包。"
+    } else {
+        "内置引擎以首页检测结果为准。缺少的组件可通过「管理引擎」查看安装说明。"
+    }
     $speechInstructions = if ($IncludeWhisper) {
         "  本包包含 Whisper 语音识别组件，内置模型：$WhisperModels。选用其他未缓存的模型时需要联网下载。"
     } else {
@@ -466,8 +471,8 @@ $webViewInstructions
   %LOCALAPPDATA%\Toolbox\logs       运行日志
   %LOCALAPPDATA%\Toolbox\models     本地模型（含 Whisper 缓存）
 
-内置引擎
-  ffmpeg / ffprobe、pandoc、tesseract（含常见语言包）
+引擎与可选功能
+  $engineInstructions
   缺失的引擎只影响对应工具，其余工具照常可用。
 $speechInstructions
 
@@ -509,8 +514,7 @@ function Invoke-SmokeTest([string]$StageDir) {
         $caps = Get-Content -Raw -Encoding UTF8 -LiteralPath $stdout | ConvertFrom-Json
         if (-not $caps.ok) { throw "桌面后端未返回引擎状态，请检查 $dataDir\logs" }
         $failed = @($caps.data.engines | Where-Object {
-            $_.id -in @("ffmpeg", "pandoc", "tesseract") -and $_.available -and
-                [string]::IsNullOrWhiteSpace($_.version)
+            -not $SkipEngines -and $_.found -and -not $_.available
         })
         if ($failed.Count) {
             throw ("引擎版本探测失败：" + ($failed.name -join ", ") + "。请检查 $dataDir\logs")
@@ -518,8 +522,8 @@ function Invoke-SmokeTest([string]$StageDir) {
         $engines = ($caps.data.engines | ForEach-Object { "$($_.name)=$($_.available)" }) -join " "
         Write-OK "冒烟测试通过：version=$($caps.data.app.version) engines[$engines]"
         if (-not $SkipEngines) {
-            $missing = @($caps.data.engines | Where-Object { -not $_.available })
-            if ($missing.Count -gt 1) {
+            $missing = @($caps.data.engines | Where-Object { $_.id -ne "whisper" -and -not $_.available })
+            if ($missing.Count -gt 0) {
                 Write-Warning ("包内仍有引擎缺失：" + (($missing | ForEach-Object { $_.name }) -join ", "))
             }
         }

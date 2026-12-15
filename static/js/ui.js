@@ -494,6 +494,7 @@ export function kbd(text) {
 export const EXPECTED_ENGINE_LIST = [
   { id: "whisper", name: "Whisper" },
   { id: "ffmpeg", name: "FFmpeg" },
+  { id: "ffprobe", name: "FFprobe" },
   { id: "pandoc", name: "Pandoc" },
   { id: "tesseract", name: "Tesseract" },
 ];
@@ -509,7 +510,7 @@ function engineVersionText(engine, mode) {
   if (mode === "probing") return "…";
   if (mode === "error") return "—";
   if (engine.available === true) return engine.version || "";
-  return "未安装";
+  return engine.found ? "检测失败" : "未安装";
 }
 
 /**

@@ -10,7 +10,7 @@ Toolbox 是面向 Windows 的本地多媒体和文档工具箱。源码运行使
 
 ## Windows 二进制发行
 
-Windows 安装包和便携包单独准备，不随源码提交。核对实际打包的 FFmpeg、FFprobe、Pandoc、Tesseract、Python、Python 依赖和 WebView2 文件，收集对应的版本、来源、再分发许可和附带声明。
+优先使用 [公开发行构建脚本](DISTRIBUTION.md#github-公开发行候选包) 生成 Core 和 Whisper 两个版本的附件。Windows 安装包和便携包单独准备，不随源码提交。核对实际打包的 FFmpeg、FFprobe、Pandoc、Tesseract、Python、Python 依赖和 WebView2 文件，收集对应的版本、来源、再分发许可和附带声明。
 
 当前本机使用的 FFmpeg 是启用了 GPL 和 version3 的构建。公开发布带该构建的安装包或 ZIP 前，需要准备与实际二进制对应的源码、构建配置及许可说明。发布时记录每个产物的 SHA-256，并从干净环境重新验证。参见 [FFmpeg 许可与分发说明](https://ffmpeg.org/legal.html) 和 [Windows 构建说明](DISTRIBUTION.md)。
 

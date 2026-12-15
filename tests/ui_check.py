@@ -178,6 +178,16 @@ class UI:
         return scroll_width > client_width + 2, scroll_width, client_width
 
 
+def abort_pending(routes):
+    """Release artificial delays even if the client cancelled its request first."""
+    for route in routes:
+        try:
+            route.abort()
+        except PWError as exc:
+            if "Route is already handled" not in str(exc):
+                raise
+
+
 def guarded(ui: UI, filename: str, fn):
     """失败时补一张截图再抛出，便于定位视觉问题。"""
 
@@ -212,9 +222,9 @@ def check_home(ui: UI):
             "首页工具网格数量 %d != 5" % page.locator(".home-tools .tool-grid").count()
         )
     system_items = page.locator(".system-strip .system-item")
-    if system_items.count() != 4:
+    if system_items.count() != 5:
         raise AssertionError(
-            "系统状态条应有四个引擎，实际 %d 项" % system_items.count()
+            "系统状态条应有五个引擎，实际 %d 项" % system_items.count()
         )
     assert not page.locator("[data-assistant-open], #assistant").count()
     if page.locator("#homeSearch").count() < 1:
@@ -690,11 +700,15 @@ def check_image_batch(ui: UI):
     requests = []
     path = "**/api/image/resize"
 
+    pending = []
+
     def stall_after_first(route):
         body = route.request.post_data_buffer or b""
         requests.extend(re.findall(rb'filename="([^"]+)"', body))
         if len(requests) == 1:
             route.continue_()
+        else:
+            pending.append(route)
 
     page.route(path, stall_after_first)
     try:
@@ -732,6 +746,7 @@ def check_image_batch(ui: UI):
         switch_tool("image-resize")
         assert page.locator(".file-queue-item").count() == 0
     finally:
+        abort_pending(pending)
         page.unroute(path, stall_after_first)
 
 
@@ -1050,9 +1065,10 @@ def check_cancel(ui: UI):
     file_input.set_input_files(str(H.fixture("sample.png")))
     page.wait_for_timeout(400)
 
+    pending = []
+
     def stall(route):
-        # 故意不 continue/fulfill：模拟后端长时间处理，让前端停留在运行中。
-        return None
+        pending.append(route)
 
     page.route("**/api/image/convert", stall)
     try:
@@ -1098,6 +1114,7 @@ def check_cancel(ui: UI):
             raise AssertionError("取消后输入文件被清空（用户无法直接重试）")
         ui.shot("result-cancelled.png")
     finally:
+        abort_pending(pending)
         page.unroute("**/api/image/convert", stall)
 
 
@@ -1672,6 +1689,54 @@ def check_conversion_resume(ui: UI):
         page.unroute(task_path, poll)
 
 
+def mock_engines(route):
+    refreshed = "refresh=1" in route.request.url
+    engines = [
+        {"id": name.lower(), "name": name, "available": refreshed or name != "FFprobe",
+         "version": "1.0", "hint": "请安装 " + name}
+        for name in ("Whisper", "FFmpeg", "FFprobe", "Tesseract", "Pandoc")
+    ]
+    engines[1]["subtitles"] = refreshed
+    engines[3]["languages"] = ["eng", "chi_sim"] if refreshed else ["eng"]
+    route.fulfill(json={"ok": True, "data": {"engines": engines, "whisper": {"models": []}}})
+
+
+def check_engine_management(ui: UI):
+    page = ui.page
+    pattern = "**/api/capabilities*"
+    page.route(pattern, mock_engines)
+    try:
+        ui.goto("/?qa=engines#/", ".home")
+        expect(page.locator('.tool-card[data-tool="extract-frames"]')).to_contain_text("FFprobe")
+        expect(page.locator('.tool-card[data-tool="burn-subtitles"]')).to_contain_text("libass")
+        expect(page.locator('.tool-card[data-tool="subtitle-convert"] .engine-issue')).to_be_hidden()
+        page.locator(".home-engines .engine-link").click()
+        expect(page.locator(".engine-row")).to_have_count(5)
+        page.keyboard.press("Escape")
+        expect(page.locator(".engine-dialog")).to_have_count(0)
+        page.locator('.tool-card[data-tool="pdf-extract"]').click()
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("text.pdf")))
+        page.locator("#field-language").select_option("chi_sim")
+        page.locator("#field-ocr").select_option("missing")
+        expect(page.locator(".engine-note")).to_contain_text("简体中文")
+        expect(page.locator("[data-run]")).to_be_disabled()
+        page.locator("#field-ocr").select_option("off")
+        expect(page.locator("[data-run]")).to_be_enabled()
+        page.locator("#field-ocr").select_option("missing")
+        page.locator(".engine-note button").click()
+        page.get_by_role("button", name="重新检测").click()
+        expect(page.locator(".engine-dialog [role=status]")).to_contain_text("24 / 24")
+        page.keyboard.press("Escape")
+        expect(page.locator("[data-run]")).to_be_enabled()
+        expect(page.locator("#field-language")).to_have_value("chi_sim")
+        page.evaluate("location.hash = '#/'")
+        expect(page.locator(".home")).to_be_visible()
+        expect(page.locator(".tool-card .engine-issue:visible")).to_have_count(0)
+    finally:
+        page.unroute(pattern)
+        ui.goto("/", ".home")
+
+
 def check_transcription_resume(ui: UI):
     page = ui.page
     start_path = "**/api/transcribe"
@@ -1697,8 +1762,9 @@ def check_transcription_resume(ui: UI):
     page.route(model_path, lambda route: respond(route, {
         "package_available": True, "current": "base", "models": [{"name": "base", "cached": True}],
     }))
+    page.route("**/api/capabilities*", mock_engines)
     try:
-        ui.goto("/#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
+        ui.goto("/?qa=transcribe#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
         page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
         page.locator("[data-run]").click()
         expect(page.locator("[data-status]")).to_contain_text("40%")
@@ -1713,6 +1779,7 @@ def check_transcription_resume(ui: UI):
         assert state["submitted"] == 1
         assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
     finally:
+        page.unroute("**/api/capabilities*")
         page.evaluate("sessionStorage.removeItem('toolbox.task.transcribe')")
         page.unroute(start_path)
         page.unroute(status_path)
@@ -1740,8 +1807,9 @@ def check_transcription_cancel_and_replace(ui: UI):
     page.route("**/api/models", lambda route: route.fulfill(json={"ok": True, "data": {
         "package_available": True, "current": "base", "models": [{"name": "base", "cached": True}],
     }}))
+    page.route("**/api/capabilities*", mock_engines)
     try:
-        ui.goto("/#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
+        ui.goto("/?qa=transcribe#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
         for number, name in enumerate(("first.wav", "second.wav"), 1):
             page.locator("#primary-file-input").set_input_files({
                 "name": name, "mimeType": "audio/wav", "buffer": H.fixture("sample.wav").read_bytes(),
@@ -1753,6 +1821,7 @@ def check_transcription_cancel_and_replace(ui: UI):
             expect(page.locator("[data-status]")).to_contain_text("已取消等待")
             assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
     finally:
+        page.unroute("**/api/capabilities*")
         page.evaluate("sessionStorage.removeItem('toolbox.task.transcribe')")
         page.unroute(start_path)
         page.unroute(status_path)
@@ -1766,9 +1835,10 @@ def check_global_progress_reset(ui: UI):
     page.locator('.tool-view input[type="file"]').first.set_input_files(str(H.fixture("sample.png")))
     page.wait_for_timeout(500)
 
+    pending = []
+
     def stall(route):
-        # 拖住请求，模拟长任务进行中（不响应即挂起）。
-        return None
+        pending.append(route)
 
     page.route("**/api/image/convert", stall)
     try:
@@ -1789,6 +1859,7 @@ def check_global_progress_reset(ui: UI):
             raise AssertionError("切换路由后旧工作台的取消按钮仍残留在 DOM")
         ui.shot("global-progress-reset.png", full_page=False)
     finally:
+        abort_pending(pending)
         page.unroute("**/api/image/convert", stall)
 
 
@@ -2213,6 +2284,7 @@ def main(argv=None) -> int:
                 guarded(ui, "r2-progress", lambda: check_global_progress_reset(ui)),
             )
             reporter.check("全局进度条回归 console 无 error", lambda: ui.check_no_console("全局进度条回归", index))
+            reporter.check("引擎管理、缺件提示与重新检测", lambda: check_engine_management(ui))
             index = ui.step("conversion-resume")
             reporter.check("后台转码切换恢复、刷新恢复与取消", lambda: check_conversion_resume(ui))
             reporter.check("语音识别切换和刷新恢复同一任务", lambda: check_transcription_resume(ui))

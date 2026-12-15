@@ -3,12 +3,12 @@
  * recent history and the grouped tool card grid.
  */
 
-import { groupedTools, TOOL_COUNT } from "./registry.js";
+import { openEngines, toolIssue, watchEngines } from "./engines.js";
+import { getTool, groupedTools, TOOL_COUNT } from "./registry.js";
 import {
   h,
   iconEl,
   renderEngineStatus,
-  toast,
 } from "./ui.js";
 import { fetchCapabilities } from "./api.js";
 import { getHistoryItems, renderHistoryList } from "./history.js";
@@ -27,7 +27,8 @@ function toolCard(tool) {
     h("span", { class: "tool-card-icon", "aria-hidden": "true" }, iconEl(tool.icon, 18)),
     h("span", { class: "tool-card-body" },
       h("span", { class: "tool-card-name" }, tool.name),
-      h("span", { class: "tool-card-desc" }, tool.desc)
+      h("span", { class: "tool-card-desc" }, tool.desc),
+      h("span", { class: "engine-issue", hidden: true })
     ),
     h("span", { class: "tool-card-go", "aria-hidden": "true" }, iconEl("arrow-right", 16))
   );
@@ -82,22 +83,6 @@ function recentSection() {
   return { section, list, count };
 }
 
-async function loadEngines(strip, note, token) {
-  try {
-    const data = await fetchCapabilities();
-    if (token !== renderToken) return;
-    renderEngineStatus(strip, data && data.engines, { variant: "strip" });
-    if (note) note.hidden = true;
-  } catch (error) {
-    if (token !== renderToken) return;
-    renderEngineStatus(strip, null, { variant: "strip", mode: "error" });
-    if (note) {
-      note.hidden = false;
-      note.textContent = "无法连接本机服务。请重新打开工具箱。";
-    }
-  }
-}
-
 async function loadRecent(recent, token) {
   try {
     const items = await getHistoryItems();
@@ -134,7 +119,9 @@ export function renderHome(container) {
         searchButton()
       ),
       h("div", { class: "home-engines" },
-        h("h2", { class: "home-engines-title" }, "引擎状态"),
+        h("div", { class: "engine-heading" },
+          h("h2", { class: "home-engines-title" }, "引擎状态"),
+          h("button", { class: "engine-link", type: "button", onClick: openEngines }, "管理引擎")),
         strip,
         engineNote
       )
@@ -145,17 +132,27 @@ export function renderHome(container) {
 
   container.replaceChildren(home);
 
-  loadEngines(strip, engineNote, token);
+  function update(data) {
+    if (disposed) return;
+    renderEngineStatus(strip, data.engines, { variant: "strip" });
+    engineNote.hidden = true;
+    home.querySelectorAll(".tool-card").forEach(card => {
+      const issue = card.querySelector(".engine-issue");
+      issue.textContent = toolIssue(getTool(card.dataset.tool), data);
+      issue.hidden = !issue.textContent;
+    });
+  }
+  const unsubscribe = watchEngines(update);
+  fetchCapabilities().then(update).catch(() => {
+    if (disposed) return;
+    renderEngineStatus(strip, null, { variant: "strip", mode: "error" });
+    engineNote.hidden = false;
+    engineNote.textContent = "检测失败，请打开引擎管理重试。";
+  });
   loadRecent(recent, token);
 
-  // A single friendly toast if the API is down helps people understand why
-  // the engine LEDs and recent list stay empty.
-  fetchCapabilities().catch(() => {
-    if (token !== renderToken || disposed) return;
-    toast("无法连接本机服务。请重新打开工具箱。", { type: "error" });
-  });
-
   return () => {
+    unsubscribe();
     disposed = true;
     renderToken += 1;
   };

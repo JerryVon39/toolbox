@@ -1,0 +1,40 @@
+name: 报告故障
+description: 安装、启动、文件处理或界面遇到问题
+title: "[故障] "
+body:
+  - type: markdown
+    attributes:
+      value: 这是公开讨论区。请先删除真实文件内容、用户名、本地路径和其他隐私信息。建议使用合成样本复现。
+  - type: input
+    id: version
+    attributes:
+      label: Toolbox 与 Windows 版本
+      placeholder: 例如 Toolbox 2.3.2，Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: edition
+    attributes:
+      label: 运行方式
+      options:
+        - Core 安装版
+        - Core 便携版
+        - Whisper 便携版
+        - 自行构建或从源码运行
+        - 其他或不确定
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 如何复现
+      description: 请列出使用的工具、文件格式与大致大小、所选参数和操作步骤。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 期望结果和实际结果
+      description: 如出现错误，请附上脱敏后的错误提示和相关引擎状态。
+    validations:
+      required: true

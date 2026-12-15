@@ -1,0 +1,22 @@
+name: 功能建议
+description: 建议新增工具或改进现有操作
+title: "[建议] "
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: 你希望完成什么任务
+      description: 请描述目前的操作步骤、文件类型和遇到的困难。请勿上传含隐私的样本。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望怎样改进
+      description: 可以举一个具体的输入和输出示例。
+    validations:
+      required: true
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 目前的替代方法（可选）

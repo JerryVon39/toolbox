@@ -317,14 +317,22 @@ export function uploadXHR(path, formData, { onProgress, onUploaded, signal } = {
  * ------------------------------------------------------------------ */
 
 let capabilitiesPromise = null;
+let capabilitiesUntil = 0;
 
-/** GET /api/capabilities — cached for the page lifetime (retry on failure). */
-export function fetchCapabilities() {
-  if (!capabilitiesPromise) {
-    capabilitiesPromise = getJSON("/api/capabilities").catch((err) => {
-      capabilitiesPromise = null;
-      throw err;
-    });
+export function fetchCapabilities(refresh = false) {
+  if (refresh || !capabilitiesPromise || Date.now() >= capabilitiesUntil) {
+    capabilitiesUntil = Date.now() + 60000;
+    const pending = getJSON("/api/capabilities" + (refresh ? "?refresh=1" : ""), { cache: "no-store" })
+      .then(data => {
+        if (pending !== capabilitiesPromise) return capabilitiesPromise;
+        if (refresh) window.dispatchEvent(new CustomEvent("toolbox:engines", { detail: data }));
+        return data;
+      })
+      .catch(error => {
+        if (pending === capabilitiesPromise) capabilitiesPromise = null;
+        throw error;
+      });
+    capabilitiesPromise = pending;
   }
   return capabilitiesPromise;
 }

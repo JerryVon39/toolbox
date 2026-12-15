@@ -1,7 +1,8 @@
-"""引擎探测（ffmpeg / pandoc / tesseract / whisper）：带超时与内存缓存。"""
+"""引擎探测（ffmpeg / ffprobe / pandoc / tesseract / whisper）：带超时与内存缓存。"""
 
 from __future__ import annotations
 
+import copy
 import os
 import platform
 import re
@@ -85,34 +86,28 @@ def _engine(
 # ── 各引擎 ─────────────────────────────────────────────────
 
 
-def _probe_ffmpeg() -> dict:
-    exe = _which("ffmpeg")
-    if not exe:
-        return _engine(
-            "ffmpeg", "FFmpeg", False,
-            hint="安装 FFmpeg 并加入系统 PATH 后，音视频功能即可使用。",
-        )
-    return _engine("ffmpeg", "FFmpeg", True, _run_version(exe, ["-version"]))
+def _probe_program(name: str, flag: str, hint: str) -> dict:
+    key = name.lower()
+    exe = _which(key)
+    version = _run_version(exe, [flag]) if exe else ""
+    if exe and not version:
+        hint = f"已找到 {name}，但版本检查失败。请检查安装和运行权限后重新检测。"
+    engine = _engine(key, name, bool(version), version, hint="" if version else hint)
+    engine["found"] = bool(exe)
+    if key == "ffmpeg":
+        engine["subtitles"] = _subtitle_filter(exe) if exe and version else None
+    return engine
 
 
-def _probe_pandoc() -> dict:
-    exe = _which("pandoc")
-    if not exe:
-        return _engine(
-            "pandoc", "Pandoc", False,
-            hint="安装 Pandoc 并加入系统 PATH 后，文档转换功能即可使用。",
-        )
-    return _engine("pandoc", "Pandoc", True, _run_version(exe, ["--version"]))
-
-
-def _probe_tesseract() -> dict:
-    exe = _which("tesseract")
-    if not exe:
-        return _engine(
-            "tesseract", "Tesseract", False,
-            hint="安装 Tesseract OCR 并加入系统 PATH 后，图片转文字功能即可使用。",
-        )
-    return _engine("tesseract", "Tesseract", True, _run_version(exe, ["--version"]))
+def _subtitle_filter(exe: str) -> bool | None:
+    """A failed query cannot prove that the subtitle filter is missing."""
+    try:
+        result = run([exe, "-hide_banner", "-filters"], timeout=config.TIMEOUT_PROBE)
+    except ToolError:
+        return None
+    if result.returncode or "->" not in result.stdout:
+        return None
+    return bool(re.search(r"^\s*\S+\s+subtitles\s+V->V\b", result.stdout, re.MULTILINE))
 
 
 def _probe_whisper() -> dict:
@@ -145,6 +140,7 @@ def _whisper_block() -> dict:
 
 def _refresh_live_fields(data: dict) -> dict:
     """缓存命中时刷新「当前模型」等实时字段（命令探测结果才缓存 60s）。"""
+    data = copy.deepcopy(data)
     model = whisper_service.current_model()
     whisper_block = data.get("whisper")
     if isinstance(whisper_block, dict):
@@ -157,12 +153,21 @@ def _refresh_live_fields(data: dict) -> dict:
 
 def _collect_probe_data() -> dict:
     """实际执行全部引擎探测（可能 spawn 子进程，绝不在持 _cache_lock 时调用）。"""
+    ocr = _probe_program("Tesseract", "--version", "安装 Tesseract 和所需的语言包。")
+    if ocr["available"]:
+        ocr["languages"] = tesseract_languages(force=True)
+    else:
+        # Keep /api/ocr/languages consistent when an engine has just disappeared.
+        with _lang_lock:
+            _lang_cache.update(ts=time.time(), languages=[])
+        ocr["languages"] = []
     return {
         "engines": [
             _probe_whisper(),
-            _probe_ffmpeg(),
-            _probe_pandoc(),
-            _probe_tesseract(),
+            _probe_program("FFmpeg", "-version", "安装包含 FFmpeg 和 FFprobe 的发行版。"),
+            _probe_program("FFprobe", "-version", "将 FFprobe 与 FFmpeg 放入同一可执行目录。"),
+            _probe_program("Pandoc", "--version", "安装 Pandoc 后可转换文档。"),
+            ocr,
         ],
         "whisper": _whisper_block(),
         "app": {
@@ -258,12 +263,11 @@ def tesseract_languages(force: bool = False) -> list[str]:
                     line = line.strip()
                     if not line or line.lower().startswith("list of available"):
                         continue
-                    if re.fullmatch(r"[a-z][a-z0-9_+\-]{1,20}", line):
+                    if re.fullmatch(r"(?:script/)?[A-Za-z][A-Za-z0-9_\-]{1,40}", line):
                         languages.append(line)
             except ToolError:
                 languages = []
-        if not languages:
-            languages = ["eng"]
+        languages = sorted(set(languages) - {"osd", "equ"})
         _lang_cache["languages"] = languages
         _lang_cache["ts"] = now
         return list(languages)

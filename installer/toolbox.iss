@@ -1,13 +1,13 @@
 ﻿; 多媒体工具箱 — Windows 安装程序（Inno Setup 6）
 ; 由 scripts/build-installer.ps1 调用：
-;   ISCC.exe /DMyAppVersion=2.3.2 /DStageDir=..\dist\Toolbox-Portable-2.3.2-x64 installer\toolbox.iss
+;   ISCC.exe /DMyAppVersion=2.3.3 /DStageDir=..\dist\Toolbox-Portable-2.3.3-x64 installer\toolbox.iss
 ; 也可用 Inno Setup IDE 打开本文件（先确保 dist\Toolbox-Portable-<版本>-x64 已构建）。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.2"
+  #define MyAppVersion "2.3.3"
 #endif
 #ifndef StageDir
-  #define StageDir "..\dist\Toolbox-Portable-2.3.2-x64"
+  #define StageDir "..\dist\Toolbox-Portable-2.3.3-x64"
 #endif
 
 #define MyAppName "多媒体工具箱"

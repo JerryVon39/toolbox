@@ -6,6 +6,7 @@
  */
 
 import { getTool, getGroup } from "./registry.js";
+import { markLanguages, openEngines, toolIssue, watchEngines } from "./engines.js";
 import * as api from "./api.js";
 import {
   h,
@@ -235,6 +236,21 @@ export function renderWorkspace(container, toolId) {
 
   const root = buildView(ws);
   container.replaceChildren(root);
+  if (ws.els.engineNote) {
+    const update = data => {
+      if (ws.destroyed) return;
+      ws.capabilities = data;
+      ws.probeFailed = false;
+      markLanguages(ws.controls.get("language")?.el, data);
+      syncRun(ws);
+    };
+    ws.stopFns.push(watchEngines(update));
+    api.fetchCapabilities().then(update).catch(() => {
+      if (ws.destroyed) return;
+      ws.probeFailed = true;
+      syncRun(ws);
+    });
+  }
   bindGlobalDrag(ws);
   applySavedParams(ws);
   bindRunHotkeys(ws, root);
@@ -326,6 +342,12 @@ function buildInputPanel(ws) {
   const { tool } = ws;
   const body = h("div", { class: "panel-body" });
 
+  if (["FFmpeg", "Whisper", "Pandoc", "Tesseract"].includes(tool.engine) || tool.id === "pdf-extract") {
+    ws.els.engineMessage = h("span", { role: "status" });
+    ws.els.engineNote = h("div", { class: "engine-note", hidden: true }, ws.els.engineMessage,
+      h("button", { type: "button", class: "engine-link", onClick: openEngines }, "管理引擎"));
+    body.appendChild(ws.els.engineNote);
+  }
   if (tool.upload) {
     body.appendChild(buildDropzone(ws));
   } else {
@@ -1106,6 +1128,7 @@ function validateNumericFields(ws) {
 function missingRequirement(ws) {
   const { tool } = ws;
   if (hasBackgroundTask(ws)) return "";
+  if (ws.engineIssue) return ws.engineIssue;
   if (tool.upload && !ws.files.length) {
     return "请先选择要处理的文件。";
   }
@@ -1126,6 +1149,12 @@ function missingRequirement(ws) {
 }
 
 function syncRun(ws) {
+  if (ws.els.engineNote) {
+    ws.engineIssue = toolIssue(ws.tool, ws.capabilities, ws.values, ws.files[0]?.name);
+    const message = ws.engineIssue || (ws.probeFailed ? "无法检测引擎状态" : "");
+    ws.els.engineMessage.textContent = message;
+    ws.els.engineNote.hidden = !message;
+  }
   const button = ws.els.runBtn;
   if (!button) return;
   if (ws.submitting) {

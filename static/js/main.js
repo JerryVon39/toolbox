@@ -19,6 +19,7 @@ import {
   closeAllOverlays,
 } from "./ui.js";
 import { fetchCapabilities } from "./api.js";
+import { watchEngines } from "./engines.js";
 import { renderHome } from "./home.js";
 import { renderWorkspace } from "./workspace.js";
 import { initHistory, openHistory, closeHistory, isHistoryOpen } from "./history.js";
@@ -132,6 +133,7 @@ function markActiveNav(toolId) {
 async function loadEngineRail() {
   const rail = document.getElementById("engineRail");
   if (!rail) return;
+  watchEngines(data => renderEngineStatus(rail, data.engines));
   renderEngineStatus(rail, null, { variant: "rail", mode: "probing" });
   try {
     const data = await fetchCapabilities();

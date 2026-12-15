@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 APP_NAME = "多媒体工具箱"
 
 # ── 运行形态 ───────────────────────────────────────────────

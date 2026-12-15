@@ -19,7 +19,7 @@ py app.py --port 5055 --no-browser --debug
 # Windows 一键：双击 run.bat（检测 Python/引擎/依赖）
 
 # 桌面形态在 WebView2 中使用命名管道
-dist/Toolbox-Portable-2.3.2-x64/Toolbox.exe
+dist/Toolbox-Portable-2.3.3-x64/Toolbox.exe
 
 # 打包（详见 docs/DISTRIBUTION.md）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1   # 一键：先修编码 → 便携版 → 安装包
@@ -29,7 +29,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/normalize-encodings.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 # 停止运行中的桌面实例
-dist/Toolbox-Portable-2.3.2-x64/Toolbox.exe --stop
+dist/Toolbox-Portable-2.3.3-x64/Toolbox.exe --stop
 ```
 
 依赖引擎：`ffmpeg`、`pandoc`、`tesseract`（OCR 语言包可选）。缺失引擎只禁用对应工具，应用仍可启动；首页引擎状态灯可见。源码模式读 PATH；打包模式优先读 `bin/`（详见 `toolbox/config.py` 的 `BIN_DIRS`）。Whisper 为可选依赖（`requirements-whisper.txt`），源码模式缓存于 `~/.cache/whisper`，打包模式缓存于数据目录 `models/whisper`（`TOOLBOX_WHISPER_DIR`）。
@@ -40,7 +40,7 @@ dist/Toolbox-Portable-2.3.2-x64/Toolbox.exe --stop
 
 - `toolbox/__init__.py` — `create_app()`：环境初始化（TESSDATA_PREFIX、打包模式文件日志）、蓝图注册、跨站 Origin/Referer 写请求拦截（403 `cross_origin_forbidden`）、JSON 错误处理（400/404/405/413/415/422/500 全部中文信封）。
 - `config.py` — 版本、路径与限制。**数据目录解析**：`TOOLBOX_DATA_DIR` > 打包模式 `%LOCALAPPDATA%\Toolbox` > 源码模式仓库根目录；`IS_FROZEN`/`IS_PACKAGED` 判定；`BIN_DIRS` 引擎查找顺序；常量 `MAX_CONTENT_LENGTH` 500MB、`TEXT_FILE_LIMIT` 32MB、`PDF_PAGE_LIMIT` 500（PDF 页数与图片张数共用）、`HISTORY_LIMIT` 100、超时 `TIMEOUT_FFMPEG` 600 / `TIMEOUT_PANDOC` 300 / `TIMEOUT_TESSERACT` 120；格式表、模型大小/速度、工具名映射。
-- `capabilities.py` — 引擎探测（ffmpeg/pandoc/tesseract + Whisper 包），3s 超时、缓存快照；探测在锁外执行，模型加载数分钟期间 `/api/capabilities` 仍即时返回。
+- `capabilities.py` — 引擎探测（ffmpeg/ffprobe/pandoc/tesseract + Whisper 包），3s 超时、缓存快照；探测在锁外执行，模型加载数分钟期间 `/api/capabilities` 仍即时返回。
 - `textio.py` — 大文件与输出安全助手：`read_upload_bytes`（413 `file_too_large`）、`read_text_file`、`chunked_hash`、`ensure_pdf_pages` / `ensure_image_count`（422）、`sanitize_html`（stdlib 白名单清洗 markdown/pandoc 生成的 HTML）。
 - `storage.py` — 上传保存、输出分类目录（transcriptions/conversions/documents/media）、`files[]` 条目、安全文件服务（防目录穿越、inline/attachment；`.html` 响应附加 `CSP sandbox + nosniff`）、按进程锁定临时上传与未完成输出，成品发布后可独立于历史保留，`output/.history.json` 历史存储（锁 + 原子写，最多 100 条；读取损坏时备份为 `.history.corrupt-*.json` 再重建，绝不静默覆盖）、`cleanup_paths` 失败清理、存储统计/清理（`GET /api/storage`、`POST /api/storage/clean`）。
 - `whisper_service.py` — Whisper 惰性加载/切换/缓存检测；**顶层绝不 import whisper/torch**，启动不加载模型；模型名用独立快照锁，加载期间读取不阻塞。

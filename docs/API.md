@@ -11,7 +11,7 @@ launcher.py                # 桌面后端入口，支持命名管道和兼容的
 toolbox/
   __init__.py              # create_app()：环境初始化（TESSDATA_PREFIX、打包日志）、Origin 拦截、蓝图注册、错误处理
   config.py                # 数据目录解析、路径/限制/格式常量、版本号、BIN_DIRS、超时
-  capabilities.py          # 引擎探测（ffmpeg/pandoc/tesseract/whisper），缓存快照、锁外探测
+  capabilities.py          # 引擎探测（ffmpeg/ffprobe/pandoc/tesseract/whisper），缓存快照、锁外探测
   textio.py                # 大文件保护（read_upload_bytes/read_text_file/chunked_hash）、页数/张数上限、HTML 清洗
   storage.py               # ID、上传保存、输出分类、文件 URL/mime、安全文件服务（CSP）、历史存储、存储统计/清理
   desktop_server.py        # Windows 命名管道、分块上传和流式响应
@@ -218,7 +218,7 @@ toolbox/
 | 方法 | 路径 | 响应 `data` |
 |---|---|---|
 | GET | `/` | HTML（render_template） |
-| GET | `/api/health` | `{status:"up",version:"2.3.2",uptime_seconds:12,pid:4321}`（`pid` 位于 `data` 内，供启动器 `--stop` 核对进程身份） |
+| GET | `/api/health` | `{status:"up",version:"2.3.3",uptime_seconds:12,pid:4321}`（`pid` 位于 `data` 内，供启动器 `--stop` 核对进程身份） |
 | GET | `/api/capabilities` | 见下 |
 | POST | `/api/reveal` | JSON `{url:"/api/files/documents/x.pdf?download=1"}` → 在系统文件管理器中选中该文件；仅允许 output 目录内路径；非 Windows/失败返回 `{ok:false,...}` |
 | GET | `/api/history` | 见 §4 |
@@ -232,16 +232,18 @@ toolbox/
 {
   "engines": [
     {"id":"whisper","name":"Whisper","available":true,"version":"20240930","detail":"base","hint":""},
-    {"id":"ffmpeg","name":"FFmpeg","available":true,"version":"7.1","detail":"","hint":""},
-    {"id":"pandoc","name":"Pandoc","available":true,"version":"3.1.11","detail":"","hint":""},
-    {"id":"tesseract","name":"Tesseract","available":true,"version":"5.3.3","detail":"","hint":""}
+    {"id":"ffmpeg","name":"FFmpeg","available":true,"found":true,"subtitles":true,"version":"7.1","detail":"","hint":""},
+    {"id":"ffprobe","name":"FFprobe","found":true,"available":true,"version":"7.1","detail":"","hint":""},
+    {"id":"pandoc","found":true,"name":"Pandoc","available":true,"version":"3.1.11","detail":"","hint":""},
+    {"id":"tesseract","found":true,"languages":["chi_sim","eng"],"name":"Tesseract","available":true,"version":"5.3.3","detail":"","hint":""}
   ],
   "whisper": {"package_available":true,"current_model":null,"models":[{"name":"base","cached":true,"size_mb":139}]},
-  "app": {"version":"2.3.2","python":"3.14.4"}
+  "app": {"version":"2.3.3","python":"3.14.4"}
 }
 ```
 
-- 探测命令带 3s 超时并缓存：ffmpeg `-version`、pandoc `--version`、tesseract `--version`；版本取第一行第一个版本号。引擎路径查找顺序见 `config.BIN_DIRS`（打包版优先 `bin/`）。
+- 默认缓存 60 秒，`GET /api/capabilities?refresh=1` 强制重新检测，包括可用 OCR 语言。外部程序通过 `config.BIN_DIRS` 和 PATH 查找，单次命令超时 3 秒。`found` 表示找到程序，版本检查通过才将 `available` 设为 true。
+- FFmpeg 的 `subtitles` 表示是否有字幕滤镜，检测失败时为 null。Tesseract 的 `languages` 仅列出检测到的识别语言，缺少组件或未找到语言时为空数组。
 - whisper 通过 `importlib.metadata.version("openai-whisper")` 探测（不 import torch）；**模型加载（数分钟）期间 `/api/capabilities` 仍必须 <1s 返回缓存快照**。
 - **不得**因为某引擎缺失导致其它功能报错。
 

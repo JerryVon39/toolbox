@@ -128,7 +128,7 @@
 
 ### 2.4 标志性元素（签名）
 
-1. **引擎状态轨（engine rail）**：侧栏底部/首页系统条中的 4 个引擎（Whisper、FFmpeg、Pandoc、Tesseract）。LED 圆点 + mono 名称 + 状态。在线绿点、缺失红点、探测中脉冲灰点。这是真实数据（`/api/capabilities`），也是记忆点。
+1. **引擎状态**。侧栏底部和首页显示 Whisper、FFmpeg、FFprobe、Pandoc、Tesseract 五项检测结果。首页「管理引擎」列出可用工具数量、语言包、模型缓存、字幕滤镜和安装入口。点击「重新检测」会同步更新工具卡片、侧栏和当前工作台。
 2. **规格条（spec strip）**：工具标题下方一行 mono 微标签：`输入 MP3 · WAV · M4A` `引擎 WHISPER` `上限 500 MB`。用数据讲产品。
 3. **面板标签**：每个面板右上角 mono 小标签 `INPUT` / `RESULT` / `RECENT`，像仪器通道编号。
 4. 允许在 hero 区域用极淡点阵纹理（`--grid-dot`，24px 网格），其余区域保持干净。
@@ -191,7 +191,7 @@ Hash 路由（刷新可恢复）：
     <h1 class="home-title">本机媒体工作台</h1>
     <p class="home-lede">24 个工具，音频、视频、文档、图片、文本。文件不出这台电脑。</p>
     <button class="home-search" id="homeSearch">⌕ 搜索工具、格式、功能… <kbd>Ctrl K</kbd></button>
-    <div class="system-strip" id="systemStrip">（JS 渲染 4 个引擎 + 版本）</div>
+    <div class="system-strip" id="systemStrip">（JS 渲染 5 个引擎 + 版本）</div>
   </header>
   <section class="home-recent" id="homeRecent" hidden>…最近记录 4 条…</section>
   <section class="home-tools" id="homeTools">
