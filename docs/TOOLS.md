@@ -41,8 +41,9 @@
 - engine `Whisper`；outputHint `output/transcriptions/`；primary `开始转写`；custom `transcribe`
 - upload `{field:"file"}`；endpoint `/api/transcribe`；body multipart
 - fields：
-  - `{type:"select", name:"model", label:"模型", optionsSource:"models", value:"", note:"模型越大越准，速度越慢；首次使用未缓存模型需要下载。"}`
-- 规格条额外：`语言 自动检测`。
+  - `model` 从 `/api/models` 获取，自动优先使用当前已加载的本地模型，其次选用 base 或其他已安装模型。未安装时保留选择并提示打开「模型管理」，不会自动下载。
+  - `language` 默认 `auto`，可手动选择 `zh/en/ja/ko/fr/de/es/it/pt/ru`。选项独立于 OCR 语言包，随工具参数保存。
+- 规格条显示输出格式 TXT、SRT 和 JSON。
 - 返回语音识别页或刷新界面后，可以继续查看同一后台任务。点击「取消等待」后可提交新文件，已提交的旧任务可能继续运行。检出语音时可复制正文、下载 TXT/SRT/JSON 和直接烧录 SRT。未检出语音时显示提示，并提供诊断 JSON。
 
 ---

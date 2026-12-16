@@ -9,12 +9,14 @@ import time
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from . import components
 from .helpers import ToolError
 
 _logger = logging.getLogger("toolbox")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+@components.using()
 def run(
     cmd: Sequence[str],
     timeout: float,
@@ -28,6 +30,11 @@ def run(
 ) -> subprocess.CompletedProcess:
     """无窗口运行后台工具，记录启动失败、超时和非零退出。"""
     program = Path(str(cmd[0])).name
+    if cmd[0] in components.PROGRAMS:
+        exe = components.resolve(cmd[0])
+        if not exe:
+            raise ToolError(f"未找到可用的 {program}，请在组件管理中检查路径。", "engine_missing", 503)
+        cmd = [exe, *cmd[1:]]
     try:
         if check is not None:
             check()

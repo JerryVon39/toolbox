@@ -1,8 +1,10 @@
+const desktop = location.origin === "https://toolbox.invalid";
 const PREFIX = "toolbox.";
 const stored = JSON.parse(document.getElementById("workbenchPreferences")?.textContent || "{}");
 const writes = new Map();
 
 export function getPreference(key) {
+  if (desktop) return stored[key];
   try {
     const raw = localStorage.getItem(PREFIX + key);
     if (raw !== null) return key === "theme" ? raw : JSON.parse(raw);
@@ -28,13 +30,13 @@ function send(key, value, method) {
 export function savePreference(key, value) {
   stored[key] = value;
   try {
-    localStorage.setItem(PREFIX + key, key === "theme" ? value : JSON.stringify(value));
+    if (!desktop) localStorage.setItem(PREFIX + key, key === "theme" ? value : JSON.stringify(value));
   } catch { /* The data-directory copy is independent of browser storage. */ }
   send(key, value, "PUT");
 }
 
 export function migratePreferences(toolIds) {
-  for (const key of ["theme", ...toolIds.map(id => "params." + id)]) {
+  for (const key of ["theme", "favorites", ...toolIds.map(id => "params." + id)]) {
     if (Object.hasOwn(stored, key)) continue;
     const value = getPreference(key);
     if (value !== undefined) send(key, value, "POST");

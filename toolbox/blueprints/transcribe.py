@@ -9,7 +9,7 @@ from pathlib import Path
 
 from flask import Blueprint, request
 
-from .. import capabilities, config, jobs, storage, whisper_service
+from .. import capabilities, components, config, fast_speech as fast, jobs, model_manager, storage, whisper_service
 from ..helpers import (
     ToolError,
     build_srt,
@@ -32,19 +32,76 @@ bp = Blueprint("transcribe", __name__)
 # ── 模型 ───────────────────────────────────────────────────
 
 
+@bp.get("/api/components")
+@tool_route
+def component_list():
+    return ok(model_manager.component_catalog())
+
+
+@bp.post("/api/components/select")
+@tool_route
+def select_component():
+    body = json_body()
+    if body.get("confirm") is not True:
+        raise ToolError("请确认要使用的本地程序。", "confirmation_required", 400)
+    components.select(body.get("name"), body.get("path"))
+    return ok({})
+
+
+@bp.post("/api/components/prepare-cleanup")
+@tool_route
+def prepare_cleanup():
+    with model_manager._lock, components.changing():
+        model_manager._idle()
+    return ok({})
+
+
 @bp.get("/api/models")
 @tool_route
 def list_models():
-    return ok(
-        {
-            "models": whisper_service.models_info(),
-            "current": whisper_service.current_model(),
-            "package_available": whisper_service.package_available(),
-            "cache_directory": str(config.WHISPER_CACHE_DIR),
-            "free_bytes": whisper_service.cache_free_bytes(),
-        },
-        "模型列表",
-    )
+    return ok(model_manager.catalog(), "模型列表")
+
+
+@bp.post("/api/models/install")
+@tool_route
+def install_model():
+    body = json_body()
+    if body.get("confirm") is not True:
+        raise ToolError("请确认要安装的模型或运行库。", "confirmation_required", 400)
+    return ok(model_manager.start(body.get("name"), body.get("source", "download"), body.get("size")), status=202)
+
+
+@bp.post("/api/models/import/<task_id>")
+@tool_route
+def import_chunk(task_id):
+    if not request.content_length or request.content_length > model_manager.CHUNK:
+        raise ToolError("分块大小无效。", "invalid_chunk", 400)
+    return ok(model_manager.accept_chunk(task_id, request.args.get("offset", type=int), request.get_data()))
+
+
+@bp.post("/api/models/cancel")
+@tool_route
+def cancel_install():
+    return ok(model_manager.cancel(json_body().get("id")))
+
+
+@bp.post("/api/models/migrate")
+@tool_route
+def migrate_models():
+    body = json_body()
+    if body.get("confirm") is not True:
+        raise ToolError("请确认更换模型目录。", "confirmation_required", 400)
+    return ok(model_manager.migrate(body.get("parent")), status=202)
+
+
+@bp.post("/api/models/remove")
+@tool_route
+def remove_model():
+    body = json_body()
+    if body.get("confirm") is not True:
+        raise ToolError("请确认删除。", "confirmation_required", 400)
+    model_manager.remove(body.get("name"), body.get("partial", False), body.get("digest"))
+    return ok({}, "已移除")
 
 
 @bp.post("/api/model")
@@ -57,7 +114,7 @@ def switch_model():
     if not whisper_service.package_available():
         raise ToolError(
             "未检测到 Whisper 运行库，无法切换模型。"
-            "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
+            "请打开模型管理查看运行库安装方式。",
             "whisper_unavailable",
             503,
         )
@@ -107,25 +164,19 @@ def transcribe():
             "unsupported_format",
             400,
         )
-    if not whisper_service.package_available():
-        raise ToolError(
-            "未检测到 Whisper 运行库，语音识别暂不可用。"
-            "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
-            "whisper_unavailable",
-            503,
-        )
-
     model_name = str(request.form.get("model") or "").strip()
-    if model_name and model_name not in config.WHISPER_MODELS:
-        raise ToolError(
-            f"未知的 Whisper 模型「{model_name}」。可选模型："
-            + "、".join(config.WHISPER_MODELS)
-            + "。",
-            "unknown_model",
-            400,
-        )
-    if not model_name:
-        model_name = whisper_service.current_model() or "base"
+    device = str(request.form.get("device") or "cpu")
+    if model_name == fast.MODEL:
+        fast.validate(device)
+    else:
+        if not whisper_service.package_available():
+            raise ToolError("未检测到 Whisper 运行库，请打开模型管理查看安装方式。", "whisper_unavailable", 503)
+        if model_name and model_name not in config.WHISPER_MODELS:
+            raise ToolError(f"未知的 Whisper 模型「{model_name}」。", "unknown_model", 400)
+        if not model_name:
+            model_name = whisper_service.default_model()
+        if not whisper_service.model_is_cached(model_name):
+            raise ToolError(f"请先在模型管理中安装 {model_name} 模型。", "model_not_installed", 409)
 
     language = str(request.form.get("language") or "").strip() or None
     if language and language.lower() in ("auto", "detect", "自动"):
@@ -172,6 +223,7 @@ def transcribe():
                 "task_id": task_id,
                 "upload_path": upload_path,
                 "model_name": model_name,
+                "device": device,
                 "language": language,
                 "filename": filename,
                 "duration": duration,
@@ -267,6 +319,7 @@ def _run_transcription(
     language: str | None,
     filename: str,
     duration: float = 0.0,
+    device: str = "cpu",
 ) -> None:
     """后台线程：加载模型 → 转写 → 写结果文件 → 写历史。"""
     started = time.perf_counter()
@@ -275,16 +328,14 @@ def _run_transcription(
         def on_stage(stage: str) -> None:
             jobs.update(task_id, stage=stage)
 
-        def on_download(downloaded: int, total: int | None) -> None:
-            jobs.update(task_id, download_bytes=downloaded, download_total_bytes=total)
-
         result = whisper_service.transcribe_file(
             upload_path,
             model_name,
             language,
             stage_callback=on_stage,
-            download_callback=on_download,
+            **({"device": device} if model_name == fast.MODEL else {}),
         )
+        execution = {key: result[key] for key in ("engine", "device", "precision", "fallback") if key in result}
         processing_time = round(time.perf_counter() - started, 1)
         segments = result.get("segments") or []
         text = str(result.get("text") or "").strip()
@@ -311,6 +362,7 @@ def _run_transcription(
             json.dumps(
                 {
                     "id": result_id,
+                    **execution,
                     "filename": filename,
                     "language": detected_language,
                     "model": result.get("model") or model_name,
@@ -337,6 +389,10 @@ def _run_transcription(
             {"label": "耗时", "value": f"{processing_time}s"},
             {"label": "时长", "value": f"{round(float(duration or 0), 1)}s"},
         ]
+        if execution:
+            meta.append({"label": "引擎", "value": f"faster-whisper · {result['device'].upper()} {result['precision'].upper()}"})
+            if result.get("fallback"):
+                meta.append({"label": "提示", "value": "GPU 不可用或执行失败，已改用 CPU INT8"})
         if is_empty:
             meta.append({"label": "提示", "value": "未识别到语音内容"})
         result_payload = storage.result_data(
@@ -345,6 +401,7 @@ def _run_transcription(
             text=text,
             meta=meta,
             extra={
+                **execution,
                 "segments": segments,
                 "language": detected_language,
                 "model": result.get("model") or model_name,

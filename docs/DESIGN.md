@@ -4,74 +4,21 @@
 
 ## 1. 产品定位
 
-- 名称：**工具箱**（英文副标 `LOCAL WORKBENCH`）
+- 名称：**工具箱**（侧栏标识 `Toolbox`）
 - 一句话：本机运行的媒体工作台。上传不上云，打开即用。
 - 用户：需要在本地快速处理音视频/文档/图片/文本的中文用户（创作者、学生、办公用户）。他们懂基础操作，但不想研究 ffmpeg 参数。
 - 页面单一职责：让用户**在 3 秒内找到工具、2 步内开始处理、结果永远可找回**。
 - 界面语言：简体中文为主，英文只用于微标签（mono 小字）、引擎名、格式名。
 
-## 2. 视觉方向：仪器台 (Instrument Bench)
+## 2. 视觉方向
 
-不是通用 SaaS 面板，而像一台放在桌上的精密仪器：冷静的冷灰色台面、清晰的刻度与标签、一个只在关键处出现的信号色。功能性的东西（引擎状态、输入输出、规格）本身就是装饰。
+深蓝色侧栏承载分类与本机操作。浅色主题使用冷灰背景、白色面板和深色正文，深色主题使用深灰面板和浅色正文。信号橙标记主操作、收藏和活动导航。五类工具各有图标和辅助色，状态同时用文字说明。
 
-**必须避免**的 AI 默认三件套：奶油色+衬线+陶土色；近黑+荧光绿；报纸式细线排版。我们走冷灰+深炭+**工具橙**的工业仪器路线，靠结构、微标签与状态灯建立识别度。
+### 2.1 颜色和交互
 
-### 2.1 颜色令牌（CSS 变量，`:root` 为浅色，`[data-theme="dark"]` 覆盖）
-
-浅色：
-
-| 变量 | 值 | 用途 |
-|---|---|---|
-| `--bg` | `#ECEDEE` | 页面底色（冷灰） |
-| `--surface` | `#FCFCFA` | 卡片/面板 |
-| `--surface-2` | `#F3F3F0` | 次级面、hover 底 |
-| `--surface-3` | `#E8E8E4` | 输入框/分段控件底 |
-| `--ink` | `#16181A` | 主文字 |
-| `--ink-2` | `#565B61` | 次要文字 |
-| `--ink-3` | `#63696F` | 辅助文字/占位（对 surface 5.4:1、bg 4.7:1、surface-3 4.5:1，AA） |
-| `--line` | `#D9DBDD` | 1px 分隔线/边框 |
-| `--line-strong` | `#BFC3C7` | 控件边框 |
-| `--accent` | `#C94A1D` | 信号橙：焦点、选中标记、图标高亮、进度（白字按钮 4.7:1） |
-| `--accent-strong` | `#C2410C` | 主按钮底色/hover 基色（保证白字对比 5.2:1） |
-| `--on-accent` | `#FFFFFF` | 橙底上的文字 |
-| `--accent-soft` | `#FCEAE2` | 橙色浅底 |
-| `--ok` | `#146C54` / `--ok-soft:#E3F2EC` | 成功、引擎在线 |
-| `--warn` | `#8A5A00` / `--warn-soft:#FBF1DC` | 警告、需下载 |
-| `--danger` | `#B42318` / `--danger-soft:#FDECEA` | 错误、引擎离线 |
-| `--focus` | `rgba(201,74,29,.45)` | focus ring |
-| `--shadow` | `0 1px 0 rgba(20,22,25,.03), 0 18px 40px -28px rgba(20,22,25,.35)` | 卡片悬浮 |
-| `--grid-dot` | `rgba(22,24,26,.055)` | 点阵纹理 |
-
-深色 `[data-theme="dark"]`：
-
-| 变量 | 值 |
-|---|---|
-| `--bg` | `#111214` |
-| `--surface` | `#191B1E` |
-| `--surface-2` | `#202329` |
-| `--surface-3` | `#2A2E34` |
-| `--ink` | `#F1EFEA` |
-| `--ink-2` | `#A6ABB2` |
-| `--ink-3` | `#90969E`（最差 4.58:1） |
-| `--line` | `#2B2F35` |
-| `--line-strong` | `#3A3F46` |
-| `--accent` | `#FF6B3A` |
-| `--accent-strong` | `#FF6B3A`（深色主题主按钮为橙底深字，`--on-accent:#1A0C06`） |
-| `--accent-soft` | `rgba(255,107,58,.12)` |
-| `--ok` | `#3CCB9B`；`--ok-soft:rgba(60,203,155,.12)` |
-| `--warn` | `#E0B154`；`--warn-soft:rgba(224,177,84,.12)` |
-| `--danger` | `#FF7A6E`；`--danger-soft:rgba(255,122,110,.12)` |
-| `--focus` | `rgba(255,107,58,.50)` |
-| `--shadow` | `0 24px 48px -32px rgba(0,0,0,.8)` |
-| `--grid-dot` | `rgba(241,239,234,.06)` |
-
-硬性规则：
-- 对比度：正文/小字 ≥4.5:1，微标签 `--ink-3` 也必须 ≥4.5:1（浅色/深色两套各自满足）；白字橙底按钮 ≥4.5:1。`tests/ui_check.py` 有对比度断言兜底，改令牌必须同步跑。
-- 移动端可点击目标 ≥44×44px（icon-btn、工具帮助、命令面板条目等；桌面保持密度，用媒体查询放大）。
-- 橙色只用于：主按钮、当前导航标记、focus ring、进度、关键图标高亮、少量强调文字。**不要**大面积橙色铺底。
-- 卡片背景必须是 `--surface`，禁止纯白 `#fff`。
-- 深色主题下主按钮文字用 `--on-accent`（深色），不要死白。
-- 所有颜色必须走变量，禁止在组件里写死色值（`color-mix()`/`rgba` 基于变量可以）。
+- 主题变量以 `static/css/tokens.css` 为准。浅色背景 `#F6F7FA`、面板 `#FFFFFF`、正文 `#182230`。深色背景 `#10141B`、面板 `#181F2A`、正文 `#F1EFEA`。
+- 侧栏使用 `#172238`。工具卡片在 `catalog.css` 中通过 `--chip` 和 `--hue` 区分语音、音视频、文档、图片和文本。深色下常用卡片与面板色混合。
+- 正文、小字和主要操作文字的对比度至少为 4.5:1。窄屏操作目标至少 44×44px。支持键盘焦点和减少动效偏好。
 
 ### 2.2 字体
 
@@ -99,39 +46,17 @@
 
 ### 2.3 布局骨架
 
-```
-┌───────────────┬───────────────────────────────────────────────────────────┐
-│ 工具箱         │  工具箱 / 语音识别        [历史] [主题]          │  ← topbar 56px
-│ LOCAL WORKBENCH│                                                           │
-│ ┌───────────┐ │  ┌ tool-head ───────────────────────────────────────────┐  │
-│ │ ⌕ 搜索工具 │ │  │ ASR / 语音识别                                       │  │
-│ └───────────┘ │  │ 语音识别                                             │  │
-│ 语音           │  │ 把音频转成文字，带时间戳与字幕。                        │  │
-│  语音识别      │  │ 输入 MP3·WAV·M4A… | 引擎 Whisper | 上限 500MB          │  │
-│ 音视频         │  └───────────────────────────────────────────────────────┘  │
-│  格式转换      │  ┌── 输入 INPUT ──────────┐  ┌── 结果 RESULT ────────────┐  │
-│  音频裁剪      │  │ dropzone               │  │ 空态 / 预览 / 下载 / 文本   │  │
-│  …            │  │ 选项字段                │  │                           │  │
-│               │  │ [开始]                 │  │                           │  │
-│ 引擎           │  └────────────────────────┘  └───────────────────────────┘  │
-│ ● FFmpeg 7.1  │                                                           │
-│ ● Pandoc      │  ┌ 最近记录（可选，最多 4 条）────────────────────────────┐  │
-│ ○ Tesseract   │  └───────────────────────────────────────────────────────┘  │
-└───────────────┴───────────────────────────────────────────────────────────┘
-```
+- 桌面侧栏宽 222px，可独立滚动。顶部操作区高 76px。主区最大宽度 1216px，宽屏左右各留 48px。
+- 工具网格在 1120px 及以下切换为两列，660px 及以下为单列。常用入口保留三个位置，窄屏隐藏插画。
+- 860px 及以下使用抽屉导航，顶部操作区高 64px。首页可直接用下拉菜单切换分类。
+- 工具工作台并排展示输入与结果。宽度不超过 1024px 时改为单列，结果面板随页面滚动。
 
-- 应用外壳：`grid-template-columns: var(--sidebar-w) minmax(0,1fr)`，`--sidebar-w: 244px`；sidebar 固定、独立滚动；main 区滚动。
-- 内容容器：`max-width: 1200px; margin-inline: auto; padding: 26px 34px 64px;`
-- 工作台两列：`grid-template-columns: minmax(0, 1.12fr) minmax(0, .88fr); gap: 18px;`（≥ 1100px）。右列 `position: sticky; top: 76px; align-self: start;`。窄屏单列。
-- 首页：hero + 系统状态条 + 分组工具网格 + 最近记录（有数据时置顶）。
-- 断点：`1280px`（内容收紧）、`1024px`（两列变单列、右栏不再 sticky）、`860px`（侧栏变抽屉，topbar 出现菜单按钮）、`560px`（移动端留白 16px，hero 缩小）。
+### 2.4 主要元素
 
-### 2.4 标志性元素（签名）
-
-1. **引擎状态**。侧栏底部和首页显示 Whisper、FFmpeg、FFprobe、Pandoc、Tesseract 五项检测结果。首页「管理引擎」列出可用工具数量、语言包、模型缓存、字幕滤镜和安装入口。点击「重新检测」会同步更新工具卡片、侧栏和当前工作台。
+1. **引擎管理**。顶部显示满足默认组件要求的工具数和总数。点击后可查看 Whisper、FFmpeg、FFprobe、Pandoc 和 Tesseract 状态、语言包、模型缓存、字幕滤镜和安装入口。重新检测后同步刷新卡片和工作台。
 2. **规格条（spec strip）**：工具标题下方一行 mono 微标签：`输入 MP3 · WAV · M4A` `引擎 WHISPER` `上限 500 MB`。用数据讲产品。
 3. **面板标签**：每个面板右上角 mono 小标签 `INPUT` / `RESULT` / `RECENT`，像仪器通道编号。
-4. 允许在 hero 区域用极淡点阵纹理（`--grid-dot`，24px 网格），其余区域保持干净。
+4. **收藏**。星标按钮与工具链接并列，可独立聚焦和操作。
 
 ### 2.5 动效
 
@@ -154,17 +79,17 @@ Hash 路由（刷新可恢复）：
 
 | 路由 | 视图 | 说明 |
 |---|---|---|
-| `#/` | 首页 | Hero + 搜索 + 系统状态 + 全部工具（按组）+ 最近记录 |
+| `#/` | 首页 | 常用工具、全部工具、最近记录 |
+| `#/group/<id>` | 分类 | `favorites` 或下表的五个分类 ID |
 | `#/tool/<id>` | 工具工作台 | 见下方工具清单 id |
-| `#/history` | 历史页（可选） | 也可只做抽屉；若做页面需复用 history 组件 |
-| `#/system` | 系统状态页（可选，低优先） | 引擎详情 |
+| `#/history` | 历史记录 | 首页打开历史抽屉 |
 
 覆盖层：
-- **命令面板**（`Ctrl/Cmd+K` 或点击搜索）：模糊搜索工具名/关键字/格式，↑↓ 选择，Enter 跳转，Esc 关闭。分组标题显示组名。
+- **命令面板**（`Ctrl/Cmd+K` 或点击命令面板按钮）：模糊搜索工具名/关键字/格式，↑↓ 选择，Enter 跳转，Esc 关闭。分组标题显示组名。
 - **历史抽屉**（topbar 时钟按钮）：最近 30 条服务端历史，含文件下载、再次使用该工具、清空历史。
 - **Toast**：右下角，最多 3 条，成功 4s 自动消失，错误 7s 且可手动关闭。
 
-快捷键汇总：`Ctrl/Cmd+K` 搜索、`Esc` 关闭最上层浮层、`[` 折叠/展开侧栏（可选）。
+使用 `Ctrl/Cmd+K` 打开全局搜索，`Esc` 关闭最上层浮层，工具页使用 `Ctrl+Enter` 提交。
 
 ## 4. 工具清单（24 个）
 
@@ -184,37 +109,11 @@ Hash 路由（刷新可恢复）：
 
 ### 5.1 首页 `#/`
 
-```
-<section class="home">
-  <header class="home-hero">
-    <p class="eyebrow">LOCAL WORKBENCH · 本机运行</p>
-    <h1 class="home-title">本机媒体工作台</h1>
-    <p class="home-lede">24 个工具，音频、视频、文档、图片、文本。文件不出这台电脑。</p>
-    <button class="home-search" id="homeSearch">⌕ 搜索工具、格式、功能… <kbd>Ctrl K</kbd></button>
-    <div class="system-strip" id="systemStrip">（JS 渲染 5 个引擎 + 版本）</div>
-  </header>
-  <section class="home-recent" id="homeRecent" hidden>…最近记录 4 条…</section>
-  <section class="home-tools" id="homeTools">
-    每组：<div class="group-head"><span class="group-name">音视频</span><span class="group-count">7 个工具</span></div>
-          <div class="tool-grid">…工具卡…</div>
-  </section>
-</section>
-```
-
-工具卡结构（`<a>`）：
-
-```html
-<a class="tool-card" href="#/tool/image-convert" data-tool="image-convert">
-  <span class="tool-card-icon"><svg…></span>
-  <span class="tool-card-body">
-    <span class="tool-card-name">图片格式转换</span>
-    <span class="tool-card-desc">PNG / JPEG / WebP / BMP / TIFF / GIF</span>
-  </span>
-  <span class="tool-card-go">↗</span>
-</a>
-```
-
-（`tool-card-go` 用 SVG `arrow-right`，hover 时变橙。）
+- 搜索框即时匹配当前分类中的工具名称、标识、描述、关键词和引擎。输入检索词后隐藏常用区。无结果时提供清除筛选操作。
+- 默认收藏 PDF 合并、图片格式转换和文件校验。新收藏排在最前，首页显示前三项。没有收藏时隐藏常用区，在「我的收藏」提供返回全部工具的入口。
+- `favorites` 以有序 ID 数组存入本机偏好，与浏览器 `toolbox.favorites` 同步。空数组是用户选择，未知 ID 不参与渲染。
+- 引擎检测完成前禁用「仅看可用」。检测成功后，全部工具优先显示可用项，其他卡片列明缺件原因。工作台还会结合实际文件和参数复查。
+- 工具网格下方保留最多四条最近记录。
 
 ### 5.2 工具工作台 `#/tool/<id>`
 
@@ -345,6 +244,12 @@ Hash 路由（刷新可恢复）：
 
 错误：`.result-card.is-error` 头部红色 `失败` + `.result-error` 文案（说清楚哪一步失败、怎么修），并保留输入内容可重试。
 
+### 模型管理
+
+- 侧栏和语音识别工作台均提供入口，使用原生模态对话框。显示运行库、模型大小、临时文件、当前目录与剩余空间。
+- 下载、本地导入、卸载和迁移需单独确认。关闭安装进度窗口后，重新打开可查看当前任务，完成后刷新转写页和引擎概览。
+- 选择未安装模型时保留已选录音并禁用转写按钮。安装完成后由用户开始转写。
+
 ### 5.3 存储管理面板（`#/` 任意页可打开）
 
 - 入口三处：侧栏底部「存储管理」按钮、历史抽屉 footer「管理存储」、命令面板「存储管理 / 清理输出」。
@@ -404,9 +309,9 @@ export const TOOLS = [
 
 以下类名是**硬契约**，JS 与 CSS 双方都按此实现（可新增修饰类，不可改名）：
 
-- 外壳：`.app` `.sidebar` `.brand` `.brand-mark` `.brand-name` `.brand-sub` `.search-trigger` `.side-nav` `.nav-group` `.nav-group-head` `.nav-group-name` `.nav-group-count` `.nav-item`（`.is-active`）`.nav-item-icon` `.nav-item-label` `.side-foot` `.engine-rail` `.engine`（`.is-on` `.is-off` `.is-probing`）`.engine-dot` `.engine-name` `.engine-version` `.side-actions`
-- Topbar：`.app-main` `.topbar` `.crumb` `.crumb-sep` `.topbar-actions` `.icon-btn`（`.is-active`）`.progress-rail` `.progress-rail-bar` `.view`
-- 首页：`.home` `.home-hero` `.eyebrow` `.eyebrow-code` `.home-title` `.home-lede` `.home-search` `.home-search-icon` `.home-search-kbd` `.system-strip` `.system-item` `.home-section` `.home-recent` `.home-tools` `.group-head` `.group-name` `.group-count` `.tool-grid` `.tool-card` `.tool-card-icon` `.tool-card-body` `.tool-card-name` `.tool-card-desc` `.tool-card-go`
+- 外壳使用 `.app`、`.sidebar`、`.brand`、`.side-nav`、`.nav-item[aria-current]`、`.side-foot`。
+- 顶栏使用 `.topbar`、`.crumb`、`.catalog-search`、`.topbar-actions`、`.home-engines`。
+- 首页使用 `.home`、`.featured`、`.quick-grid`、`.shortcut`、`.home-tools`、`.tool-grid`、`.tile`、`.tool-card`、`.pin`、`.home-recent`。
 - 工具页：`.tool-view` `.tool-head` `.tool-title-row` `.tool-title` `.tool-desc` `.tool-specs` `.spec` `.spec-k` `.spec-v` `.workbench` `.panel` `.panel-input` `.panel-result` `.panel-head` `.panel-title` `.panel-tag` `.panel-body`
 - 拖放：`.dropzone`（`.is-dragover` `.is-filled` `.is-disabled`）`.dropzone-input` `.dropzone-idle` `.dropzone-icon` `.dropzone-title` `.dropzone-hint` `.dropzone-filled` `.file-chip-icon` `.file-chip-thumb` `.file-chip-meta` `.file-chip-name` `.file-chip-sub` `.file-chip-remove` `.dropzone-note` `.file-queue` `.file-queue-item` `.file-queue-name` `.file-queue-size` `.file-queue-remove`
 - 字段：`.fields` `.field` `.field-head` `.field-label` `.field-value` `.field-note` `.field-row` `.field-rows` `.field-key` `.field-val` `.control` `.range` `.file-slot` `.segmented` `.segmented-btn`（`.is-active`）`.switch` `.switch-track`

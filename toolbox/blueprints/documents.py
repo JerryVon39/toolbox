@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -25,6 +24,7 @@ from ..helpers import (
     title_for,
     tool_route,
 )
+from .. import components
 from ..subprocess_utils import ensure_success, run
 from ..textio import ensure_image_count, sanitize_html
 from .images import _flatten_to_rgb, _open_image, _oriented_page, _page_pixels, _tiff_page_count
@@ -43,7 +43,7 @@ _MAX_DOCUMENT_MEMBERS = 10_000
 
 
 def _pandoc_list(flag: str, fallback: list[str]) -> list[str]:
-    exe = shutil.which("pandoc")
+    exe = capabilities._which("pandoc")
     if not exe:
         return fallback
     try:
@@ -326,7 +326,8 @@ def _recognize_image(image, language: str, timeout: float) -> str:
         else:
             image.save(path, **options)
         try:
-            result = run(["tesseract", str(path), "stdout", "-l", language], timeout=timeout)
+            with components.language_args(language) as args:
+                result = run(["tesseract", str(path), "stdout", "-l", language, *args], timeout=timeout)
         except ToolError as exc:
             if exc.code == "timeout":
                 raise ToolError("OCR 识别超时，请缩小图片或分批识别。", "ocr_timeout", 504) from exc

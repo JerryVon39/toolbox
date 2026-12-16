@@ -176,6 +176,8 @@ def create_app(overrides: dict | None = None) -> Flask:
     if overrides:
         app.config.update(overrides)
 
+    from .model_manager import activate_runtime
+    activate_runtime()
     _configure_environment()
     _configure_packaged_logging(app)
 

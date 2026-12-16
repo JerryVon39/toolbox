@@ -325,7 +325,7 @@ export function fetchCapabilities(refresh = false) {
     const pending = getJSON("/api/capabilities" + (refresh ? "?refresh=1" : ""), { cache: "no-store" })
       .then(data => {
         if (pending !== capabilitiesPromise) return capabilitiesPromise;
-        if (refresh) window.dispatchEvent(new CustomEvent("toolbox:engines", { detail: data }));
+        window.dispatchEvent(new CustomEvent("toolbox:engines", { detail: data }));
         return data;
       })
       .catch(error => {

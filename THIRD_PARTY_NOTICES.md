@@ -43,3 +43,18 @@
 首次 GitHub 发布范围为 Toolbox 源码及其文档。引擎可执行文件、Python 和 WebView2 二进制、Whisper 权重、测试夹具、用户文件以及安装包均通过上游获取或在本地生成。
 
 如需公开发布 Windows 安装包或便携包，应按实际构建清点文件，保留应附带的许可和版权声明，并提供适用许可证要求的对应源码。当前本地打包的 FFmpeg 启用了 GPL 和 version3，应以该构建的确切版本、编译选项和随附第三方库为准。详见[发布准备](docs/OPEN_SOURCE.md)。
+
+## 按需获取的 Windows x64 组件
+
+公开构建不附带以下外部工具。仅在用户确认后按[固定版本与 SHA-256 清单](toolbox/component_catalog.py)从上游获取，或从本机导入。向第三方再分发这些文件时，仍需核对各构建所含依赖、版权声明和对应源码义务。
+
+- [Gyan FFmpeg essentials](https://www.gyan.dev/ffmpeg/builds/) 包含 FFmpeg 和 FFprobe，按该构建的 GPL 条款使用。
+- [Pandoc Windows ZIP](https://pandoc.org/installing.html) 用于文档转换，见 [Pandoc 许可](https://github.com/jgm/pandoc/blob/main/COPYRIGHT)。
+- [Tesseract 5.5.3](https://github.com/tesseract-ocr/tesseract/releases/tag/5.5.3) 与 [tessdata_fast 4.1.0](https://github.com/tesseract-ocr/tessdata_fast/tree/4.1.0) 分别获取。安装器中的动态库另有各自的许可证。
+- [7-Zip 许可说明](https://www.7-zip.org/license.txt) 涵盖 LGPL、BSD 等条款及 unRAR 限制。仅在提取 OCR 程序时临时使用，不执行 MSI 安装。
+
+## 可选语音加速附件
+
+- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 通过 [CTranslate2](https://github.com/OpenNMT/CTranslate2) 执行本地推理。运行库 Python 版本清单见 [requirements-faster-whisper.txt](requirements-faster-whisper.txt)。PyAV、FFmpeg 动态库、ONNX Runtime 等仍适用各自的授权与第三方声明。
+- [Systran/faster-whisper-base](https://huggingface.co/Systran/faster-whisper-base/tree/ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66) 是独立的多语言模型附件，保留 [OpenAI Whisper MIT 声明](https://github.com/openai/whisper/blob/main/LICENSE)。
+- 加速运行库附件不含 PyAV、CTranslate2 或其原生库。用户确认安装时，应用从 PyPI 直接获取 [PyAV 16.1.0](https://pypi.org/project/av/16.1.0/) 与 [CTranslate2 4.8.1](https://pypi.org/project/ctranslate2/4.8.1/) 的 Windows x64 wheel，或由用户离线提供。各文件沿用上游授权。GPU 还需本机提供兼容的 NVIDIA 库。

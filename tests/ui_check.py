@@ -213,26 +213,11 @@ def check_home(ui: UI):
     cards = page.locator(".tool-card")
     if cards.count() != len(TOOLS):
         raise AssertionError("首页工具卡数量 %d != %d" % (cards.count(), len(TOOLS)))
-    # 注意：.home-recent 的「最近记录」也复用 .group-head 样式，只统计工具区分组
-    heads = page.locator(".home-tools .group-head")
-    if heads.count() != 5:
-        raise AssertionError("首页工具区分组数量 %d != 5" % heads.count())
-    if page.locator(".home-tools .tool-grid").count() != 5:
-        raise AssertionError(
-            "首页工具网格数量 %d != 5" % page.locator(".home-tools .tool-grid").count()
-        )
-    system_items = page.locator(".system-strip .system-item")
-    if system_items.count() != 5:
-        raise AssertionError(
-            "系统状态条应有五个引擎，实际 %d 项" % system_items.count()
-        )
+    expect(page.locator("#onlyReady")).to_be_enabled(timeout=15000)
+    expect(page.locator("#readyCount")).to_contain_text("/" + str(len(TOOLS)))
+    expect(page.locator(".sidebar .nav-item")).to_have_count(7)
+    expect(page.locator("#homeSearch")).to_be_visible()
     assert not page.locator("[data-assistant-open], #assistant").count()
-    if page.locator("#homeSearch").count() < 1:
-        raise AssertionError("首页缺少搜索入口 #homeSearch")
-    if page.locator(".sidebar .nav-item").count() < len(TOOLS):
-        raise AssertionError(
-            "侧栏导航项 %d < %d（应列出全部工具）" % (page.locator(".sidebar .nav-item").count(), len(TOOLS))
-        )
     if page.locator(".topbar-actions .icon-btn").count() < 2:
         raise AssertionError("topbar 操作按钮不足（应有历史和主题）")
     # 主题令牌是否真的加载
@@ -249,6 +234,49 @@ def check_home(ui: UI):
         raise AssertionError(
             "首页出现横向滚动：scrollWidth=%d > clientWidth=%d" % (scroll_width, client_width)
         )
+
+
+def check_catalog(ui: UI):
+    page = ui.page
+    ui.goto("/", ".home")
+    for group in sorted({t[2] for t in TOOLS}):
+        page.click('[data-nav-group="%s"]' % group)
+        expected = [t[0] for t in TOOLS if t[2] == group]
+        cards = page.locator(".tool-card")
+        expect(cards).to_have_count(len(expected))
+        assert cards.evaluate_all("items => items.map(item => item.dataset.tool)") == expected
+    page.click('[data-nav-group="all"]')
+    expect(page.locator(".tool-card")).to_have_count(len(TOOLS))
+    search = page.locator("#homeSearch")
+    search.fill("不存在的工具")
+    expect(page.locator(".tool-card")).to_have_count(0)
+    page.click(".catalog-empty button")
+    expect(search).to_be_focused()
+    search.fill("qrcode")
+    expect(page.locator(".tool-card")).to_have_count(1)
+    search.press("Escape")
+    expect(page.locator(".tool-card")).to_have_count(len(TOOLS))
+    if not ui.isolated:
+        return
+    expect(page.locator(".shortcut")).to_have_count(3)
+    with page.expect_response("**/api/preferences/favorites") as saved:
+        page.click('.tool-grid [data-pin="qrcode"]')
+    assert saved.value.ok
+    expect(page.locator(".shortcut").first).to_have_attribute("data-tool", "qrcode")
+    page.evaluate("localStorage.removeItem('toolbox.favorites')")
+    page.reload()
+    page.click('[data-nav-group="favorites"]')
+    expect(page.locator(".tool-card")).to_have_count(4)
+    for _ in range(4):
+        page.locator(".tool-grid .pin").first.click()
+    expect(page.locator(".catalog-empty")).to_contain_text("还没有收藏")
+    page.reload()
+    expect(page.locator(".tool-card")).to_have_count(0)
+    page.click(".catalog-empty a")
+    for tool in ["checksum", "image-convert", "pdf-merge"]:
+        page.click('.tool-grid [data-pin="%s"]' % tool)
+    page.click('.shortcut[data-tool="pdf-merge"]')
+    expect(page.locator('.tool-view[data-tool="pdf-merge"]')).to_be_visible()
 
 
 def check_route(ui: UI, tool_id: str, name: str):
@@ -319,6 +347,9 @@ def check_mobile(ui: UI):
                 % (scroll_width, client_width)
             )
         ui.shot("home-mobile.png")
+        page.locator(".category-picker").select_option("image")
+        expect(page.locator(".tool-card")).to_have_count(3)
+        expect(page.locator(".featured")).to_be_hidden()
         ui.goto("/#/tool/image-convert", '.tool-view[data-tool="image-convert"]')
         ok, scroll_width, client_width = ui.overflow()
         if ok:
@@ -1540,7 +1571,7 @@ def check_route_closes_confirm(ui: UI):
     """P1：hashchange（浏览器前进/后退）必须关闭 confirmDialog、解除滚动锁并回收焦点。"""
     page = ui.page
     ui.goto("/", ".home")
-    page.click('#sidebar .nav-item[data-nav-tool="image-convert"]')
+    page.click('.tool-card[data-tool="image-convert"]')
     page.wait_for_selector('.tool-view[data-tool="image-convert"]', state="visible", timeout=10000)
 
     _open_storage_via_sidebar(ui)
@@ -1701,6 +1732,86 @@ def mock_engines(route):
     route.fulfill(json={"ok": True, "data": {"engines": engines, "whisper": {"models": []}}})
 
 
+def check_model_manager(ui: UI):
+    page = ui.page
+    installs = []
+    state = {"cached": False}
+    pattern = "**/api/models**"
+
+    def models(route):
+        if route.request.method == "POST":
+            installs.append(route.request.post_data_json)
+            state["cached"] = True
+            data = {"id": "qa-install"}
+        else:
+            data = {"package_available": True, "cache_directory": "D:/Models",
+                    "models": [{"name": "base", "cached": state["cached"], "size_mb": 139,
+                                "removable": state["cached"], "bytes": 0}],
+                    "job": {"id": "qa-install", "name": "base", "status": "done"} if state["cached"] else None}
+        route.fulfill(json={"ok": True, "data": data})
+
+    page.route(pattern, models)
+    page.route("**/api/capabilities*", mock_engines)
+    try:
+        ui.goto("/?qa=model-manager#/tool/transcribe", "#field-model")
+        page.locator("#field-model").select_option("base")
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
+        expect(page.locator("[data-run]")).to_be_disabled()
+        page.click(".tool-view [data-models-open]")
+        modal = page.locator(".model-dialog")
+        modal.get_by_role("button", name="安装", exact=True).click()
+        expect(modal).to_contain_text("SHA-256")
+        modal.get_by_role("button", name="返回").click()
+        page.keyboard.press("Escape")
+        expect(modal).to_have_count(0)
+        assert not installs
+        page.click("#sidebar [data-models-open]")
+        modal.get_by_role("button", name="安装", exact=True).click()
+        modal.get_by_role("button", name="确认下载并安装").click()
+        expect(modal).to_contain_text("已安装")
+        assert installs == [{"name": "base", "source": "download", "confirm": True}]
+        page.keyboard.press("Escape")
+        expect(page.locator("[data-run]")).to_be_enabled()
+        expect(page.locator("#field-model")).to_have_value("base")
+    finally:
+        page.unroute(pattern, models)
+        page.unroute("**/api/capabilities*", mock_engines)
+        ui.goto("/", ".home")
+
+
+def check_component_manager(ui: UI):
+    page = ui.page
+    installs = []
+
+    def intercept(route):
+        installs.append(route.request.post_data_json)
+        route.fulfill(status=409, json={"ok": False, "error": "模拟离线"})
+
+    page.route("**/api/models/install", intercept)
+    try:
+        ui.goto("/?qa=components#/", ".home")
+        page.locator(".home-engines .engine-link").click()
+        page.get_by_role("button", name="管理 FFmpeg", exact=True).click()
+        panel = page.locator(".model-dialog")
+        expect(panel.locator(".component-row").first).to_have_attribute("data-component", "ffmpeg")
+        expect(panel.locator(".component-path")).to_have_count(6)
+        panel.locator('[data-component="tesseract"]').get_by_role("button", name="安装", exact=True).click()
+        expect(panel).to_contain_text("7-Zip")
+        expect(panel).to_contain_text("SHA-256")
+        panel.get_by_role("button", name="返回").click()
+        assert not installs
+        panel.locator('[data-component="pandoc"]').get_by_role("button", name="安装", exact=True).click()
+        panel.get_by_role("button", name="确认下载并安装").click()
+        expect(panel.get_by_role("alert")).to_contain_text("模拟离线")
+        assert installs == [{"name": "pandoc", "source": "download", "confirm": True}]
+        panel.get_by_role("button", name="语音模型").click()
+        expect(panel.locator("[data-model=base]")).to_be_visible()
+        page.keyboard.press("Escape")
+    finally:
+        page.unroute("**/api/models/install", intercept)
+        ui.goto("/", ".home")
+
+
 def check_engine_management(ui: UI):
     page = ui.page
     pattern = "**/api/capabilities*"
@@ -1710,6 +1821,10 @@ def check_engine_management(ui: UI):
         expect(page.locator('.tool-card[data-tool="extract-frames"]')).to_contain_text("FFprobe")
         expect(page.locator('.tool-card[data-tool="burn-subtitles"]')).to_contain_text("libass")
         expect(page.locator('.tool-card[data-tool="subtitle-convert"] .engine-issue')).to_be_hidden()
+        page.click("#onlyReady")
+        expect(page.locator('.tool-card[data-tool="extract-frames"]')).to_have_count(0)
+        expect(page.locator('.tool-card[data-tool="subtitle-convert"]')).to_be_visible()
+        page.click("#onlyReady")
         page.locator(".home-engines .engine-link").click()
         expect(page.locator(".engine-row")).to_have_count(5)
         page.keyboard.press("Escape")
@@ -1749,6 +1864,7 @@ def check_transcription_resume(ui: UI):
 
     def start(route):
         state["submitted"] += 1
+        state["payload"] = route.request.post_data_buffer
         respond(route, {"task_id": "qa-transcription"})
 
     def status(route):
@@ -1765,6 +1881,10 @@ def check_transcription_resume(ui: UI):
     page.route("**/api/capabilities*", mock_engines)
     try:
         ui.goto("/?qa=transcribe#/tool/transcribe", '.tool-view[data-tool="transcribe"]')
+        language = page.locator("#field-language")
+        expect(language).to_have_value("auto")
+        expect(language.locator("option")).to_have_count(11)
+        language.select_option("zh")
         page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
         page.locator("[data-run]").click()
         expect(page.locator("[data-status]")).to_contain_text("40%")
@@ -1777,6 +1897,9 @@ def check_transcription_resume(ui: UI):
         state["done"] = True
         expect(page.locator("[data-status]")).to_contain_text("已完成")
         assert state["submitted"] == 1
+        assert b'name="language"\r\n\r\nzh\r\n' in state["payload"]
+        expect(language).to_have_value("zh")
+        language.select_option("auto")
         assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
     finally:
         page.unroute("**/api/capabilities*")
@@ -1849,7 +1972,8 @@ def check_global_progress_reset(ui: UI):
             raise AssertionError("运行中 #globalProgress 未进入进行中态：%r" % state)
         ui.shot("global-progress-running.png", full_page=False)
 
-        page.click('#sidebar .nav-item[data-nav-tool="qrcode"]')
+        page.click('[data-nav-group="text"]')
+        page.click('.tool-card[data-tool="qrcode"]')
         page.wait_for_selector('.tool-view[data-tool="qrcode"]', state="visible", timeout=10000)
         page.wait_for_timeout(700)
         state = _progress_rail_state(page)
@@ -2103,7 +2227,10 @@ def main(argv=None) -> int:
             # 1. 首页
             reporter.section("首页与外壳")
             index = ui.step("home")
-            reporter.check("首页渲染（23 工具卡/5 组/引擎条/令牌）", guarded(ui, "home", lambda: check_home(ui)))
+            reporter.check("首页渲染（24 工具卡/分类/引擎概览/令牌）", guarded(ui, "home", lambda: check_home(ui)))
+            reporter.check("分类、搜索、收藏及跨端口恢复", guarded(ui, "catalog", lambda: check_catalog(ui)))
+            reporter.check("组件来源、依赖、确认与离线失败", guarded(ui, "components", lambda: check_component_manager(ui)))
+            reporter.check("模型管理仅在确认后提交安装并同步转写页", guarded(ui, "models", lambda: check_model_manager(ui)))
             reporter.check("首页 console 无 error", lambda: ui.check_no_console("首页", index))
 
             # 2. 各工具路由

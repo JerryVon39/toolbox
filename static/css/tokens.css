@@ -10,7 +10,7 @@
   color-scheme: light;
 
   /* 颜色 · 契约（docs/DESIGN.md §2.1） */
-  --bg: #F2F4F7;
+  --bg: #F6F7FA;
   --surface: #FFFFFF;
   --surface-2: #F8F9FC;
   --surface-3: #E8EDF3;
@@ -83,17 +83,17 @@
   --sp-7: 26px;
   --sp-8: 34px;
 
-  --r-1: 3px;
-  --r-2: 5px;
-  --r-3: 10px;
+  --r-1: 5px;
+  --r-2: 8px;
+  --r-3: 13px;
   --r-4: 14px;
   --r-5: 18px;
   --r-pill: 999px;
 
-  --sidebar-w: 244px;
-  --topbar-h: 56px;
-  --content-max: 1200px;
-  --content-pad-x: 34px;
+  --sidebar-w: 222px;
+  --topbar-h: 76px;
+  --content-max: 1216px;
+  --content-pad-x: 48px;
 
   /* 动效（docs/DESIGN.md §2.5） */
   --ease: cubic-bezier(.2, .7, .3, 1);

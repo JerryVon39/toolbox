@@ -7,7 +7,7 @@
 
 ## 1. 使用方式
 
-从 [GitHub 稳定版](https://github.com/JerryVon39/toolbox/releases/latest) 下载时，文件名带 Core 或 Whisper。两种公开版均需要自行安装外部引擎，缺少 WebView2 时需联网补装。下文未标注版本类型的文件名对应开发者本地标准构建。
+从 [GitHub 稳定版](https://github.com/JerryVon39/toolbox/releases/latest) 下载时，文件名带 Core 或 Whisper。公开版均不附带外部引擎，2.4.2可在组件管理中按需安装，缺少 WebView2 时需联网补装。下文未标注版本类型的文件名对应开发者本地标准构建。
 
 ### 1.1 安装包（推荐给普通用户）
 
@@ -17,7 +17,7 @@
 
 - 安装位置：`%LOCALAPPDATA%\Programs\Toolbox`
 - 用户数据（输出文件、历史、日志、模型、工作台偏好）：`%LOCALAPPDATA%\Toolbox`
-- 卸载时**保留**数据目录，删除应用本体。
+- 卸载默认**保留数据**。2.4.2可按类别勾选清理范围，删除输出需要额外确认。便携版从「模型管理 → 清理本机数据」进入。
 
 ### 1.2 便携版（免安装）
 
@@ -104,8 +104,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 
 - 需要 [Inno Setup 6](https://jrsoftware.org/isdl.php)（`ISCC.exe` 在 PATH、默认安装位置或 `%LOCALAPPDATA%\Programs\Inno Setup 6` 即可；未安装时构建安装包会失败，可通过 -SkipInstaller 仅构建便携版）。
 - 脚本把 `dist\Toolbox-Portable-<版本>-x64` 编译为 `dist\Toolbox-Setup-<版本>-x64.exe`（中文/英文双语安装界面）。
-- 安装包配置在 `installer/toolbox.iss`：per-user 安装、可选桌面/开机启动、卸载保留数据目录；中文语言文件为 `installer/ChineseSimplified.isl`。
-- 支持静默安装/卸载（用于自动化验证）：`Toolbox-Setup-<版本>-x64.exe /VERYSILENT /CURRENTUSER`；卸载 `%LOCALAPPDATA%\Programs\Toolbox\unins000.exe /VERYSILENT`。静默模式不弹任何确认框（`InitializeUninstall` 里只允许用 `UninstallSilent` 判断，**不能用 `WizardSilent`**，后者在卸载脚本中运行时会报 fatal）。
+- 安装包配置在 `installer/toolbox.iss`：per-user 安装、可选桌面/开机启动、交互卸载可选清理，静默卸载与覆盖升级保留数据目录。中文语言文件为 `installer/ChineseSimplified.isl`。
+- 支持静默安装/卸载（用于自动化验证）：`Toolbox-Setup-<版本>-x64.exe /VERYSILENT /CURRENTUSER`；卸载 `%LOCALAPPDATA%\Programs\Toolbox\unins000.exe /VERYSILENT`。静默模式不弹任何确认框（`CurUninstallStepChanged` 里只允许用 `UninstallSilent` 判断，**不能用 `WizardSilent`**，后者在卸载脚本中运行时会报 fatal）。
 
 ### 发布前检查清单
 
@@ -141,7 +141,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 
 - 源码模式：数据目录 = 仓库根目录（`output/`、`uploads/`），日志写 stderr。
 - 打包模式：数据目录 = `%LOCALAPPDATA%\Toolbox`；日志写 `logs\toolbox.log`。
-- 引擎查找顺序：`<应用>/bin` → `<数据>/bin` → `<数据>/components/bin` → PATH。因此打包版优先用自带引擎，不读系统里版本不一致的二进制。
+- 手动指定的路径优先，失效时提示重新选择。自动模式依次尝试托管版本、应用或数据目录中的 bin、系统 PATH、Windows 安装记录和常用位置。旧的托管版本可在组件管理中单独卸载。
 
 ## 5. 桌面窗口与本地通信
 
@@ -165,8 +165,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 | 停止程序 | 右键托盘「退出」，或运行 `Toolbox.exe --stop` |
 | 桌面窗口无法启动 | 检查 `%LOCALAPPDATA%\Toolbox\logs\desktop.log` 和 `launcher.log`，或运行 `Toolbox-debug.cmd` |
 | 杀软拦截 | 添加信任；正式发布请签名 |
-| 某工具不可用 | 首页引擎状态灯会显示缺失；检查 `bin\` 是否缺 exe 或 `tessdata` |
-| 想彻底删除 | 卸载应用（删应用目录），再手动删 `%LOCALAPPDATA%\Toolbox` |
+| 某工具不可用 | 在「引擎管理」中查看组件状态，检查 `bin\` 是否缺 exe 或 `tessdata` |
+| 想彻底删除 | 选择「彻底卸载」并核对预览。输出另行确认，保留未登记、被修改或无法确定归属的文件 |
 | 中文用户名/路径 | 已做兼容；仍建议安装路径避免特殊字符 |
 
 ## 8. 与 M3（AI 组件）的关系
@@ -211,5 +211,24 @@ py scripts/build_public.py --edition Both
 
 - 输出到 `dist/public-<版本>/assets`。Core 生成安装包和便携 ZIP，Whisper 生成带 base 模型的便携 ZIP。只需要其中一种时指定 `--edition Core` 或 `--edition Whisper`。用 `--out` 指定新目录，脚本拒绝覆盖旧目录。构建中间文件和 pending 目录不用于上传。
 - 默认下载独立 Python 并安装依赖。也可通过 `--core-runtime` 和 `--whisper-runtime` 指定经过审核、已安装完整依赖的独立 Python 目录，勿使用日常开发环境。使用缓存模型时设置 `TOOLBOX_WHISPER_DIR` 指向含 base.pt 的目录。
-- 构建时跳过本机外部引擎，核对 Python 依赖清单、许可文件和模型。依赖有增减时先检查来源与分发要求，再更新脚本清单。每个压缩包包含 `COMPONENTS.txt`。检查 [第三方说明](../THIRD_PARTY_NOTICES.md) 和 [发布准备](OPEN_SOURCE.md)。
+- 构建时跳过本机外部引擎，核对 Python 依赖清单、许可文件和模型。依赖有增减时先检查来源与分发要求，再更新脚本清单。两个应用便携包包含 `COMPONENTS.txt`。独立运行库 ZIP 只含语音依赖和相应的包元数据。检查 [第三方说明](../THIRD_PARTY_NOTICES.md) 和 [发布准备](OPEN_SOURCE.md)。
 - 在隔离 Windows 环境验证安装、升级、卸载和两种便携包。无外部引擎时检查 15 项内置工具，补齐引擎后用真实音频检查转写与烧录。只将 assets 中的文件放入 Release，核对标签、版本及 SHA-256 后手动发布。
+
+## 2.4.1 独立语音运行库
+
+用 `py scripts/build_public.py --edition Both` 构建全套 Windows x64 包。脚本先构建 Whisper，再从两个 Python 3.12 运行时的 site-packages 中提取语音依赖，生成独立 ZIP。Core 仅带该 ZIP 的 SHA-256 和体积信息。单独使用 `--edition Core` 不会生成配套 ZIP 或安装入口，仍可使用独立 Whisper 便携版。
+
+发布时将同一次构建的全部附件和校验清单放在 `v2.4.1` 下。不要重压缩或混用其他批次的运行库，否则 Core 将拒绝安装。开发版测试直接导入 ZIP。运行库安装在用户数据目录的 `components` 下，模型位置可在应用内另行指定。
+
+## 2.4.2 可选语音加速
+
+在 Windows x64 构建机使用 uv、CPython 3.12 和已审核的运行时。以下操作仅构建本地候选包。选择构建加速附件时才会获取依赖与模型。
+
+```powershell
+py scripts/build_fast.py --out dist/fast-2.4.2
+py scripts/build_public.py --edition Both --fast-dir dist/fast-2.4.2 --out dist/public-2.4.2
+```
+
+加速构建固定依赖版本与上游模型提交，校验四个模型文件并额外收集许可。可通过 `--runtime`、`--weights`、`--notices` 指定可信的本地输入。公开构建核对两个附件摘要，只把 `fast-assets.json` 写入 Core 和 Whisper 主程序。省略 `--fast-dir` 时不提供加速安装入口。源码调试使用 Windows CPython 3.12，设置 `TOOLBOX_FAST_BUNDLE` 为生成的加速附件目录，再启动 app.py。
+
+发布前核对原生库的再分发条件，确认 Release 上传全部对应附件。在线下载指向与应用版本匹配的 GitHub Release。加速运行库主包排除 PyAV 和 CTranslate2，客户端从 PyPI 获取这两个固定轮子。详见 [离线安装方法](../README.md#语音加速)。原版 Whisper 运行库与加速运行库独立升级、独立卸载。
