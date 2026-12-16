@@ -707,7 +707,8 @@ class WhisperCheckpointTests(unittest.TestCase):
             (target / "base.pt").unlink()
             self.assertEqual(self.client.post("/api/models/migrate", json=args).status_code, 202)
             self.assertEqual(self.wait()["status"], "done")
-            self.assertEqual(config._model_directory(), target)
+            # Windows TEMP may contain an 8.3 alias while migration saves the long path.
+            self.assertTrue(config._model_directory().samefile(target))
             self.assertEqual((target / "base.pt").read_bytes(), self.model)
             self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
 
