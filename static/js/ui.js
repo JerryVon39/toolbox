@@ -10,6 +10,9 @@
  * ------------------------------------------------------------------ */
 
 export const ICONS = {
+  settings: '<path d="M4 6h6m4 0h6M4 18h10m4 0h2M4 12h2m4 0h10"/><circle cx="12" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  star: '<path d="m12 2.5 3 6.2 6.8 1-4.9 4.8 1.2 6.8-6.1-3.2-6.1 3.2 1.2-6.8-4.9-4.8 6.8-1Z"/>',
   mic:
     '<path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/>' +
     '<path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3M9 21h6"/>',
@@ -484,67 +487,6 @@ export function metaChips(meta) {
 /** kbd element. */
 export function kbd(text) {
   return h("kbd", { class: "kbd" }, String(text));
-}
-
-/* ------------------------------------------------------------------ *
- * Engine status rail / system strip
- * ------------------------------------------------------------------ */
-
-/** The five engines shown in the sidebar rail and home system strip. */
-export const EXPECTED_ENGINE_LIST = [
-  { id: "whisper", name: "Whisper" },
-  { id: "ffmpeg", name: "FFmpeg" },
-  { id: "ffprobe", name: "FFprobe" },
-  { id: "pandoc", name: "Pandoc" },
-  { id: "tesseract", name: "Tesseract" },
-];
-
-function engineStateClass(engine, mode) {
-  if (mode === "probing") return "is-probing";
-  if (engine.available === true) return "is-on";
-  if (engine.available === null || engine.available === undefined) return "is-probing";
-  return "is-off";
-}
-
-function engineVersionText(engine, mode) {
-  if (mode === "probing") return "…";
-  if (mode === "error") return "—";
-  if (engine.available === true) return engine.version || "";
-  return engine.found ? "检测失败" : "未安装";
-}
-
-/**
- * Render the four engines into a container.
- * variant "rail"  → sidebar `.engine` rows
- * variant "strip" → home `.system-item` LEDs
- * mode "probing" (initial) | "error" (backend unreachable) | default data mode
- */
-export function renderEngineStatus(container, engines, { variant = "rail", mode = "ready" } = {}) {
-  if (!container) return;
-  clear(container);
-  const list = Array.isArray(engines) && engines.length
-    ? engines
-    : EXPECTED_ENGINE_LIST.map((engine) => ({
-        ...engine,
-        available: mode === "probing" ? null : false,
-        version: "",
-        hint: "",
-      }));
-
-  list.forEach((engine) => {
-    const flag = engineStateClass(engine, mode);
-    const version = engineVersionText(engine, mode);
-    const tooltip = mode === "error"
-      ? "无法连接后端服务，无法探测 " + engine.name
-      : (engine.hint || engine.name + (engine.available ? " 可用" : " 不可用"));
-    const dot = h("span", { class: "engine-dot " + flag });
-    const name = h("span", { class: "engine-name" }, engine.name);
-    const ver = version ? h("span", { class: "engine-version" }, version) : null;
-    const node = variant === "strip"
-      ? h("span", { class: "system-item " + flag, title: tooltip }, dot, name, ver)
-      : h("div", { class: "engine " + flag, title: tooltip }, dot, name, ver);
-    container.appendChild(node);
-  });
 }
 
 /* ------------------------------------------------------------------ *

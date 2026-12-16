@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from toolbox import capabilities, config, jobs, storage, subprocess_utils, textio, whisper_service  # noqa: E402
+from toolbox import capabilities, config, jobs, model_manager, ownership, storage, subprocess_utils, textio, whisper_service  # noqa: E402
 from toolbox.helpers import ToolError  # noqa: E402
 
 
@@ -555,53 +555,184 @@ class WhisperCheckpointTests(unittest.TestCase):
         root = Path(directory.name)
         self.cache = root / "cache"
         self.bundled = root / "bundled"
-        for key, path in (("WHISPER_CACHE_DIR", self.cache), ("WHISPER_BUNDLED_DIR", self.bundled)):
+        for key, path in (("DATA_DIR", root), ("WHISPER_CACHE_DIR", self.cache), ("WHISPER_BUNDLED_DIR", self.bundled)):
             patch = mock.patch.object(config, key, path)
             patch.start()
             self.addCleanup(patch.stop)
         self.model = b"checkpoint fixture"
         digest = hashlib.sha256(self.model).hexdigest()
-        self.url = f"https://test.invalid/{digest}/base.pt"
+        override = mock.patch.dict(config.MODEL_SHA256, base=digest)
+        override.start()
+        self.addCleanup(override.stop)
+        job = mock.patch.object(model_manager, "_job", {})
+        job.start()
+        self.addCleanup(job.stop)
+        self.client = make_client()
+
+    def start(self, **values):
+        data = {"name": "base", "confirm": True, **values}
+        return self.client.post("/api/models/install", json=data)
+
+    def wait(self):
+        deadline = time.monotonic() + 5
+        while model_manager._busy() and time.monotonic() < deadline:
+            time.sleep(.01)
+        return self.client.get("/api/models").get_json()["data"]["job"]
+
+    def response(self, data, status=200):
+        result = io.BytesIO(data)
+        result.headers = {"Content-Length": str(len(data))}
+        result.status = status
+        return result
 
     def test_bundled_model_loads_without_network(self):
         self.bundled.mkdir()
         checkpoint = self.bundled / "base.pt"
         checkpoint.write_bytes(self.model)
-        with mock.patch.object(whisper_service, "urlopen") as source:
-            actual = whisper_service._get_checkpoint("base", self.url, mock.Mock(), mock.Mock())
-        self.assertEqual(actual, checkpoint)
+        with mock.patch.object(model_manager, "urlopen") as source:
+            self.assertEqual(whisper_service._get_checkpoint("base"), checkpoint)
+            self.assertEqual(self.client.post("/api/models/remove", json={"name": "base", "confirm": True}).status_code, 409)
         source.assert_not_called()
         self.assertFalse(self.cache.exists())
+        self.assertTrue(checkpoint.exists())
 
-    def test_download_reports_progress_and_publishes_verified_model(self):
-        data = io.BytesIO(self.model)
-        data.headers = {"Content-Length": str(len(self.model))}
-        stage, progress = mock.Mock(), mock.Mock()
-        with mock.patch.object(whisper_service, "urlopen", return_value=data):
-            path = whisper_service._get_checkpoint("base", self.url, stage, progress)
-        self.assertEqual(path.read_bytes(), self.model)
-        self.assertEqual(list(self.cache.iterdir()), [path])
-        stage.assert_called_once_with("downloading_model")
-        self.assertEqual(progress.call_args_list, [
-            mock.call(0, len(self.model)), mock.call(len(self.model), len(self.model)),
-        ])
-
-    def test_invalid_download_and_low_disk_leave_no_partial_files(self):
-        for payload, free, expected in (
-            (b"invalid", 100, "model_checksum"),
-            (self.model, 1, "model_disk_space"),
+    def test_no_implicit_download_or_unconfirmed_write(self):
+        with (
+            mock.patch.object(model_manager, "urlopen") as source,
+            mock.patch.object(whisper_service, "package_available", return_value=True),
+            mock.patch.object(whisper_service, "_model", None),
         ):
-            with self.subTest(expected=expected):
-                data = io.BytesIO(payload)
-                data.headers = {"Content-Length": str(len(payload))}
-                with (
-                    mock.patch.object(whisper_service, "urlopen", return_value=data),
-                    mock.patch.object(whisper_service.shutil, "disk_usage", return_value=types.SimpleNamespace(free=free)),
-                    self.assertRaises(ToolError) as caught,
-                ):
-                    whisper_service._get_checkpoint("base", self.url, mock.Mock(), mock.Mock())
-                self.assertEqual(caught.exception.code, expected)
-                self.assertEqual(list(self.cache.iterdir()), [])
+            self.assertEqual(self.client.get("/api/models").status_code, 200)
+            for bad in [False, None, "true", 1]:
+                self.assertEqual(self.start(confirm=bad).status_code, 400)
+            self.assertEqual(self.start(name="../base").status_code, 400)
+            self.assertEqual(self.client.post("/api/model", json={"model": "base"}).status_code, 409)
+            response = self.client.post("/api/transcribe", data={"model": "base", "file": (io.BytesIO(b"audio"), "a.wav")})
+            self.assertEqual(response.json["code"], "model_not_installed")
+            self.cache.mkdir()
+            (self.cache / "base.pt").write_bytes(b"bad")
+            self.assertEqual(self.client.post("/api/model", json={"model": "base"}).json["code"], "model_checksum")
+            source.assert_not_called()
+
+    def test_resume_download_reports_progress_and_publishes_verified_model(self):
+        self.cache.mkdir()
+        partial = model_manager._asset("base").part
+        partial.write_bytes(self.model[:4])
+        ownership.record(partial, "temp")
+        data = self.response(self.model[4:], 206)
+        data.headers["Content-Range"] = f"bytes 4-{len(self.model)-1}/{len(self.model)}"
+        with mock.patch.object(model_manager, "urlopen", return_value=data) as source:
+            self.assertEqual(self.start().status_code, 202)
+            result = self.wait()
+            self.assertEqual(result["status"], "done", result)
+            self.assertEqual(result["done"], len(self.model))
+            self.assertEqual(source.call_args.args[0].get_header("Range"), "bytes=4-")
+        self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
+        self.assertFalse(partial.exists())
+
+    def test_cancel_during_download_preserves_partial_until_discard(self):
+        blocked = threading.Event()
+        resume = threading.Event()
+        data = self.response(self.model)
+        chunks = iter((self.model[:4], self.model[4:], b""))
+
+        def read_chunk(_):
+            value = next(chunks)
+            if value == self.model[4:]:
+                blocked.set()
+                resume.wait(5)
+            return value
+
+        data.read = read_chunk
+        with mock.patch.object(model_manager, "urlopen", return_value=data):
+            job = self.start().json["data"]
+            try:
+                self.assertTrue(blocked.wait(3))
+                self.assertEqual(self.client.get("/api/models").json["data"]["job"]["done"], 4)
+                self.assertEqual(self.client.post("/api/models/cancel", json={"id": "wrong"}).status_code, 409)
+                self.assertEqual(self.client.post("/api/models/cancel", json={"id": job["id"]}).status_code, 200)
+            finally:
+                resume.set()
+            self.assertEqual(self.wait()["status"], "cancelled")
+        self.assertFalse((self.cache / "base.pt").exists())
+        self.assertTrue(model_manager._asset("base").part.is_file())
+        self.client.post("/api/models/remove", json={"confirm": True, "name": "base", "partial": True})
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_ignored_range_restarts_and_invalid_range_does_not_append(self):
+        self.cache.mkdir()
+        partial = model_manager._asset("base").part
+        partial.write_bytes(b"old")
+        ownership.record(partial, "temp")
+        for status, expected in [(206, "error"), (200, "done")]:
+            with mock.patch.object(model_manager, "urlopen", return_value=self.response(self.model, status)):
+                self.start()
+                self.assertEqual(self.wait()["status"], expected)
+                if status == 206:
+                    self.assertEqual(partial.read_bytes(), b"old")
+        self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
+
+    def test_invalid_download_and_low_disk_preserve_existing_file(self):
+        self.cache.mkdir()
+        target = self.cache / "base.pt"
+        target.write_bytes(b"original")
+        for payload, free, message in [(b"invalid", 100, "校验"), (self.model, 1, "空间")]:
+            with (
+                mock.patch.object(model_manager, "urlopen", return_value=self.response(payload)),
+                mock.patch.object(model_manager.shutil, "disk_usage", return_value=types.SimpleNamespace(free=free)),
+            ):
+                self.start()
+                result = self.wait()
+                self.assertEqual(result["status"], "error")
+                self.assertIn(message, result["message"])
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(list(self.cache.iterdir()), [target])
+
+    def test_directory_migration_keeps_original_and_never_overwrites(self):
+        root = self.cache.parent
+        self.cache.mkdir()
+        (self.cache / "base.pt").write_bytes(self.model)
+        target = root / "Toolbox-Whisper"
+        target.mkdir()
+        (target / "base.pt").write_bytes(b"other")
+        with (
+            mock.patch.dict(os.environ, {"TOOLBOX_WHISPER_DIR": ""}),
+            mock.patch.multiple(config, DATA_DIR=root, MODEL_LOCATION=root / "location.json"),
+        ):
+            args = {"parent": str(root), "confirm": True}
+            self.assertEqual(self.client.post("/api/models/migrate", json=args).status_code, 202)
+            self.assertEqual(self.wait()["status"], "error")
+            self.assertEqual((target / "base.pt").read_bytes(), b"other")
+            self.assertEqual(config.WHISPER_CACHE_DIR, self.cache)
+            (target / "base.pt").unlink()
+            self.assertEqual(self.client.post("/api/models/migrate", json=args).status_code, 202)
+            self.assertEqual(self.wait()["status"], "done")
+            # Windows TEMP may contain an 8.3 alias while migration saves the long path.
+            self.assertTrue(config._model_directory().samefile(target))
+            self.assertEqual((target / "base.pt").read_bytes(), self.model)
+            self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
+
+    def test_file_import_cancel_busy_and_uninstall(self):
+        with mock.patch.object(model_manager, "urlopen") as network:
+            for cancel in (True, False):
+                job = self.start(source="file", size=len(self.model)).json["data"]
+                self.assertEqual(self.start().status_code, 409)
+                url = "/api/models/import/" + job["id"]
+                self.assertEqual(self.client.post(url + "?offset=1", data=b"bad").status_code, 409)
+                self.assertEqual(self.client.post(url + "?offset=0", data=self.model[:3]).status_code, 200)
+                if cancel:
+                    self.client.post("/api/models/cancel", json={"id": job["id"]})
+                    self.assertEqual(self.wait()["status"], "cancelled")
+                    self.assertEqual(list(self.cache.iterdir()), [])
+                else:
+                    self.client.post(url + "?offset=3", data=self.model[3:])
+                    self.assertEqual(self.wait()["status"], "done")
+            network.assert_not_called()
+        target = self.cache / "base.pt"
+        self.assertEqual(target.read_bytes(), self.model)
+        self.assertEqual(self.client.post("/api/models/remove", json={"name": "base"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/models/remove", json={"name": "base", "confirm": True}).status_code, 200)
+        self.assertFalse(target.exists())
 
 
 class DesktopMultipartTests(unittest.TestCase):
@@ -909,7 +1040,7 @@ class DocFormatsCacheTests(unittest.TestCase):
         completed = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="markdown\ndocx\n", stderr=""
         )
-        with mock.patch.object(documents_mod.shutil, "which", return_value="pandoc"), mock.patch.object(
+        with mock.patch.object(capabilities, "_which", return_value="pandoc"), mock.patch.object(
             documents_mod, "run", return_value=completed
         ) as run_mock, mock.patch.object(documents_mod, "_formats_cache", {"ts": 0.0, "data": None}):
             first = documents_mod._pandoc_formats()
@@ -1726,6 +1857,7 @@ class TranscribeAdmissionTests(unittest.TestCase):
 
         with (
             mock.patch.object(whisper_service, "package_available", return_value=True),
+            mock.patch.object(whisper_service, "model_is_cached", return_value=True),
             mock.patch.object(transcribe, "_probe_duration", return_value=3),
             mock.patch.object(jobs, "create", side_effect=ToolError("已满", "too_many_tasks", 503)),
         ):
@@ -1741,6 +1873,7 @@ class TranscribeAdmissionTests(unittest.TestCase):
         started_with = jobs.count()
         with (
             mock.patch.object(whisper_service, "package_available", return_value=True),
+            mock.patch.object(whisper_service, "model_is_cached", return_value=True),
             mock.patch.object(transcribe, "_probe_duration", return_value=3),
             mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")),
         ):
@@ -1971,6 +2104,16 @@ class EngineDiagnosticsTests(unittest.TestCase):
         with mock.patch.object(capabilities, "_which", return_value=None):
             self.assertEqual(capabilities.get_engine("tesseract", force=True)["languages"], [])
             self.assertEqual(capabilities.tesseract_languages(), [])
+
+
+class FavoritePreferencesTests(unittest.TestCase):
+    def test_favorites_accept_ordered_unique_tool_ids_and_empty_list(self):
+        from toolbox.preferences import valid
+
+        self.assertTrue(valid("favorites", ["qrcode", "pdf-merge"]))
+        self.assertTrue(valid("favorites", []))
+        for invalid in ["pdf", None, {}, ["../x"], ["x", "x"], [1], [[]], ["a%d" % i for i in range(65)]]:
+            self.assertFalse(valid("favorites", invalid), invalid)
 
 
 if __name__ == "__main__":

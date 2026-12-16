@@ -238,10 +238,12 @@ export function renderWorkspace(container, toolId) {
   container.replaceChildren(root);
   if (ws.els.engineNote) {
     const update = data => {
-      if (ws.destroyed) return;
+      if (ws.destroyed || data === ws.capabilities) return;
       ws.capabilities = data;
       ws.probeFailed = false;
-      markLanguages(ws.controls.get("language")?.el, data);
+      if (tool.id === "ocr" || tool.id === "pdf-extract") {
+        markLanguages(ws.controls.get("language")?.el, data);
+      }
       syncRun(ws);
     };
     ws.stopFns.push(watchEngines(update));
@@ -276,7 +278,10 @@ export function renderWorkspace(container, toolId) {
   }
 
   if (tool.fields && tool.fields.some((field) => field.optionsSource === "models")) {
-    loadModelOptions(ws);
+    const reload = () => loadModelOptions(ws);
+    window.addEventListener("toolbox:models", reload);
+    ws.stopFns.push(() => window.removeEventListener("toolbox:models", reload));
+    reload();
   }
   loadToolRecent(ws);
 
@@ -345,7 +350,9 @@ function buildInputPanel(ws) {
   if (["FFmpeg", "Whisper", "Pandoc", "Tesseract"].includes(tool.engine) || tool.id === "pdf-extract") {
     ws.els.engineMessage = h("span", { role: "status" });
     ws.els.engineNote = h("div", { class: "engine-note", hidden: true }, ws.els.engineMessage,
-      h("button", { type: "button", class: "engine-link", onClick: openEngines }, "管理引擎"));
+      h("button", { type: "button", class: "engine-link", onClick: () => openEngines(
+        ws.engineIssue?.includes("FFprobe") ? "ffprobe" : ws.engineIssue?.includes("FFmpeg") ? "ffmpeg" :
+          tool.id === "pdf-extract" ? "tesseract" : tool.engine.toLowerCase()) }, "管理引擎"));
     body.appendChild(ws.els.engineNote);
   }
   if (tool.upload) {
@@ -858,7 +865,8 @@ function buildField(ws, field) {
       h("label", { class: "field-label", for: id }, field.label),
       select,
       fieldNote(field),
-      field.optionsSource === "models" ? ws.els.modelDetails : null
+      field.optionsSource === "models" ? [ws.els.modelDetails,
+        h("button", { type: "button", class: "engine-link", "data-models-open": "" }, "模型管理")] : null
     );
   }
 
@@ -1133,7 +1141,7 @@ function missingRequirement(ws) {
     return "请先选择要处理的文件。";
   }
   if (ws.pdfPages && !ws.pdfPages.ready()) return "请等待 PDF 页码加载。";
-  if (ws.whisperUnavailable) return "缺少 Whisper 运行库。";
+  if (ws.els.modelSelect && !ws.modelReady) return "请先在模型管理中安装所选模型。";
   for (const field of tool.fields || []) {
     if (field.type === "file" && field.required && !ws.extra[field.name]) {
       return "请先选择「" + field.label + "」。";
@@ -1149,6 +1157,20 @@ function missingRequirement(ws) {
 }
 
 function syncRun(ws) {
+  if (ws.els.modelSelect && ws.modelData) {
+    const data = ws.modelData;
+    const name = ws.values.model || data.default || data.current || "base";
+    const fast = name === "faster-base";
+    const cached = data.models.some(model => model.name === name && model.cached);
+    const device = ws.controls.get("device")?.el;
+    if (device) device.closest(".field").hidden = !fast;
+    ws.modelReady = fast ? data.fast_ready : cached && data.package_available !== false;
+    ws.els.modelDetails.hidden = false;
+    ws.els.modelDetails.textContent = fast
+      ? (data.fast_ready ? "加速运行库和 base 模型已就绪。" : "请先安装 faster-whisper 运行库与专用 base 模型。")
+      : data.package_available === false ? "请先在模型管理中查看运行库安装方式。"
+      : cached ? "将使用本机模型 " + name + "。" : name + " 尚未安装。请先打开模型管理，安装完成后再开始转写。";
+  }
   if (ws.els.engineNote) {
     ws.engineIssue = toolIssue(ws.tool, ws.capabilities, ws.values, ws.files[0]?.name);
     const message = ws.engineIssue || (ws.probeFailed ? "无法检测引擎状态" : "");
@@ -1415,17 +1437,8 @@ async function runTranscribe(ws) {
         const estimate = Number(data.estimated_seconds) || 0;
         const progress = Number(data.progress) || 0;
         const percent = Math.max(0, Math.min(100, progress * 100));
-        if (data.stage === "downloading_model") {
-          const downloaded = data.download_bytes;
-          const total = data.download_total_bytes;
-          const amount = total > 0 ? fmtBytes(downloaded) + " / " + fmtBytes(total)
-            : downloaded > 0 ? fmtBytes(downloaded) : "";
-          const text = "正在下载 Whisper 模型" + (amount ? " · " + amount : "…");
-          updateBusy(ws, {
-            text, progress: total > 0 ? Math.min(100, downloaded / total * 100) : null,
-            hint: "模型下载完成后会自动开始转写。",
-          });
-          setStatusLine(ws.els.status, text, "busy");
+        if (data.stage === "cpu_fallback") {
+          updateBusy(ws, { text: "GPU 执行失败，正在使用 CPU INT8 转写…", progress: null, hint: "" });
         } else if (data.stage === "loading_model") {
           updateBusy(ws, {
             text: "正在加载 Whisper 模型…",
@@ -2191,28 +2204,19 @@ async function loadModelOptions(ws) {
     if (ws.destroyed || !select.isConnected) return;
     const models = Array.isArray(data && data.models) ? data.models : [];
     const current = data && data.current ? data.current : "";
-    ws.whisperUnavailable = data?.package_available === false;
+    ws.modelData = { ...data, models };
     select.replaceChildren();
-    if (ws.whisperUnavailable) {
-      select.appendChild(h("option", { value: "" }, "缺少 Whisper 运行库"));
-      ws.els.modelDetails.hidden = false;
-      ws.els.modelDetails.textContent = "请使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。";
-      syncRun(ws);
-      return;
-    }
-    if (data?.cache_directory) {
-      ws.els.modelDetails.hidden = false;
-      const free = Number.isFinite(data.free_bytes) ? "，可用空间 " + fmtBytes(data.free_bytes) : "";
-      ws.els.modelDetails.textContent = "模型目录 " + data.cache_directory + free + "。";
-    }
-    select.appendChild(h("option", { value: "" },
-      current ? "自动（当前 " + current + "）" : "自动（首次转写时加载）"));
+    select.appendChild(h("option", { value: "" }, "自动（" + (data.default || current || "base") + "）"));
     models.forEach((model) => {
       const label = model.name + (model.cached
         ? " · 已缓存"
-        : " · 需下载" + (model.size_mb ? " " + modelSizeLabel(model.size_mb) : ""));
+        : " · 未安装" + (model.size_mb ? " " + modelSizeLabel(model.size_mb) : ""));
       select.appendChild(h("option", { value: model.name }, label));
     });
+    if (data.fast?.length) {
+      select.appendChild(h("option", { value: "faster-base" },
+        "faster-whisper · base" + (data.fast_ready ? " · 可用" : " · 未安装")));
+    }
     select.disabled = false;
     const savedModel = readParams(ws.tool.id).model;
     const canRestore = savedModel &&
@@ -2222,12 +2226,12 @@ async function loadModelOptions(ws) {
     syncRun(ws);
   } catch {
     if (ws.destroyed || !select.isConnected) return;
-    select.replaceChildren(h("option", { value: "" }, "自动（模型列表读取失败）"));
-    ["tiny", "base", "small", "medium", "large-v3", "turbo"].forEach((name) => {
-      select.appendChild(h("option", { value: name }, name));
-    });
-    select.disabled = false;
-    select.value = "";
+    ws.modelData = null;
+    ws.modelReady = false;
+    select.replaceChildren(h("option", { value: "" }, "模型列表读取失败"));
+    select.disabled = true;
+    ws.els.modelDetails.hidden = false;
+    ws.els.modelDetails.textContent = "打开模型管理重试。";
     syncRun(ws);
   }
 }

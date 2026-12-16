@@ -24,6 +24,12 @@ def read():
 def valid(key, value):
     if key == "theme":
         return value in ("light", "dark")
+    if key == "favorites":
+        return (
+            isinstance(value, list) and len(value) <= 64
+            and all(isinstance(item, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", item) for item in value)
+            and len(set(value)) == len(value)
+        )
     return bool(_tool_key.fullmatch(key)) and isinstance(value, dict) and len(value) <= 32 and all(
         isinstance(name, str) and len(name) <= 64 and isinstance(item, str)
         for name, item in value.items()

@@ -218,7 +218,8 @@ toolbox/
 | 方法 | 路径 | 响应 `data` |
 |---|---|---|
 | GET | `/` | HTML（render_template） |
-| GET | `/api/health` | `{status:"up",version:"2.3.3",uptime_seconds:12,pid:4321}`（`pid` 位于 `data` 内，供启动器 `--stop` 核对进程身份） |
+| PUT / POST | `/api/preferences/<key>` | JSON 请求体 `{"value": ...}`。PUT 覆盖，POST 仅补缺。支持 `theme`、`params.<tool>` 和 `favorites`。收藏值示例 `["pdf-merge","checksum"]`，按最近收藏在前排序，最多 64 个唯一标识，空数组表示已清空。 |
+| GET | `/api/health` | `{status:"up",version:"2.4.1",uptime_seconds:12,pid:4321}`（`pid` 位于 `data` 内，供启动器 `--stop` 核对进程身份） |
 | GET | `/api/capabilities` | 见下 |
 | POST | `/api/reveal` | JSON `{url:"/api/files/documents/x.pdf?download=1"}` → 在系统文件管理器中选中该文件；仅允许 output 目录内路径；非 Windows/失败返回 `{ok:false,...}` |
 | GET | `/api/history` | 见 §4 |
@@ -238,23 +239,33 @@ toolbox/
     {"id":"tesseract","found":true,"languages":["chi_sim","eng"],"name":"Tesseract","available":true,"version":"5.3.3","detail":"","hint":""}
   ],
   "whisper": {"package_available":true,"current_model":null,"models":[{"name":"base","cached":true,"size_mb":139}]},
-  "app": {"version":"2.3.3","python":"3.14.4"}
+  "app": {"version":"2.4.1","python":"3.14.4"}
 }
 ```
 
-- 默认缓存 60 秒，`GET /api/capabilities?refresh=1` 强制重新检测，包括可用 OCR 语言。外部程序通过 `config.BIN_DIRS` 和 PATH 查找，单次命令超时 3 秒。`found` 表示找到程序，版本检查通过才将 `available` 设为 true。
+- 默认缓存 60 秒，`GET /api/capabilities?refresh=1` 强制重新检测，包括可用 OCR 语言。外部程序返回 `path` 和 `source`，手选路径优先，自动查找时检查托管副本、bin、PATH、Windows 安装记录和常用目录，单次命令超时 3 秒。`found` 表示找到程序，版本检查通过才将 `available` 设为 true。
 - FFmpeg 的 `subtitles` 表示是否有字幕滤镜，检测失败时为 null。Tesseract 的 `languages` 仅列出检测到的识别语言，缺少组件或未找到语言时为空数组。
 - whisper 通过 `importlib.metadata.version("openai-whisper")` 探测（不 import torch）；**模型加载（数分钟）期间 `/api/capabilities` 仍必须 <1s 返回缓存快照**。
 - **不得**因为某引擎缺失导致其它功能报错。
 
 ## 6. Whisper 与转写
 
-### 模型
+### 组件与模型
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/models` | `data:{models:[{name,cached,size_mb}],current,package_available,cache_directory,free_bytes}` |
-| POST | `/api/model` | body `{model}` → 同步加载/切换；返回 `data:{model, cached, load_seconds}`；未知模型 400；加载失败 500 |
+| GET | `/api/components` | 返回 Windows 组件清单、已安装副本和旧版、程序候选路径、语言位置与当前选择。不会下载 |
+| POST | `/api/components/select` | `{name,path,confirm:true}` 验证并保存程序或 tessdata 目录。空路径恢复自动查找，程序可设置为 `off` |
+| POST | `/api/components/prepare-cleanup` | 检查任务占用。实际批量清理由桌面窗口确认、退出服务后执行，HTTP 接口不接受待删除路径 |
+| GET | `/api/models` | 返回 `models`、`current`、`default`、`package_available`、`cache_directory`、`directory_locked`、`free_bytes`、`runtime` 和最近一次安装任务 `job` |
+| POST | `/api/model` | `{model}` 仅加载本地文件。未知模型返回 400，未安装或校验失败返回 409，运行库缺失返回 503 |
+| POST | `/api/models/install` | `{name,source,confirm:true}`。来源为 `download` 或 `file`，后者还需字节数 `size`。202 返回任务。支持组件清单内的名称，配套 Core 另支持 `whisper-runtime` |
+| POST | `/api/models/import/<id>?offset=0` | 顺序发送原始文件分块，每块最多 4 MiB，offset 为已发送字节数。最后一块后自动校验 |
+| POST | `/api/models/cancel` | `{id}` 取消当前操作，下载临时文件可手动续传 |
+| POST | `/api/models/remove` | `{name,confirm:true}` 移除有安装记录的模型或组件。旧版通过 `digest` 选择。添加 `partial:true` 仅清理登记的下载残留 |
+| POST | `/api/models/migrate` | `{parent,confirm:true}` 复制到现有本地父目录下的 Toolbox-Whisper 后切换，保留原件 |
+
+运行期间一次处理一个安装、导入或迁移任务。通过 GET 轮询 `job.status`、`done` 和 `total`，未知总大小时为 null。任务状态包括 downloading、importing、verifying、extracting、migrating、cancelling、cancelled、done、error。下载地址、文件名和预期 SHA-256 由后端固定，用户请求不提供地址。
 
 - 模型：`tiny/base/small/medium/large-v3/turbo`，大小表沿用旧 `MODEL_SIZES_MB`。
 - `cached` 表示用户目录或应用内存在模型文件，首次加载前会核验官方 SHA-256。缺少 Whisper 运行库时，`package_available` 为 `false`，`/api/model` 返回 503。
@@ -262,7 +273,11 @@ toolbox/
 
 ### 转写任务
 
-`POST /api/transcribe`（multipart: `file`，可选 `language`、`model`）
+2.4.2 的 `GET /api/models` 增加 `fast` 和 `fast_ready`。运行库 `faster-runtime` 和模型 `faster-base` 分开走原有的安装、导入、取消与卸载接口。加速运行库的 `pieces` 按顺序列出主包和两个 PyPI wheel 的文件名、来源、长度和 SHA-256。离线导入时按顺序拼接三个原始文件的字节流，`size` 填总长度。所有文件通过独立校验后才会解包。加速模型只在实际转写时载入，不走原版预加载接口。
+
+提交 `model=faster-base` 选择加速引擎。设备为 `cpu`（默认 INT8）或 `cuda`（FP16）。CUDA 进程失败会进入 `cpu_fallback` 阶段。成功结果和导出的 JSON 含 `engine`、`device`、`precision` 和 `fallback`。未安装时只提示安装，不自动访问网络。
+
+`POST /api/transcribe`（multipart: `file`，可选 `language`、`model`、`device`）
 → `data:{"task_id":"…","duration_seconds":12.3,"estimated_seconds":37,"model":"base","filename":"a.mp3"}`
 
 `GET /api/transcribe/<task_id>`：
@@ -271,7 +286,7 @@ toolbox/
 ```json
 {"ok":true,"data":{"status":"processing","stage":"loading_model","progress":0.0,"elapsed_seconds":2.1,"estimated_seconds":37,"model":"base","duration_seconds":12.3}}
 ```
-- `stage` 为 `loading_model`、`downloading_model` 或 `transcribing`。下载可读取 `download_bytes` 和 `download_total_bytes`，未知总大小时后者为 `null`。转写的 `progress` 仍为 0 至 0.98 的估计值。
+- `stage` 为 `loading_model` 或 `transcribing`。转写仅使用已安装的模型，缺少文件时提交返回 409。模型安装使用上方的独立任务。
 - 完成后同接口返回：
 
 ```json

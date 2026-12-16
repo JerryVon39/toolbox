@@ -8,7 +8,7 @@
 
 交付三种形态：**源码运行**（`py app.py` / `run.bat`，本机开发与排障的保底方式）、**便携版 zip**（内置 Python + 引擎，解压即用）、**Inno Setup 安装包**（per-user，中文界面）。三种形态共用同一份代码；打包只改变数据目录与引擎查找路径。构建与合规说明见 `docs/DISTRIBUTION.md`。
 
-界面设计语言为「仪器台 Instrument Bench」：冷灰台面 + 深炭文字 + 单一信号橙，等宽微标签、引擎状态灯。完整令牌与组件契约见 `docs/DESIGN.md`。
+界面设计语言为「仪器台 Instrument Bench」：冷灰台面 + 深炭文字 + 单一信号橙，等宽微标签、深蓝分类导航和引擎概览。完整令牌与组件契约见 `docs/DESIGN.md`。
 
 ## Running
 
@@ -19,7 +19,7 @@ py app.py --port 5055 --no-browser --debug
 # Windows 一键：双击 run.bat（检测 Python/引擎/依赖）
 
 # 桌面形态在 WebView2 中使用命名管道
-dist/Toolbox-Portable-2.3.3-x64/Toolbox.exe
+dist/Toolbox-Portable-2.4.2-x64/Toolbox.exe
 
 # 打包（详见 docs/DISTRIBUTION.md）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1   # 一键：先修编码 → 便携版 → 安装包
@@ -29,10 +29,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/normalize-encodings.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 # 停止运行中的桌面实例
-dist/Toolbox-Portable-2.3.3-x64/Toolbox.exe --stop
+dist/Toolbox-Portable-2.4.2-x64/Toolbox.exe --stop
 ```
 
-依赖引擎：`ffmpeg`、`pandoc`、`tesseract`（OCR 语言包可选）。缺失引擎只禁用对应工具，应用仍可启动；首页引擎状态灯可见。源码模式读 PATH；打包模式优先读 `bin/`（详见 `toolbox/config.py` 的 `BIN_DIRS`）。Whisper 为可选依赖（`requirements-whisper.txt`），源码模式缓存于 `~/.cache/whisper`，打包模式缓存于数据目录 `models/whisper`（`TOOLBOX_WHISPER_DIR`）。
+依赖引擎：`ffmpeg`、`pandoc`、`tesseract`（OCR 语言包可选）。缺失引擎只禁用对应工具，应用仍可启动；首页卡片和顶部引擎管理显示缺少的组件。源码模式读 PATH；打包模式优先读 `bin/`（详见 `toolbox/config.py` 的 `BIN_DIRS`）。Whisper 为可选依赖（`requirements-whisper.txt`），源码模式缓存于 `~/.cache/whisper`，打包模式缓存于数据目录 `models/whisper`（`TOOLBOX_WHISPER_DIR`）。
 
 ## Architecture
 

@@ -6,11 +6,10 @@ import copy
 import os
 import platform
 import re
-import shutil
 import threading
 import time
 
-from . import config, whisper_service
+from . import components, config, fast_speech, whisper_service
 from .helpers import ToolError
 from .subprocess_utils import run
 
@@ -29,19 +28,7 @@ _VERSION_RE = re.compile(r"(\d+(?:\.\d+){0,3})")
 
 
 def _which(*names: str) -> str | None:
-    """查找引擎可执行文件：内置 bin/ → 用户组件目录 → 系统 PATH。"""
-    for name in names:
-        for directory in config.BIN_DIRS:
-            for candidate in (directory / name, directory / f"{name}.exe"):
-                try:
-                    if candidate.is_file():
-                        return str(candidate)
-                except OSError:
-                    continue
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    return next((exe for name in names if (exe := components.resolve(name))), None)
 
 
 def _run_version(exe: str | None, args: list[str]) -> str:
@@ -91,9 +78,14 @@ def _probe_program(name: str, flag: str, hint: str) -> dict:
     exe = _which(key)
     version = _run_version(exe, [flag]) if exe else ""
     if exe and not version:
+        exe, version = components.fallback(key, exe, lambda path: _run_version(path, [flag]))
+    if exe and not version:
         hint = f"已找到 {name}，但版本检查失败。请检查安装和运行权限后重新检测。"
     engine = _engine(key, name, bool(version), version, hint="" if version else hint)
     engine["found"] = bool(exe)
+    engine["path"] = exe or components.preferences().get(key, "")
+    engine["source"] = next((entry["source"] for entry in components.options(key)
+                             if entry["path"] == exe), "未启用" if engine["path"] == "off" else "路径失效")
     if key == "ffmpeg":
         engine["subtitles"] = _subtitle_filter(exe) if exe and version else None
     return engine
@@ -118,7 +110,7 @@ def _probe_whisper() -> dict:
         return _engine(
             "whisper", "Whisper", False,
             detail="",
-            hint="使用含语音识别组件的 Windows 包，或在源码环境安装 requirements-whisper.txt。",
+            hint="打开模型管理查看可选运行库，或使用含语音识别组件的 Windows 包。",
         )
     return _engine(
         "whisper", "Whisper", True,
@@ -145,6 +137,7 @@ def _refresh_live_fields(data: dict) -> dict:
     whisper_block = data.get("whisper")
     if isinstance(whisper_block, dict):
         whisper_block["current_model"] = model
+        whisper_block["models"] = whisper_service.models_info()
     for engine in data.get("engines", []):
         if engine.get("id") == "whisper":
             engine["detail"] = model or "模型未加载"
@@ -170,6 +163,7 @@ def _collect_probe_data() -> dict:
             ocr,
         ],
         "whisper": _whisper_block(),
+        "fast_ready": fast_speech.ready(),
         "app": {
             "version": config.VERSION,
             "python": platform.python_version(),
@@ -199,6 +193,8 @@ def probe(force: bool = False) -> dict:
         if cached is not None:
             return _refresh_live_fields(cached)
 
+    if force:
+        components.reset_discovery()
     # 冷缓存/强制刷新：串行化探测，避免并发请求重复 spawn 引擎探测进程
     with _probe_lock:
         if not force:
@@ -230,6 +226,10 @@ def require_engine(engine_id: str, message: str, code: str = "engine_missing") -
 
 def invalidate() -> None:
     """清空探测缓存（测试/切换环境时使用）。"""
+    components.reset_discovery()
+    from .blueprints import documents
+    with documents._formats_lock:
+        documents._formats_cache.update(ts=0, data=None)
     with _cache_lock:
         _cache["ts"] = 0.0
         _cache["data"] = None
@@ -267,6 +267,9 @@ def tesseract_languages(force: bool = False) -> list[str]:
                         languages.append(line)
             except ToolError:
                 languages = []
+        if exe and os.path.isabs(exe):
+            languages.extend(code for code in components.languages()
+                             if re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]{1,40}", code))
         languages = sorted(set(languages) - {"osd", "equ"})
         _lang_cache["languages"] = languages
         _lang_cache["ts"] = now

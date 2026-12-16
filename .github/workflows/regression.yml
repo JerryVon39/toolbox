@@ -45,7 +45,7 @@ jobs:
             throw "FFmpeg subtitle rendering is required: $($fixtures.ffmpeg_subtitles_detail)"
           }
       - name: Run unit tests
-        run: python -m unittest discover -s tests -p test_unit_hardening.py
+        run: python -m unittest discover -s tests -p "test_*.py"
       - name: Run API regression
         run: python tests/test_api.py
       - name: Run UI regression

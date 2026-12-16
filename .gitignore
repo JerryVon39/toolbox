@@ -18,3 +18,10 @@ runtime/
 logs/
 *.spec
 .venv/
+/model-directory.json
+/.toolbox-owned/
+/engine-paths.json
+/components/managed/
+/components/whisper-*/
+/components/.toolbox-*.part
+/components/faster-whisper-*/

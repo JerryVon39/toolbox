@@ -1,3 +1,4 @@
+import { openModels } from "./models.js";
 import { fetchCapabilities } from "./api.js";
 import { h, iconEl } from "./ui.js";
 import { groupedTools } from "./registry.js";
@@ -25,14 +26,17 @@ export function toolIssue(tool, data, values, file) {
   if (!data) return "";
   const engine = id => data.engines.find(item => item.id === id);
   const needs = [];
-  if (tool.engine === "FFmpeg" || tool.id === "transcribe") needs.push("ffmpeg");
+  const fast = tool.id === "transcribe" && (values?.model === "faster-base" || (!values && data.fast_ready));
+  if (tool.engine === "FFmpeg" || (tool.id === "transcribe" && !fast)) needs.push("ffmpeg");
   if (tool.id === "extract-frames" || (tool.id === "transcribe" && !/\.wav$/i.test(file || ""))) needs.push("ffprobe");
-  if (tool.id === "transcribe") needs.push("whisper");
+  if (tool.id === "transcribe" && !fast) needs.push("whisper");
   if (tool.id === "doc-convert") needs.push("pandoc");
   const ocr = tool.id === "ocr" || (tool.id === "pdf-extract" && values?.ocr === "missing");
   if (ocr) needs.push("tesseract");
   const missing = needs.map(engine).filter(item => item && !item.available);
   if (missing.length) return missing.map(item => item.name + (item.found ? " 检测失败" : " 未安装")).join("、");
+  if (tool.id === "transcribe" && !fast && !values && data.whisper?.models?.length &&
+      !data.whisper.models.some(item => item.cached)) return "请先在模型管理中安装模型";
   if (tool.id === "burn-subtitles" && engine("ffmpeg")?.subtitles === false) return "FFmpeg 缺少字幕滤镜（libass）";
   const installed = engine("tesseract")?.languages;
   if (ocr && installed) {
@@ -70,13 +74,13 @@ function details(item, data) {
       return item.languages?.length ? "语言包 · " + item.languages.map(languageName).join("、") : "未检测到可用语言包，请检查 tessdata 目录。";
     case "whisper": {
       const cached = data.whisper.models.filter(model => model.cached).map(model => model.name);
-      return (data.whisper.current_model ? "当前模型 " + data.whisper.current_model : "尚未加载模型")
-        + (cached.length ? " · 已缓存 " + cached.join("、") : " · 首次使用需联网下载模型");
+      return (data.fast_ready ? "faster-whisper 可用 · " : "") + (data.whisper.current_model ? "当前模型 " + data.whisper.current_model : "尚未加载模型")
+        + (cached.length ? " · 已缓存 " + cached.join("、") : " · 可在模型管理中安装或导入");
     }
   }
 }
 
-function engineRow(item, data) {
+function engineRow(item, data, dialog) {
   const link = item.id === "whisper" ? "获取 Whisper 版" : "安装说明";
   const state = item.available ? "可用 " + item.version : item.found ? "检测失败" : "未安装";
   return h("section", { class: "engine-row" },
@@ -85,10 +89,15 @@ function engineRow(item, data) {
       h("span", { class: item.available ? "engine-ready" : "engine-issue" }, state),
       h("a", { href: sources[item.id], target: "_blank", rel: "noopener noreferrer",
         "aria-label": item.name + " " + link }, link, " ↗")),
-    h("p", {}, details(item, data)));
+    h("p", {}, details(item, data)),
+    item.path && h("p", { class: "engine-path" }, item.source + " · " + item.path),
+    h("button", { class: "btn btn-ghost", type: "button", onClick: () => {
+      dialog.remove();
+      openModels(item.id === "whisper" ? "models" : "components", item.id);
+    } }, item.id === "whisper" ? "管理模型" : "管理 " + item.name));
 }
 
-export function openEngines() {
+export function openEngines(focus) {
   if (document.querySelector(".engine-dialog")) return;
   const summary = h("p", { role: "status" });
   const rows = h("div", {});
@@ -99,7 +108,7 @@ export function openEngines() {
       h("button", { type: "button", class: "btn btn-ghost", "aria-label": "关闭引擎管理",
         onClick: () => dialog.close() }, iconEl("x", 16))),
     summary, rows,
-    h("p", {}, "安装后将程序目录加入 PATH，再重新检测。若仍未识别，请从托盘退出并重启工具箱。"),
+    h("p", {}, "可复用已有程序，或按需安装到 Toolbox 数据目录。"),
     refresh);
   async function load(force) {
     refresh.disabled = true;
@@ -107,7 +116,8 @@ export function openEngines() {
     try {
       const data = await fetchCapabilities(force);
       const count = tools.filter(tool => !toolIssue(tool, data)).length;
-      rows.replaceChildren(...data.engines.map(item => engineRow(item, data)));
+      const sorted = [...data.engines].sort((a, b) => Number(b.id === focus) - Number(a.id === focus));
+      rows.replaceChildren(...sorted.map(item => engineRow(item, data, dialog)));
       summary.textContent = count + " / " + tools.length + " 项工具具备所需组件";
     } catch {
       rows.replaceChildren();

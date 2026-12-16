@@ -2236,83 +2236,6 @@ input[type="number"].control::-webkit-inner-spin-button {
   color: var(--accent-strong);
 }
 
-/* ── 11. 引擎状态灯（侧栏 / 首页系统条） ──────────────────────────────── */
-.engine-rail {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.engine {
-  display: grid;
-  grid-template-columns: 10px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 7px;
-  min-height: 20px;
-  padding: 1px 2px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 1.5;
-  color: var(--ink-2);
-}
-
-.engine-dot {
-  width: 6px;
-  height: 6px;
-  justify-self: start;
-  background: var(--ink-3);
-  border-radius: 50%;
-}
-
-.engine.is-on .engine-dot,
-.engine-dot.is-on {
-  background: var(--ok);
-  box-shadow: 0 0 0 2px var(--ok-soft);
-}
-
-.engine.is-off .engine-dot,
-.engine-dot.is-off {
-  background: var(--danger);
-  box-shadow: 0 0 0 2px var(--danger-soft);
-}
-
-.engine.is-probing .engine-dot,
-.engine-dot.is-probing {
-  background: var(--ink-3);
-  animation: pulse 1.3s var(--ease) infinite;
-}
-
-.engine-name {
-  overflow: hidden;
-  font-size: 10px;
-  letter-spacing: 0.05em;
-  color: var(--ink-2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.engine-version {
-  max-width: 96px;
-  overflow: hidden;
-  font-size: 9px;
-  line-height: 1.5;
-  letter-spacing: 0.01em;
-  color: var(--ink-3);
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.engine.is-off .engine-name,
-.system-item.is-off .engine-name {
-  color: var(--ink-3);
-}
-
-.system-item.is-probing .engine-version {
-  color: var(--ink-3);
-}
-
 /* 结果 JSON / 代码块（若有） */
 pre.result-json,
 .result-json {
@@ -2441,7 +2364,6 @@ pre.result-json,
   .field input,
   .field select,
   .field textarea,
-  .home-search,
   .palette-input {
     min-height: 44px;
   }

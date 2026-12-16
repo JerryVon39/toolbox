@@ -446,14 +446,14 @@ pause >nul
     }
 
     $engineInstructions = if ($SkipEngines) {
-        "本包未附外部引擎。请在首页打开「管理引擎」查看安装说明。音视频和转写需 FFmpeg 与 FFprobe，文档转换需 Pandoc，OCR 需 Tesseract 与语言包。"
+        "本包未附外部引擎。从「管理引擎」选择本机路径、按需安装或离线导入。音视频和转写需 FFmpeg 与 FFprobe，文档转换需 Pandoc，OCR 需 Tesseract 与语言包。"
     } else {
-        "内置引擎以首页检测结果为准。缺少的组件可通过「管理引擎」查看安装说明。"
+        "内置引擎以首页检测结果为准。可通过「管理引擎」配置或按需安装其他组件。"
     }
     $speechInstructions = if ($IncludeWhisper) {
-        "  本包包含 Whisper 语音识别组件，内置模型：$WhisperModels。选用其他未缓存的模型时需要联网下载。"
+        "  本包包含 Whisper 语音识别组件，内置模型：$WhisperModels。其他模型请在「模型管理」中确认下载或导入本地文件。"
     } else {
-        "  本包未包含 Whisper 语音识别组件。需要语音识别时，请使用含 Whisper 的便携版。"
+        "  本包未预装语音识别组件。请在「模型管理」中查看可用安装方式，或使用含 Whisper 的便携版。"
     }
     $readme = @"
 多媒体工具箱 $Version —— 使用说明
@@ -474,6 +474,7 @@ $webViewInstructions
 引擎与可选功能
   $engineInstructions
   缺失的引擎只影响对应工具，其余工具照常可用。
+  「模型管理 → 清理本机数据」可按类别预览和移除已登记的文件，输出成果默认保留。
 $speechInstructions
 
 隐私

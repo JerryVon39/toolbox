@@ -1,13 +1,13 @@
 ﻿; 多媒体工具箱 — Windows 安装程序（Inno Setup 6）
 ; 由 scripts/build-installer.ps1 调用：
-;   ISCC.exe /DMyAppVersion=2.3.3 /DStageDir=..\dist\Toolbox-Portable-2.3.3-x64 installer\toolbox.iss
+;   ISCC.exe /DMyAppVersion=2.4.2 /DStageDir=..\dist\Toolbox-Portable-2.4.2-x64 installer\toolbox.iss
 ; 也可用 Inno Setup IDE 打开本文件（先确保 dist\Toolbox-Portable-<版本>-x64 已构建）。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.3"
+  #define MyAppVersion "2.4.2"
 #endif
 #ifndef StageDir
-  #define StageDir "..\dist\Toolbox-Portable-2.3.3-x64"
+  #define StageDir "..\dist\Toolbox-Portable-2.4.2-x64"
 #endif
 
 #define MyAppName "多媒体工具箱"
@@ -77,12 +77,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--stop"; Flags: runhidden waitun
 
 [UninstallDelete]
 Type: files; Name: "{app}\runtime.json"
-; 运行期 Python 会生成 __pycache__/*.pyc（launcher.py 已用 dont_write_bytecode 兜底，但用户可能用
-; 源码启动或调试模式跑过），不清理会在程序目录留垃圾（审计 P2-9）。
-Type: filesandordirs; Name: "{app}\toolbox\__pycache__"
-Type: filesandordirs; Name: "{app}\toolbox\blueprints\__pycache__"
-Type: filesandordirs; Name: "{app}\__pycache__"
-Type: files; Name: "{app}\*.log"
+; Leave unregistered files and directories untouched.
 
 [Code]
 #include "webview2.iss"
@@ -107,15 +102,20 @@ begin
   end;
 end;
 
-// 卸载时保留用户数据目录（%LOCALAPPDATA%\Toolbox），不删除 output/uploads/logs。
-function InitializeUninstall(): Boolean;
+// Run only after the normal uninstall confirmation. Closing the dialog retains data.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDir: String;
+  ExitCode: Integer;
 begin
-  { 静默卸载（/VERYSILENT、/SILENT）不弹确认框：否则命令行/自动化卸载会卡在隐藏对话框上。
-    注意：Inno 禁止在卸载脚本里调用 WizardSilent（运行时报 fatal），静默判断只能用 UninstallSilent。 }
-  if UninstallSilent then
+  if (CurUninstallStep <> usUninstall) or UninstallSilent then Exit;
+  AppDir := ExpandConstant('{app}');
+  if not FileExists(AppDir + '\Toolbox.exe') then Exit;
+  if not Exec(AppDir + '\Toolbox.exe', '--stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
   begin
-    Result := True;
+    MsgBox('无法停止 Toolbox，已保留本机数据。', mbInformation, MB_OK);
     Exit;
   end;
-  Result := MsgBox('卸载程序将删除应用本体，但保留你的输出文件、历史记录与模型（位于 %LOCALAPPDATA%\Toolbox）。' + #13#10 + #13#10 + '继续卸载？', mbConfirmation, MB_YESNO) = IDYES;
+  if not Exec(AppDir + '\Toolbox.exe', '--uninstall-cleanup', AppDir, SW_SHOW, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    MsgBox('清理流程未完成，请检查数据目录中的保留文件。', mbInformation, MB_OK);
 end;

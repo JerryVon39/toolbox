@@ -176,6 +176,12 @@ def publish_output(category: str, path: Path) -> dict[str, Any]:
     target = output_path(category, path.name)
     entry = _file_entry(category, path)
     path.replace(target)
+    from . import ownership
+    if target.parent in config.OUTPUT_DIRS.values() and config.DATA_DIR in target.parents:
+        try:
+            ownership.record(target, "outputs")
+        except (OSError, ToolError):
+            _logger.warning("无法记录输出归属，卸载时将保留该文件。")
     return entry
 
 

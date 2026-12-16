@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
 
-VERSION = "2.3.3"
+VERSION = "2.4.2"
 APP_NAME = "多媒体工具箱"
 
 # ── 运行形态 ───────────────────────────────────────────────
@@ -75,7 +76,7 @@ WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3", "turbo"]
 
 MODEL_SIZES_MB = {
     "tiny": 72, "base": 139, "small": 461,
-    "medium": 1460, "large-v3": 2880, "turbo": 1550,
+    "medium": 1460, "large-v3": 2945, "turbo": 1550,
 }
 
 # 与 whisper._MODELS 中 URL 的文件名保持一致（不 import whisper 也能探测缓存）
@@ -88,6 +89,16 @@ MODEL_FILENAMES = {
     "turbo": "large-v3-turbo.pt",
 }
 
+# Pinned OpenAI checkpoint identities. Never accept URLs or digests from the UI.
+MODEL_SHA256 = {
+    "tiny": "65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9",
+    "base": "ed3a0b6b1c0edf879ad9b11b1af5a0e6ab5db9205f891f668f8b0e6c6326e34e",
+    "small": "9ecf779972d90ba49c06d968637d720dd632c55bbf19d441fb42bf17a411e794",
+    "medium": "345ae4da62f9b3d59415adc60127b97c714f32e89e936602e85993674d08dcb1",
+    "large-v3": "e5b1a55b89c1367dacf97e3e19bfd829a01529dbfdeefa8caeb59b3f1b81dadb",
+    "turbo": "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a",
+}
+
 # CPU 实时倍率（1 秒音频约需多少秒处理）
 MODEL_SPEED = {
     "tiny": 1.5, "base": 3, "small": 6,
@@ -96,9 +107,23 @@ MODEL_SPEED = {
 
 # 打包版把模型放在用户数据目录（可随组件包分发）；源码运行保持 ~/.cache/whisper 不变。
 WHISPER_BUNDLED_DIR = APP_DIR / "models" / "whisper"
-WHISPER_CACHE_DIR = Path(os.environ.get("TOOLBOX_WHISPER_DIR") or (
-    MODELS_DIR / "whisper" if IS_PACKAGED else Path.home() / ".cache" / "whisper"
-)).expanduser()
+MODEL_LOCATION = DATA_DIR / "model-directory.json"
+DEFAULT_WHISPER_DIR = MODELS_DIR / "whisper" if IS_PACKAGED else Path.home() / ".cache" / "whisper"
+
+
+def _model_directory() -> Path:
+    if os.environ.get("TOOLBOX_WHISPER_DIR"):
+        return Path(os.environ["TOOLBOX_WHISPER_DIR"]).expanduser()
+    try:
+        directory = Path(json.loads(MODEL_LOCATION.read_text(encoding="utf-8")))
+        if directory.is_absolute() and directory.name == "Toolbox-Whisper":
+            return directory
+    except (OSError, TypeError, ValueError):
+        pass
+    return DEFAULT_WHISPER_DIR
+
+
+WHISPER_CACHE_DIR = _model_directory()
 
 TRANSCRIBE_EXTENSIONS = {
     "mp3", "wav", "m4a", "ogg", "flac", "webm", "mp4", "wma", "aac",

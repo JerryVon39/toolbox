@@ -63,8 +63,10 @@ namespace ToolboxDesktop
                         ShutdownLegacyBackend(dataDir);
                         return 0;
                     }
+                    bool cleanup = Array.IndexOf(args, "--uninstall-cleanup") >= 0;
                     if (!first)
                     {
+                        if (cleanup) return 1;
                         AllowSetForegroundWindow(-1);
                         activate.Set();
                         return 0;
@@ -72,11 +74,21 @@ namespace ToolboxDesktop
 
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
+                    if (cleanup)
+                    {
+                        LocalCleanup.Apply(dataDir, LocalCleanup.Choose(dataDir, true, null));
+                        return 0;
+                    }
                     if (!HasWebView() && !InstallWebView())
                         return 1;
 
+                    string[] selected;
                     using (var window = new Workbench(dataDir, activate, shutdown, args))
+                    {
                         Application.Run(window);
+                        selected = window.CleanupKeys;
+                    }
+                    LocalCleanup.Apply(dataDir, selected);
                     return 0;
                 }
             }
@@ -213,6 +225,7 @@ namespace ToolboxDesktop
 
     internal sealed class Workbench : Form
     {
+        internal string[] CleanupKeys;
         private readonly string dataDir;
         private readonly string[] args;
         private readonly bool useTray;
@@ -354,6 +367,43 @@ namespace ToolboxDesktop
             }
         }
 
+        private void ShowComponentDialog(NativeUploadMessage message)
+        {
+            if (exiting) return;
+            try
+            {
+                if (message.kind == "toolbox-pick-path")
+                {
+                    string path = null;
+                    if (message.name == "tessdata" || message.name == "cuda")
+                    {
+                        using (var picker = new FolderBrowserDialog { Description = message.name == "cuda" ? "选择 CUDA 库目录" : "选择 OCR 语言目录" })
+                            if (picker.ShowDialog(this) == DialogResult.OK) path = picker.SelectedPath;
+                    }
+                    else
+                    {
+                        using (var picker = new OpenFileDialog { Filter = "程序|*.exe", CheckFileExists = true })
+                            if (picker.ShowDialog(this) == DialogResult.OK) path = picker.FileName;
+                    }
+                    web.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new { kind = "toolbox-path", message.name, path }));
+                }
+                else
+                {
+                    var selected = LocalCleanup.Choose(dataDir, false, message.kind == "toolbox-remove-runtime" ? "runtime" : null);
+                    if (selected != null && selected.Length > 0)
+                    {
+                        CleanupKeys = selected;
+                        ExitWorkbench();
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                Program.WriteDiagnostic(dataDir, error);
+                MessageBox.Show(this, error.Message, "Toolbox", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs args)
         {
             if (!IsWorkbenchUri(args.Source) || exiting)
@@ -362,6 +412,13 @@ namespace ToolboxDesktop
             {
                 var json = new JavaScriptSerializer();
                 var message = json.Deserialize<NativeUploadMessage>(args.WebMessageAsJson);
+                if (message != null && (message.kind == "toolbox-pick-path" ||
+                    message.kind == "toolbox-cleanup" || message.kind == "toolbox-remove-runtime"))
+                {
+                    // Open modal dialogs after returning from WebView2's event callback.
+                    BeginInvoke(new Action(() => ShowComponentDialog(message)));
+                    return;
+                }
                 Guid key;
                 if (message == null || message.kind != "toolbox-upload" || !Guid.TryParseExact(message.key, "N", out key))
                     return;

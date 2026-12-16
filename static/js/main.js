@@ -1,5 +1,5 @@
 /**
- * main.js — bootstrap: shell icon hydration, sidebar nav + engine rail,
+ * main.js — bootstrap: shell icon hydration, sidebar nav + engine summary,
  * topbar crumb, hash router, theme, shortcuts, mobile drawer, overlays
  * and the last-resort error boundary.
  */
@@ -13,14 +13,14 @@ import {
   setIcon,
   toast,
   initOverlays,
-  renderEngineStatus,
   closeOverlay,
   openOverlay,
   closeAllOverlays,
 } from "./ui.js";
 import { fetchCapabilities } from "./api.js";
-import { watchEngines } from "./engines.js";
-import { renderHome } from "./home.js";
+import { openEngines, toolIssue, watchEngines } from "./engines.js";
+import { renderHome, favorites } from "./home.js";
+import { openModels } from "./models.js";
 import { renderWorkspace } from "./workspace.js";
 import { initHistory, openHistory, closeHistory, isHistoryOpen } from "./history.js";
 import { initPalette, openPalette, closePalette, isPaletteOpen } from "./palette.js";
@@ -31,7 +31,7 @@ import {
   isStorageOpen,
 } from "./storage.js";
 
-const THEME_COLORS = { light: "#F2F4F7", dark: "#10141B" };
+const THEME_COLORS = { light: "#F6F7FA", dark: "#10141B" };
 const MOBILE_QUERY = "(max-width: 860px)";
 
 const mobileMedia = window.matchMedia(MOBILE_QUERY);
@@ -40,7 +40,6 @@ const recentErrorToasts = new Map();
 let currentCleanup = null;
 let initialRender = true;
 let navHandle = null;
-let connectErrorShown = false;
 
 /* ------------------------------------------------------------------ *
  * Theme
@@ -89,61 +88,46 @@ function toastErrorOnce(message) {
 }
 
 /* ------------------------------------------------------------------ *
- * Sidebar navigation + engine rail
+ * Sidebar navigation + engine summary
  * ------------------------------------------------------------------ */
 
 function renderSideNav() {
   const nav = document.getElementById("sideNav");
-  if (!nav) return;
-  clear(nav);
-  groupedTools().forEach(({ group, tools }) => {
-    const groupEl = h("div", { class: "nav-group", "data-nav-group": group.id },
-      h("div", { class: "nav-group-head" },
-        h("span", { class: "nav-group-name" }, group.name),
-        h("span", { class: "nav-group-count" }, String(tools.length))
-      )
-    );
-    tools.forEach((tool) => {
-      groupEl.appendChild(
-        h("a",
-          {
-            class: "nav-item",
-            href: "#/tool/" + tool.id,
-            "data-nav-tool": tool.id,
-            title: tool.name + " — " + tool.desc,
-          },
-          h("span", { class: "nav-item-icon", "aria-hidden": "true" }, iconEl(tool.icon, 18)),
-          h("span", { class: "nav-item-label" }, tool.name)
-        )
-      );
-    });
-    nav.appendChild(groupEl);
-  });
+  function item(id, name, icon, count) {
+    return h("a", { class: "nav-item", href: id === "all" ? "#/" : "#/group/" + id, "data-nav-group": id },
+      iconEl(icon, 18), name, h("span", { class: "nav-count" }, String(count)));
+  }
+  nav.replaceChildren(
+    item("all", "全部工具", "grid", TOOLS.length),
+    item("favorites", "我的收藏", "star", favorites().length),
+    h("div", { class: "nav-caption" }, "工具分类"),
+    ...groupedTools().map(({ group, tools }) => item(group.id, group.name, group.icon, tools.length))
+  );
 }
 
-function markActiveNav(toolId) {
-  document.querySelectorAll(".nav-item").forEach((item) => {
-    const active = Boolean(toolId) && item.getAttribute("data-nav-tool") === toolId;
-    item.classList.toggle("is-active", active);
-    if (active) item.setAttribute("aria-current", "page");
+function markActiveNav(group = "all") {
+  document.querySelectorAll(".nav-item").forEach(item => {
+    if (item.dataset.navGroup === group) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
   });
 }
 
-async function loadEngineRail() {
-  const rail = document.getElementById("engineRail");
-  if (!rail) return;
-  watchEngines(data => renderEngineStatus(rail, data.engines));
-  renderEngineStatus(rail, null, { variant: "rail", mode: "probing" });
+async function loadEngineSummary() {
+  const button = document.getElementById("engineSummary");
+  const count = document.getElementById("readyCount");
+  button.addEventListener("click", openEngines);
+  function update(data) {
+    const ready = TOOLS.filter(tool => !toolIssue(tool, data)).length;
+    count.textContent = ready + "/" + TOOLS.length;
+    button.setAttribute("aria-label", "管理引擎，" + ready + " 个工具可用，共 " + TOOLS.length + " 个");
+  }
+  watchEngines(update);
   try {
-    const data = await fetchCapabilities();
-    renderEngineStatus(rail, data && data.engines, { variant: "rail" });
+    await fetchCapabilities();
   } catch {
-    renderEngineStatus(rail, null, { variant: "rail", mode: "error" });
-    if (!connectErrorShown) {
-      connectErrorShown = true;
-      toastErrorOnce("无法连接后端服务，请确认 app.py 已启动。");
-    }
+    count.textContent = "检测失败";
+    button.setAttribute("aria-label", "管理引擎，检测失败");
+    toastErrorOnce("引擎检测失败，请打开引擎管理重试。");
   }
 }
 
@@ -173,6 +157,10 @@ function renderCrumb(route) {
 function parseRoute() {
   const raw = (window.location.hash || "").replace(/^#\/?/, "");
   const path = raw.replace(/\/+$/, "");
+  if (path.startsWith("group/")) {
+    const group = path.slice(6);
+    if (group === "favorites" || GROUPS.some(item => item.id === group)) return { name: "home", group };
+  }
   if (!path) return { name: "home" };
   if (path.startsWith("tool/")) {
     let id = "";
@@ -211,18 +199,19 @@ function renderRoute() {
   // 兜底关闭确认弹窗等其余浮层：hashchange（含浏览器前进/后退）时
   // 浮层不能跨路由存活，否则会覆盖新页面、锁住滚动并泄漏到下一页（audit-r2 P1）。
   closeAllOverlays({ restoreFocus: false });
+  document.querySelector(".engine-dialog[open]")?.close();
   clear(view);
 
   if (route.name === "tool") {
     const tool = getTool(route.id);
     currentCleanup = renderWorkspace(view, route.id);
     document.title = tool.name + " · 工具箱";
-    markActiveNav(route.id);
+    markActiveNav(tool.group);
     renderCrumb(route);
   } else {
-    currentCleanup = renderHome(view);
+    currentCleanup = renderHome(view, route.group);
     document.title = "工具箱 · 本机媒体工作台";
-    markActiveNav(null);
+    markActiveNav(route.group);
     renderCrumb(route.name === "history" ? route : { name: "home" });
     if (route.name === "history") {
       window.requestAnimationFrame(() => openHistory());
@@ -328,7 +317,7 @@ function bindShellEvents() {
     const target = event.target;
     if (!target || typeof target.closest !== "function") return;
 
-    const paletteTrigger = target.closest("[data-open-palette], #searchTrigger, #homeSearch");
+    const paletteTrigger = target.closest("[data-open-palette], #searchTrigger");
     if (paletteTrigger) {
       event.preventDefault();
       openPalette();
@@ -340,6 +329,12 @@ function bindShellEvents() {
       event.preventDefault();
       if (isHistoryOpen()) closeHistory();
       else openHistory();
+      return;
+    }
+
+    if (target.closest("[data-models-open]")) {
+      closeMobileNav();
+      openModels();
       return;
     }
 
@@ -355,13 +350,9 @@ function bindShellEvents() {
     if (navItem) {
       const href = navItem.getAttribute("href") || "";
       if (href && window.location.hash === href) {
-        // Same route: no hashchange fires, so flash the row instead of silence.
+        // A repeated category click resets its filters without adding browser history.
         event.preventDefault();
-        navItem.classList.remove("is-flash");
-        void navItem.offsetWidth;
-        navItem.classList.add("is-flash");
-        window.setTimeout(() => navItem.classList.remove("is-flash"), 700);
-        if (mobileMedia.matches) closeMobileNav();
+        renderRoute();
       }
       return;
     }
@@ -418,7 +409,7 @@ function init() {
   applyTheme(currentTheme(), { persist: false });
   renderSideNav();
   bindShellEvents();
-  loadEngineRail();
+  loadEngineSummary();
   renderRoute();
   syncNavA11y();
 

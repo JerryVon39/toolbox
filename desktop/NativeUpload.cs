@@ -20,6 +20,7 @@ namespace ToolboxDesktop
     public sealed class NativeUploadMessage
     {
         public string kind { get; set; }
+        public string name { get; set; }
         public string key { get; set; }
         public NativeUploadField[] fields { get; set; }
     }
