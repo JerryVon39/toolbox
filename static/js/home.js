@@ -3,7 +3,7 @@ import { toolIssue, watchEngines } from "./engines.js";
 import { getTool, getGroup, GROUPS, TOOLS, toolsInGroup } from "./registry.js";
 import { h, iconEl, ICONS } from "./ui.js";
 import { fetchCapabilities } from "./api.js";
-import { getHistoryItems, renderHistoryList } from "./history.js";
+import { getHistoryItems, openHistory, renderHistoryList } from "./history.js";
 import { getPreference, savePreference } from "./preferences.js";
 
 let renderToken = 0;
@@ -15,38 +15,48 @@ export function favorites() {
   return Array.isArray(ids) ? [...new Set(ids.filter(getTool))] : defaults;
 }
 
-// Only registry icons and static paths are used in these illustrations.
+// Artwork is static SVG. Only the trusted tool registry supplies icon paths.
 function illustration(tool) {
+  const card = '<rect x="26" y="17" width="82" height="82" rx="16" fill="white"/>';
   let art;
   if (tool.id.startsWith("pdf-")) {
-    art = '<rect x="24" y="20" width="64" height="78" rx="8" fill="#e88b65" transform="rotate(-12 56 59)"/>' +
-      '<rect x="38" y="18" width="64" height="78" rx="8" fill="white"/>' +
-      '<path d="M53 36h33M53 46h22" stroke="#eeae94" stroke-width="4"/>' +
-      '<rect x="24" y="57" rx="5" width="61" height="26" fill="#de5a31"/>' +
-      '<text x="36" y="76" fill="white" font-weight="800" font-size="17">PDF</text>';
+    art = `<g transform="rotate(7 68 60)">
+      <path d="M43 10H85L106 31V100Q106 107 99 107H43Q33 107 33 97V20Q33 10 43 10" fill="white"/>
+      <path d="M85 10V24Q85 31 92 31H106" fill="#ffc6ad"/>
+      <path d="M47 40H89M47 49H75M47 93H88" stroke="#efc3b1" stroke-width="4" stroke-linecap="round"/>
+      </g><rect x="15" y="56" width="70" height="30" rx="6" fill="#e65d30"/>
+      <text x="50" y="77" text-anchor="middle" fill="white" font-size="19" font-weight="800">PDF</text>`;
   } else if (tool.group === "image") {
-    art = '<rect x="20" y="27" width="81" height="64" rx="9" fill="#72c4af" transform="rotate(-12 60 64)"/>' +
-      '<rect x="27" y="23" width="83" height="66" rx="8" fill="white"/>' +
-      '<rect x="34" y="30" width="69" height="52" rx="4" fill="#c3ede4"/>' +
-      '<circle cx="85" cy="44" r="7" fill="#f8a840"/><path d="M34 82V69L57 45 89 82" fill="#258c78"/>' +
-      '<path d="M57 82 87 56 103 72V82" fill="#45b698"/>';
+    art = `<g transform="rotate(8 71 61)">
+      <rect x="19" y="19" width="103" height="83" rx="10" fill="white"/>
+      <rect x="26" y="26" width="89" height="66" rx="5" fill="#c6f2e8"/>
+      <circle cx="92" cy="43" r="9" fill="#ffb450"/>
+      <path d="M26 87V75L55 44L99 92H31Q26 92 26 87" fill="#258c78"/>
+      <path d="M54 92L91 56L115 79V87Q115 92 110 92" fill="#55bfa3"/></g>`;
+  } else if (tool.id === "checksum") {
+    art = `<g transform="rotate(8 67 58)">${card}
+      <path d="M67 28L95 39V55Q95 76 67 89Q39 76 39 55V39Z" fill="#e6e1ff"/>
+      <path d="M67 28L95 39V55Q95 76 67 89Z" fill="#cec7ff"/>
+      <path d="M55 56L64 65L81 47" fill="none" stroke="#6253be" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></g>`;
   } else {
-    art = '<rect x="16" y="26" rx="12" width="85" height="72" fill="currentColor" opacity=".26" transform="rotate(-10 70 54)"/>' +
-      '<rect x="26" y="20" rx="12" width="83" height="72" fill="white"/>' +
-      '<svg x="42" y="31" width="50" height="50" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none">' +
-      ICONS[tool.icon] + '</svg>';
+    art = `<g transform="rotate(7 67 58)">${card}<svg x="43" y="34" width="48" height="48" viewBox="0 0 24 24"
+      stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.65" fill="none">${ICONS[tool.icon]}</svg></g>`;
   }
-  return h("span", { class: "card-art", "aria-hidden": "true", html: '<svg viewBox="0 0 125 110">' + art + '</svg>' });
+  return h("span", { class: "card-art", "aria-hidden": "true", html:
+    `<svg viewBox="0 0 138 124" fill="none">
+      <rect x="15" y="21" width="85" height="83" rx="13" fill="currentColor" opacity=".34" transform="rotate(-14 57 62)"/>
+      ${art}</svg>` });
 }
 
 function tile(tool, pinned, issue, quick = false) {
   const label = (pinned ? "取消收藏" : "收藏") + tool.name;
   return h("article", { class: "tile", "data-group": tool.group },
     h("a", { class: quick ? "shortcut" : "tool-card", href: "#/tool/" + tool.id, "data-tool": tool.id },
-      h("span", { class: "tile-icon" }, iconEl(tool.icon, 19)),
+      quick ? h("span", { class: "shortcut-category" }, iconEl(tool.icon, 16), getGroup(tool.group).name)
+        : h("span", { class: "tile-icon" }, iconEl(tool.icon, 21)),
       h("span", { class: "tile-copy" },
         h("strong", {}, tool.name),
-        h("span", { class: "tile-desc" }, quick ? captions[tool.id] || getGroup(tool.group).name : tool.desc),
+        h("span", { class: "tile-desc" }, quick ? captions[tool.id] || "打开工具" : tool.desc, quick && iconEl("arrow-right", 15)),
         h("span", { class: "engine-issue", hidden: !issue }, issue)
       ),
       quick ? illustration(tool) : null
@@ -63,7 +73,8 @@ function recentSection() {
     { class: "home-section home-recent", id: "homeRecent", hidden: true },
     h("div", { class: "group-head" },
       h("h2", { class: "group-name" }, "最近记录"),
-      count
+      count,
+      h("button", { class: "section-link", type: "button", onClick: openHistory }, "全部记录", iconEl("arrow-right", 16))
     ),
     list
   );
@@ -98,9 +109,11 @@ export function renderHome(container, group = "all") {
   const count = h("span", { class: "group-count", role: "status" });
   const grid = h("div", { class: "tool-grid" });
   const quick = h("div", { class: "quick-grid" });
-  const featured = h("section", { class: "featured" }, h("h2", {}, "常用工具"), quick);
+  const featured = h("section", { class: "featured" }, h("div", { class: "catalog-heading" },
+    h("h2", {}, "常用工具"),
+    h("a", { class: "section-link", href: "#/group/favorites" }, "我的收藏", iconEl("arrow-right", 16))), quick);
   const only = h("button", { type: "button", id: "onlyReady", disabled: true, "aria-pressed": "false",
-    onClick: () => { onlyReady = !onlyReady; render(); } }, "仅看可用");
+    onClick: () => { onlyReady = !onlyReady; render(); } }, h("span", { class: "ready-switch", "aria-hidden": "true" }), "仅看可用");
   const title = getGroup(group)?.name || (group === "favorites" ? "我的收藏" : "全部工具");
   const picker = h("select", { class: "category-picker", "aria-label": "选择工具分类",
     onChange: () => { location.hash = picker.value === "all" ? "#/" : "#/group/" + picker.value; } },

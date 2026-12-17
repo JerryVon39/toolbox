@@ -79,10 +79,10 @@ export function renderComponents(data, focus, { button, change, confirmAction, s
     const external = paths[item.name]?.[0]?.source || (languages[item.name.slice(4)] && "已有语言包");
     return h("section", { class: "model-row component-row", "data-component": item.name },
       h("div", {}, h("strong", {}, item.label + " " + item.version),
-        h("span", { class: "engine-ready" }, status || external ? " · " + (status || external) : ""),
+        (status || external) && h("span", { class: "model-badge" }, status || external),
         h("p", {}, item.provider + " · " + (installed ? "占用 " : "下载 ") + fmtBytes(installed?.bytes ?? item.size)),
         h("p", {}, effect(item)),
-        item.partial_bytes ? h("p", {}, "下载残留 " + fmtBytes(item.partial_bytes)) : null,
+        item.partial_bytes ? h("p", { class: "model-partial" }, "可续传 · 已下载 " + fmtBytes(item.partial_bytes)) : null,
         installed && h("p", {}, item.directory)),
       actions,
       ...item.older.map(entry => button("卸载旧版 " + entry.version + " · " + fmtBytes(entry.bytes),
@@ -94,7 +94,6 @@ export function renderComponents(data, focus, { button, change, confirmAction, s
   return [
     h("p", {}, "已有组件可直接复用。手选路径优先，停用只解除关联。仅验证你信任的本机程序。"),
     h("div", { class: "model-directory" }, ...Object.keys(paths).map(selector), selector("tessdata"), selector("cuda")),
-    data.job?.message ? h("p", { role: "status" }, data.job.message) : "",
     ...order.map(packageRow),
   ];
 }

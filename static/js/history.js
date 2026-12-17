@@ -69,7 +69,18 @@ function itemIcon(item) {
   return iconForFile(item && item.files && item.files[0]);
 }
 
-function itemTitle(item) {
+function availableFiles(item) {
+  return Array.isArray(item.files) ? item.files.filter(file => file && file.available !== false) : [];
+}
+
+function itemTitle(item, outputs = []) {
+  // The drawer already prints the full output names below the source.
+  if (item.title && outputs.length === 1) {
+    const suffix = " → " + subtitleDisplayName(outputs[0]);
+    if (item.title.endsWith(suffix) && item.title.length > suffix.length) {
+      return item.title.slice(0, -suffix.length);
+    }
+  }
   if (item.title) return item.title;
   const first = item.files && item.files[0];
   if (first) return first.name;
@@ -117,22 +128,27 @@ function informativeMeta(item, firstFile) {
   return "";
 }
 
-function itemMeta(item) {
+function itemMeta(item, outputs, grouped) {
   const parts = [];
   if (item.tool_name) parts.push(item.tool_name);
-  const first = item.files && item.files[0];
-  if (first && Number.isFinite(first.size_bytes)) parts.push(fmtBytes(first.size_bytes));
+  const first = outputs[0];
+  if (outputs.length > 1) parts.push(outputs.length + " 个文件");
+  else if (!grouped && outputs.length && Number.isFinite(outputs[0].size_bytes)) parts.push(fmtBytes(outputs[0].size_bytes));
   const extra = informativeMeta(item, first);
   if (extra) parts.push(extra);
-  if (item.created_at) parts.push(fmtDate(item.created_at));
+  if (item.created_at) {
+    const date = fmtDate(item.created_at);
+    parts.push(grouped ? date.split(" ").at(-1) : date);
+  }
   return parts.join(" · ");
 }
 
-function downloadAnchor(file, small = true) {
+function downloadAnchor(file) {
   const name = subtitleDisplayName(file);
   const anchor = h("a",
     {
-      class: "btn btn-secondary btn-sm" + (small ? "" : ""),
+      class: "btn btn-secondary btn-sm",
+      "aria-label": "下载 " + (name || "文件"),
       href: file.url || file.inline_url || "#",
       download: name || "",
       title: "下载 " + (name || "文件"),
@@ -196,6 +212,7 @@ function buildHistoryFileRows(item, files, onChanged) {
           : null,
         item.meta?.some?.((field) => field?.label === "提示" && field?.value === "未识别到语音内容")
           ? null : subtitleBurnButton(item.tool, file),
+        (file.url || file.inline_url) && downloadAnchor(file),
         del
       )
     );
@@ -234,13 +251,21 @@ export function renderHistoryList(container, items, {
 
   const list = h("div", { class: "history-list", role: "list" });
 
+  let previousDay;
   items.forEach((item) => {
+    if (removable) {
+      const day = item.created_at ? fmtDate(item.created_at).split(" ")[0] : "更早";
+      if (day !== previousDay) {
+        list.append(h("div", { class: "history-day", role: "presentation" }, day));
+        previousDay = day;
+      }
+    }
     const tool = getTool(item && item.tool);
-    const files = Array.isArray(item.files) ? item.files.filter((file) => file?.available !== false) : [];
+    const files = availableFiles(item);
     const first = files[0] || null;
 
     const actions = h("div", { class: "history-item-actions" });
-    if (first) actions.appendChild(downloadAnchor(first, true));
+    if (!removable && (first?.url || first?.inline_url)) actions.appendChild(downloadAnchor(first));
 
     const again = h("button",
       {
@@ -260,9 +285,9 @@ export function renderHistoryList(container, items, {
     if (removable) {
       const del = h("button",
         {
-          class: "icon-btn",
+          class: "icon-btn history-remove",
           type: "button",
-          title: "删除这条记录",
+          title: "删除这条记录，保留文件",
           "aria-label": "删除这条记录",
           onClick: async (event) => {
             event.stopPropagation();
@@ -300,24 +325,20 @@ export function renderHistoryList(container, items, {
             navigateFromHistory(tool);
           },
         },
-        itemTitle(item)),
-      h("span", { class: "history-item-meta" }, itemMeta(item))
+        itemTitle(item, removable ? files : [])),
+      h("span", { class: "history-item-meta" }, itemMeta(item, files, removable))
     );
-
-    // WP4：抽屉里每个输出文件都可单独删除（危险操作走 confirmDialog）。
-    if (removable && files.length) {
-      main.appendChild(buildHistoryFileRows(item, files, onFileChanged));
-    }
 
     const row = h("div",
       {
         class: "history-item",
         role: "listitem",
-        dataset: { id: item.id || "" },
+        dataset: { id: item.id || "", group: tool?.group },
       },
       h("span", { class: "history-item-icon", "aria-hidden": "true" }, iconEl(itemIcon(item), 18)),
       main,
-      actions
+      actions,
+      removable && files.length > 0 && buildHistoryFileRows(item, files, onFileChanged)
     );
     list.appendChild(row);
   });
@@ -333,12 +354,16 @@ function drawerBody() {
   return drawerEls ? drawerEls.body : null;
 }
 
-function updateDrawerSub() {
+function updateDrawerSub(matchCount) {
   const sub = drawerEls && drawerEls.sub;
   if (!sub) return;
   const total = cache.total || drawerItems.length;
   if (!drawerItems.length) {
     sub.textContent = "最近的处理结果";
+    return;
+  }
+  if (drawerEls.search.value.trim()) {
+    sub.textContent = "找到 " + matchCount + " 条 · 共 " + total + " 条";
     return;
   }
   const shown = Math.min(visibleCount, drawerItems.length);
@@ -383,7 +408,26 @@ function renderDrawerItems(items) {
   const body = drawerBody();
   if (!body) return;
 
-  renderHistoryList(body, drawerItems.slice(0, visibleCount), {
+  const query = drawerEls.search.value.trim().toLowerCase();
+  const matches = query ? drawerItems.filter(item => [
+    itemTitle(item), item.tool_name, getTool(item.tool)?.name,
+    ...availableFiles(item).map(subtitleDisplayName),
+  ].some(value => String(value ?? "").toLowerCase().includes(query))) : drawerItems;
+
+  if (query && !matches.length && drawerItems.length) {
+    body.replaceChildren(h("div", { class: "history-empty" },
+      iconEl("search", 24),
+      h("p", {}, "没有找到匹配的记录"),
+      h("button", { type: "button", class: "btn btn-secondary", onClick: () => {
+        drawerEls.search.value = "";
+        filterHistory();
+        drawerEls.search.focus();
+      } }, "清除搜索")));
+    drawerEls.clearBtn.disabled = true;
+    updateDrawerSub(0);
+    return;
+  }
+  renderHistoryList(body, matches.slice(0, visibleCount), {
     removable: true,
     onDelete: (id) => {
       // Drawer renders a *page* of items; mutate the full list, never the slice.
@@ -403,18 +447,17 @@ function renderDrawerItems(items) {
       cache.at = Date.now();
       renderDrawerItems(drawerItems);
     },
-    onMutate: () => updateDrawerSub(),
   });
 
-  if (drawerItems.length > visibleCount) {
-    const remaining = drawerItems.length - visibleCount;
+  if (matches.length > visibleCount) {
+    const remaining = matches.length - visibleCount;
     body.appendChild(
       h("button",
         {
           class: "btn btn-secondary history-more",
           type: "button",
           onClick: () => {
-            visibleCount = Math.min(drawerItems.length, visibleCount + DRAWER_PAGE);
+            visibleCount = Math.min(matches.length, visibleCount + DRAWER_PAGE);
             renderDrawerItems(drawerItems);
           },
         },
@@ -422,16 +465,25 @@ function renderDrawerItems(items) {
     );
   }
 
-  if (drawerEls.clearBtn) drawerEls.clearBtn.disabled = !drawerItems.length;
-  updateDrawerSub();
+  if (drawerEls.clearBtn) drawerEls.clearBtn.disabled = !drawerItems.length || Boolean(query);
+  updateDrawerSub(matches.length);
+}
+
+function filterHistory() {
+  visibleCount = DRAWER_PAGE;
+  drawerEls.body.scrollTop = 0;
+  renderDrawerItems(drawerItems);
 }
 
 async function loadDrawer(force = false) {
   if (drawerLoading) return;
   drawerLoading = true;
+  drawerEls.search.disabled = true;
+  drawerEls.clearBtn.disabled = true;
   renderDrawerLoading();
   try {
     const items = await getHistoryItems({ force });
+    drawerEls.search.disabled = false;
     renderDrawerItems(items);
   } catch (err) {
     renderDrawerError(err);
@@ -466,13 +518,15 @@ async function onClearAll() {
     announce("历史记录已清空");
   } catch (err) {
     toast(err.message || "清空历史失败", { type: "error" });
-    if (drawerEls.clearBtn) drawerEls.clearBtn.disabled = false;
+    if (drawerEls.clearBtn) drawerEls.clearBtn.disabled = !drawerItems.length || Boolean(drawerEls.search.value.trim());
   }
 }
 
 /** Wire the fixed drawer shell from templates/index.html. */
 export function initHistory({ drawer, body, sub, closeBtn, clearBtn }) {
-  drawerEls = { drawer, body, sub, closeBtn, clearBtn };
+  const search = drawer.querySelector("#historySearch");
+  drawerEls = { drawer, body, sub, closeBtn, clearBtn, search };
+  search.addEventListener("input", filterHistory);
   if (closeBtn) closeBtn.addEventListener("click", closeHistory);
   if (clearBtn) clearBtn.addEventListener("click", onClearAll);
 }
@@ -480,6 +534,8 @@ export function initHistory({ drawer, body, sub, closeBtn, clearBtn }) {
 export function openHistory() {
   if (!drawerEls || drawerHandle) return;
   visibleCount = DRAWER_PAGE;
+  drawerEls.search.value = "";
+  drawerEls.body.scrollTop = 0;
   drawerHandle = openOverlay({
     el: drawerEls.drawer,
     initialFocus: drawerEls.closeBtn,

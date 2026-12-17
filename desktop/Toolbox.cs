@@ -171,7 +171,8 @@ namespace ToolboxDesktop
             var info = new ProcessStartInfo
             {
                 FileName = Path.Combine(AppDir, "runtime", "pythonw.exe"),
-                Arguments = "\"" + Path.Combine(AppDir, "launcher.py") + "\" " + arguments,
+                // Disable bytecode before Python imports even the startup modules.
+                Arguments = "-B \"" + Path.Combine(AppDir, "launcher.py") + "\" " + arguments,
                 WorkingDirectory = AppDir,
                 UseShellExecute = false,
                 CreateNoWindow = true

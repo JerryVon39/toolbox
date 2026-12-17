@@ -33,6 +33,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -629,6 +630,77 @@ class WhisperCheckpointTests(unittest.TestCase):
             self.assertEqual(source.call_args.args[0].get_header("Range"), "bytes=4-")
         self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
         self.assertFalse(partial.exists())
+
+    def test_short_read_resumes_automatically_and_verifies(self):
+        first = self.response(self.model[:4])
+        first.headers["Content-Length"] = str(len(self.model))
+        tail = self.response(self.model[4:], 206)
+        tail.headers["Content-Range"] = f"bytes 4-{len(self.model)-1}/{len(self.model)}"
+        with (
+            mock.patch.object(model_manager, "urlopen", side_effect=[first, TimeoutError(), tail]) as source,
+            mock.patch.object(model_manager._stop, "wait") as wait,
+        ):
+            self.start()
+            job = self.wait()
+            self.assertEqual(job["status"], "done", job)
+            self.assertEqual(wait.call_args_list, [mock.call(1), mock.call(3)])
+            self.assertEqual([call.args[0].get_header("Range") for call in source.call_args_list],
+                             [None, "bytes=4-", "bytes=4-"])
+            self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
+
+    def test_retry_respects_backoff_and_cancel(self):
+        busy = HTTPError("https://example.org", 429, "busy", {"Retry-After": "60"}, None)
+        waiting = threading.Event()
+        original = model_manager._stop.wait
+
+        def pause(seconds):
+            waiting.set()
+            return original(seconds)
+
+        with (
+            mock.patch.object(model_manager, "urlopen", side_effect=busy) as source,
+            mock.patch.object(model_manager._stop, "wait", side_effect=pause),
+        ):
+            job = self.start().json["data"]
+            try:
+                self.assertTrue(waiting.wait(3))
+                current = self.client.get("/api/models").json["data"]["job"]
+                self.assertGreater(current["retry_in"], 50)
+                self.assertEqual(current["retry"], 1)
+                self.assertEqual(current["filename"], "base.pt")
+                self.assertNotIn("_retry_at", current)
+                self.assertEqual(self.start().status_code, 409)
+            finally:
+                model_manager.cancel(job["id"])
+            self.assertEqual(self.wait()["status"], "cancelled")
+            source.assert_called_once()
+
+    def test_bounded_retry_preserves_checkpoint(self):
+        self.cache.mkdir()
+        target = self.cache / "base.pt"
+        target.write_bytes(b"previous")
+        for failure, attempts in [
+            (URLError("offline"), 4), (HTTPError("", 503, "", {}, None), 4),
+            (HTTPError("", 403, "", {}, None), 1), (HTTPError("", 429, "", {"Retry-After": "120"}, None), 1),
+        ]:
+            with (
+                self.subTest(error=failure),
+                mock.patch.object(model_manager, "urlopen", side_effect=failure) as source,
+                mock.patch.object(model_manager._stop, "wait"),
+            ):
+                self.start()
+                self.assertEqual(self.wait()["status"], "error")
+                self.assertEqual(source.call_count, attempts)
+                self.assertEqual(target.read_bytes(), b"previous")
+
+    def test_slow_rate_excludes_resumed_bytes(self):
+        with mock.patch.object(model_manager, "_job", dict(
+            status="downloading", _started=time.monotonic() - 20, _baseline=10**7, done=10**7 + 1024,
+        )):
+            job = model_manager.catalog()["job"]
+            self.assertTrue(job["slow"])
+            self.assertLessEqual(job["bytes_per_second"], 52)
+            self.assertNotIn("_baseline", job)
 
     def test_cancel_during_download_preserves_partial_until_discard(self):
         blocked = threading.Event()

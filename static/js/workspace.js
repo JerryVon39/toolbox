@@ -29,7 +29,7 @@ import {
   iconForFile,
   confirmDialog,
 } from "./ui.js";
-import { closeHistory, getHistoryItems, renderHistoryList, invalidateHistory, refreshHistoryDrawer } from "./history.js";
+import { closeHistory, openHistory, getHistoryItems, renderHistoryList, invalidateHistory, refreshHistoryDrawer } from "./history.js";
 import { sanitizeHtml } from "./sanitize.js";
 import { getPreference, savePreference } from "./preferences.js";
 import { buildPdfPages } from "./pdf-pages.js";
@@ -296,7 +296,7 @@ export function renderWorkspace(container, toolId) {
 
 function buildView(ws) {
   const { tool, group } = ws;
-  const root = h("section", { class: "tool-view", "data-tool": tool.id });
+  const root = h("section", { class: "tool-view", "data-tool": tool.id, "data-group": tool.group });
 
   const helpBtn = h("button",
     {
@@ -310,15 +310,15 @@ function buildView(ws) {
 
   root.appendChild(
     h("header", { class: "tool-head" },
-      h("p", { class: "eyebrow" },
-        h("span", { class: "eyebrow-code" }, group ? group.code : "TOOL"),
-        " " + (group ? group.name : "") + " / " + (group ? group.en : "")
+      h("span", { class: "tool-symbol", "aria-hidden": "true" }, iconEl(tool.icon, 30)),
+      h("div", { class: "tool-intro" },
+        h("div", { class: "tool-title-row" },
+          h("h1", { class: "tool-title", tabindex: "-1" }, tool.name),
+          group && h("a", { class: "eyebrow", href: "#/group/" + group.id }, group.name),
+          helpBtn
+        ),
+        h("p", { class: "tool-desc" }, tool.desc)
       ),
-      h("div", { class: "tool-title-row" },
-        h("h1", { class: "tool-title", tabindex: "-1" }, tool.name),
-        helpBtn
-      ),
-      h("p", { class: "tool-desc" }, tool.desc),
       h("div", { class: "tool-specs" }, buildSpecs(ws))
     )
   );
@@ -339,7 +339,7 @@ function buildSpecs(ws) {
     specItem("引擎", tool.engine),
   ];
   (tool.extraSpecs || []).forEach((spec) => specs.push(specItem(spec.label, spec.value)));
-  specs.push(specItem("上限", tool.upload ? fmtBytes(tool.upload.maxBytes || MAX_FILE_BYTES) : "—"));
+  if (tool.upload) specs.push(specItem("上限", fmtBytes(tool.upload.maxBytes || MAX_FILE_BYTES)));
   return specs;
 }
 
@@ -357,11 +357,6 @@ function buildInputPanel(ws) {
   }
   if (tool.upload) {
     body.appendChild(buildDropzone(ws));
-  } else {
-    body.appendChild(
-      h("p", { class: "field-note" },
-        "这个工具不需要文件，填写下面的内容后即可开始。结果会显示在右侧，并记录到历史中。")
-    );
   }
 
   if (tool.fields && tool.fields.length) {
@@ -392,8 +387,8 @@ function buildInputPanel(ws) {
       : tool.upload?.sequential ? "停止队列" : tool.id === "transcribe" ? "取消等待" : "取消");
 
   const runHint = h("span", { class: "run-hint" },
-    (tool.outputHint ? "输出到 " + tool.outputHint : "结果不写入磁盘") +
-    " · Ctrl/⌘+Enter 运行");
+    tool.outputHint ? "保存到 " + tool.outputHint : "结果不写入磁盘",
+    h("kbd", { title: "运行快捷键" }, "Ctrl + Enter"));
 
   const status = h("p", { class: "status-line", "data-status": "", hidden: true });
 
@@ -403,10 +398,11 @@ function buildInputPanel(ws) {
 
   body.append(h("div", { class: "run-bar" }, runBtn, cancelBtn, runHint), status);
 
+  ws.els.inputTag = h("span", { class: "panel-tag" });
   return h("section", { class: "panel panel-input" },
     h("header", { class: "panel-head" },
-      h("h2", { class: "panel-title" }, "输入"),
-      h("span", { class: "panel-tag" }, "INPUT")
+      h("h2", { class: "panel-title" }, iconEl("settings", 18), "输入与设置"),
+      ws.els.inputTag
     ),
     body
   );
@@ -418,8 +414,9 @@ function buildResultPanel(ws) {
   renderEmptyResult(ws);
   return h("section", { class: "panel panel-result" },
     h("header", { class: "panel-head" },
-      h("h2", { class: "panel-title" }, "结果"),
-      h("span", { class: "panel-tag" }, "RESULT")
+      h("h2", { class: "panel-title" }, "处理结果"),
+      h("button", { class: "panel-tag section-link", type: "button", onClick: openHistory },
+        iconEl("history", 16), "历史记录")
     ),
     body
   );
@@ -429,11 +426,9 @@ function renderEmptyResult(ws) {
   if (!ws.els.resultBody) return;
   clear(ws.els.resultBody);
   const hasUpload = Boolean(ws.tool.upload);
-  const text = hasUpload
-    ? "选择文件并开始处理，结果会显示在这里，可在「历史」中找回。"
-    : "填写内容并开始处理，结果会显示在这里，可在「历史」中找回。";
+  const text = hasUpload ? "选择文件并运行工具，即可在这里查看结果。" : "填写内容并运行工具，即可在这里查看结果。";
   ws.els.resultBody.appendChild(
-    emptyState({ icon: ws.tool.icon, title: "还没有结果", text })
+    emptyState({ icon: ws.tool.icon, title: "等待处理", text })
   );
 }
 
@@ -1179,6 +1174,8 @@ function syncRun(ws) {
   }
   const button = ws.els.runBtn;
   if (!button) return;
+  ws.els.inputTag.textContent = ws.files.length ? "已选 " + ws.files.length + " 个文件"
+    : !ws.tool.upload ? "文本输入" : ws.tool.upload.multiple ? "支持多选" : "单个文件";
   if (ws.submitting) {
     button.disabled = true;
     return;
@@ -2168,7 +2165,8 @@ function buildToolRecent(ws) {
   const section = h("section", { class: "tool-recent", hidden: true },
     h("div", { class: "group-head" },
       h("span", { class: "group-name" }, "最近记录"),
-      count
+      count,
+      h("button", { class: "section-link", type: "button", onClick: openHistory }, "全部记录", iconEl("arrow-right", 16))
     ),
     list
   );

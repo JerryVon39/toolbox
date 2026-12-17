@@ -31,7 +31,7 @@
 - 不可从 CDN 加载字体（离线应用）。只用系统字体。
 - 标题用 `--font-display`，`font-weight: 650`（回退 600），字距 -0.015em；中文标题字距 0。
 - 正文 14px / 1.6；小字 12.5px；微标签 11px mono，`text-transform: uppercase`，`letter-spacing: .14em`，颜色 `--ink-3`。
-- 数字、时间、大小、哈希、文件名规格一律用 `--font-mono`（`font-variant-numeric: tabular-nums`）。
+- 数字、时间和大小使用等宽数字（`font-variant-numeric: tabular-nums`）。代码和哈希使用 `--font-mono`，文件名与工具规格使用界面字体。
 
 字号阶：
 ```
@@ -54,15 +54,15 @@
 ### 2.4 主要元素
 
 1. **引擎管理**。顶部显示满足默认组件要求的工具数和总数。点击后可查看 Whisper、FFmpeg、FFprobe、Pandoc 和 Tesseract 状态、语言包、模型缓存、字幕滤镜和安装入口。重新检测后同步刷新卡片和工作台。
-2. **规格条（spec strip）**：工具标题下方一行 mono 微标签：`输入 MP3 · WAV · M4A` `引擎 WHISPER` `上限 500 MB`。用数据讲产品。
-3. **面板标签**：每个面板右上角 mono 小标签 `INPUT` / `RESULT` / `RECENT`，像仪器通道编号。
+2. **工具分类**。首页、工具页和历史列表通过 `data-group` 共用分类色。浅色和深色分别定义 `--chip` 与 `--hue`，同时保留图标和文字。
+3. **规格与操作**。标题下方列出支持的输入、处理引擎和文件上限。输入栏说明可选文件数量，选取后显示实际数量。结果栏提供历史记录入口。
 4. **收藏**。星标按钮与工具链接并列，可独立聚焦和操作。
 
 ### 2.5 动效
 
 - 统一缓动 `cubic-bezier(.2,.7,.3,1)`，时长 140–200ms。
 - 视图切换：淡入 + 上移 6px，180ms（仅首屏渲染时）。
-- 工具卡 hover：边框变 `--accent`、上移 1px、图标变橙；不做缩放抖动。
+- 工具卡悬停或获得键盘焦点时强调分类色边框。仅在支持悬停且未要求减少动效时上移 2px。
 - 结果面板出现：上移 8px 淡入 180ms。
 - 主按钮 busy：内联 spinner + 文案「处理中」；再叠加 `progress-rail` 顶部不确定进度条。
 - 全局 `@media (prefers-reduced-motion: reduce)` 关闭所有非必要动画。
@@ -86,7 +86,7 @@ Hash 路由（刷新可恢复）：
 
 覆盖层：
 - **命令面板**（`Ctrl/Cmd+K` 或点击命令面板按钮）：模糊搜索工具名/关键字/格式，↑↓ 选择，Enter 跳转，Esc 关闭。分组标题显示组名。
-- **历史抽屉**（topbar 时钟按钮）：最近 30 条服务端历史，含文件下载、再次使用该工具、清空历史。
+- **历史抽屉**。从顶栏、结果栏或最近记录进入。按本地日期分组，每页展示 30 条，可按工具名、标题或文件名搜索最近 100 条。搜索覆盖尚未展开的页，筛选期间禁用清空历史。批量结果可逐个下载或删除文件。删除记录保留输出文件。
 - **Toast**：右下角，最多 3 条，成功 4s 自动消失，错误 7s 且可手动关闭。
 
 使用 `Ctrl/Cmd+K` 打开全局搜索，`Esc` 关闭最上层浮层，工具页使用 `Ctrl+Enter` 提交。
@@ -120,14 +120,17 @@ Hash 路由（刷新可恢复）：
 固定结构由 `workspace.js` 生成：
 
 ```html
-<section class="tool-view" data-tool="image-convert">
+<section class="tool-view" data-tool="image-convert" data-group="image">
   <header class="tool-head">
-    <p class="eyebrow"><span class="eyebrow-code">IMG</span> 图片 / IMAGE</p>
-    <div class="tool-title-row">
-      <h1 class="tool-title">图片格式转换</h1>
-      <button class="icon-btn tool-help" …>?</button>
+    <span class="tool-symbol" aria-hidden="true">svg</span>
+    <div class="tool-intro">
+      <div class="tool-title-row">
+        <h1 class="tool-title">图片格式转换</h1>
+        <a class="eyebrow" href="#/group/image">图片</a>
+        <button class="icon-btn tool-help" …>?</button>
+      </div>
+      <p class="tool-desc">批量转换 PNG、JPEG、WebP 等图片格式，可控制压缩质量。</p>
     </div>
-    <p class="tool-desc">在 PNG、JPEG、WebP 等格式之间转换，可控制压缩质量。</p>
     <div class="tool-specs">
       <span class="spec"><span class="spec-k">输入</span><span class="spec-v">PNG · JPG · WEBP · BMP · TIFF · GIF</span></span>
       <span class="spec"><span class="spec-k">引擎</span><span class="spec-v">Pillow</span></span>
@@ -138,8 +141,8 @@ Hash 路由（刷新可恢复）：
   <div class="workbench">
     <section class="panel panel-input">
       <header class="panel-head">
-        <h2 class="panel-title">输入</h2>
-        <span class="panel-tag">INPUT</span>
+        <h2 class="panel-title">输入与设置</h2>
+        <span class="panel-tag">支持多选</span>
       </header>
       <div class="panel-body">
         <div class="dropzone" data-dropzone tabindex="0" role="button" aria-label="选择文件">
@@ -165,7 +168,7 @@ Hash 路由（刷新可恢复）：
 
         <div class="run-bar">
           <button class="btn btn-primary" data-run>开始转换 <svg arrow-right></button>
-          <span class="run-hint">输出到 output/documents/</span>
+          <span class="run-hint">保存到 output/documents/ <kbd>Ctrl + Enter</kbd></span>
         </div>
         <p class="status-line" data-status hidden></p>
       </div>
@@ -173,15 +176,15 @@ Hash 路由（刷新可恢复）：
 
     <section class="panel panel-result">
       <header class="panel-head">
-        <h2 class="panel-title">结果</h2>
-        <span class="panel-tag">RESULT</span>
+        <h2 class="panel-title">处理结果</h2>
+        <button class="panel-tag section-link">历史记录</button>
       </header>
       <div class="panel-body" data-result>
         <!-- 空态 -->
         <div class="empty">
           <span class="empty-icon">svg</span>
-          <p class="empty-title">还没有结果</p>
-          <p class="empty-text">选择文件并开始处理，结果会显示在这里，可在「历史」中找回。</p>
+          <p class="empty-title">等待处理</p>
+          <p class="empty-text">选择文件并运行工具，即可在这里查看结果。</p>
         </div>
       </div>
     </section>
@@ -317,7 +320,7 @@ export const TOOLS = [
 - 字段：`.fields` `.field` `.field-head` `.field-label` `.field-value` `.field-note` `.field-row` `.field-rows` `.field-key` `.field-val` `.control` `.range` `.file-slot` `.segmented` `.segmented-btn`（`.is-active`）`.switch` `.switch-track`
 - 运行：`.run-bar` `.run-hint` `.status-line`（`.is-error` `.is-ok` `.is-busy`）`.btn` `.btn-primary` `.btn-secondary` `.btn-ghost` `.btn-danger` `.btn-sm` `.btn-block` `.is-busy` `.spinner`
 - 结果：`.result-busy` `.result-card`（`.is-error` `.is-text`）`.result-head` `.result-badge` `.result-title` `.result-time` `.result-preview` `.result-meta` `.chip` `.result-files` `.file-row` `.file-row-icon` `.file-row-name` `.file-row-size` `.result-actions` `.result-text` `.result-toolbar` `.segments` `.segment` `.segment-time` `.segment-text` `.prose` `.empty` `.empty-icon` `.empty-title` `.empty-text`
-- 历史：`.drawer` `.drawer-panel` `.drawer-head` `.drawer-title` `.drawer-body` `.drawer-foot` `.history-list` `.history-item` `.history-item-icon` `.history-item-main` `.history-item-name` `.history-item-meta` `.history-item-actions` `.history-empty`
+- 历史：`.drawer` `.drawer-panel` `.drawer-head` `.drawer-title` `.history-search` `.drawer-body` `.drawer-foot` `.history-day` `.history-list` `.history-item` `.history-item-icon` `.history-item-main` `.history-item-name` `.history-item-meta` `.history-item-actions` `.history-empty`
 - 命令面板：`.palette` `.palette-box` `.palette-search` `.palette-input` `.palette-list` `.palette-group-label` `.palette-item`（`.is-active`）`.palette-item-icon` `.palette-item-name` `.palette-item-hint` `.palette-empty` `.palette-foot` `.kbd`
 - 反馈：`.toasts` `.toast`（`.is-ok` `.is-error` `.is-info`）`.toast-icon` `.toast-msg` `.toast-close`
 - 通用：`.scrim` `.sr-only` `.mono` `.muted` `.hidden`（`display:none!important`）
@@ -327,7 +330,7 @@ export const TOOLS = [
 - 中文、动词开头、说清楚结果。主按钮 = 动作（「开始转换」「合并 PDF」「复制文本」），完成后 toast 用过去式（「已转换」「已复制」）。
 - 不用「点击此处」「提交」这类空词；错误文案必须说明**发生了什么 + 怎么办**，例：「无法读取该音频：文件可能已损坏。请换一个文件重试。」（错误不道歉、不模糊）。
 - 空态是邀请：一句话说明这里会出现什么，以及下一步做什么。
-- 微标签用英文 mono（`INPUT` `RESULT` `ASR` `LOCAL`），正文不要中英混杂。
+- 面板操作与状态使用中文短句，格式、引擎名称与快捷键保留原文。
 - 数字带单位：`84.2 KB`、`1.2s`、`3 页`、`85%`。文件大小用 KB/MB（1024 进制）。
 
 ## 9. 可访问性与细节

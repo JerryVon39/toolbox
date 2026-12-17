@@ -494,3 +494,18 @@ select:focus-visible {
     animation-iteration-count: infinite !important;
   }
 }
+
+/* Share the same category swatches across shortcuts, workspaces and history. */
+:is(.tile, .tool-view, .history-item) {
+  --chip: #eceafa;
+  --hue: #5946ad;
+}
+[data-group="document"] { --chip: #ffebde; --hue: #a63a0b; }
+[data-group="image"] { --chip: #ddf4ee; --hue: #106b59; }
+[data-group="voice"] { --chip: #efe7fc; --hue: #70449e; }
+[data-group="media"] { --chip: #e5edff; --hue: #2853b2; }
+:root[data-theme="dark"] :is(.tile, .tool-view, .history-item) { --chip: #302d4e; --hue: #c6baff; }
+:root[data-theme="dark"] [data-group="document"] { --chip: #452e28; --hue: #ffb08c; }
+:root[data-theme="dark"] [data-group="image"] { --chip: #163b36; --hue: #81e3c7; }
+:root[data-theme="dark"] [data-group="voice"] { --chip: #392a4c; --hue: #dab4ff; }
+:root[data-theme="dark"] [data-group="media"] { --chip: #223455; --hue: #a7c6ff; }

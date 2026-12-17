@@ -6,17 +6,22 @@ import io
 import importlib
 import logging
 import json
+import math
 import os
 import re
 import secrets
 import shutil
+import ssl
 import sys
 import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from http.client import HTTPResponse, IncompleteRead
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
@@ -25,6 +30,8 @@ from .component_catalog import PACKAGES
 from .helpers import ToolError
 
 CHUNK = 4 * 1024 * 1024
+_RETRY_DELAYS = (1, 3, 6)
+_RETRY_CODES = {408, 429, 500, 502, 503, 504}
 _RUNTIME = "whisper-runtime"
 _manifest = Path(__file__).with_name("speech-runtime.json")
 _runtime = json.loads(_manifest.read_text("ascii")) if _manifest.is_file() else None
@@ -152,6 +159,16 @@ def catalog():
                        installed=bool(ownership.lookup(item.path, "runtime")))
     with _lock:
         job = _job.copy()
+    retry_at = job.pop("_retry_at", None)
+    started = job.pop("_started", None)
+    baseline = job.pop("_baseline", 0)
+    if job.get("status") == "downloading":
+        now = time.monotonic()
+        if retry_at is not None:
+            job["retry_in"] = max(0, math.ceil(retry_at - now))
+        elif started is not None and now - started >= 1:
+            speed = int((job["done"] - baseline) / (now - started))
+            job.update(bytes_per_second=speed, slow=now - started >= 15 and speed < 64 * 1024)
     return dict(models=rows, fast=_fast_catalog(), fast_ready=fast.ready(), default=speech.default_model(), current=speech.current_model(), package_available=speech.package_available(),
                 free_bytes=speech.cache_free_bytes(), cache_directory=str(config.WHISPER_CACHE_DIR),
                 runtime=runtime, job=job or None,
@@ -191,15 +208,60 @@ def _check_part(item, *, creating=False):
 
 
 def _download(item):
-    if not item.pieces:
-        return _download_file(item, item.url)
     # One resumable partial, with byte ranges relative to each upstream file.
     start = 0
-    for piece in item.pieces:
+    pieces = item.pieces or ({"url": item.url, "size": None},)
+    for index, piece in enumerate(pieces, 1):
         _check_cancel()
-        if _size(item.part) < start + piece["size"]:
-            _download_file(item, piece["url"], start, piece["size"])
-        start += piece["size"]
+        if not item.pieces or _size(item.part) < start + piece["size"]:
+            url = urlsplit(piece["url"])
+            _update(host=url.hostname, filename=piece.get("filename") or unquote(url.path.rsplit("/", 1)[-1]),
+                    file_index=index, file_count=len(pieces), retry_limit=len(_RETRY_DELAYS),
+                    total=item.size if item.pieces else None)
+            _download_with_retries(item, piece["url"], start, piece["size"])
+        start += piece["size"] or 0
+
+
+def _retry_after(value):
+    if not value:
+        return 0
+    try:
+        if value.isdigit():
+            return int(value)
+        return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+
+
+def _download_with_retries(item, url, start, expected):
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        _check_cancel()
+        _check_part(item)
+        done = _size(item.part)
+        _update(done=done, _baseline=done, _started=time.monotonic(), _retry_at=None, retry=attempt)
+        delay = 0
+        try:
+            return _download_file(item, url, start, expected)
+        except HTTPError as error:
+            error.close()
+            if error.code not in _RETRY_CODES:
+                raise ToolError(f"下载请求失败（HTTP {error.code}），请检查来源或离线导入。", "download_failed", 502)
+            delay = _retry_after((error.headers or {}).get("Retry-After"))
+        except URLError as error:
+            if isinstance(error.reason, ssl.SSLCertVerificationError):
+                raise ToolError("无法验证下载站点的证书，请检查网络或离线导入。", "download_certificate", 502)
+        except (TimeoutError, ConnectionError, IncompleteRead):
+            pass
+        except ToolError as error:
+            if error.code != "download_incomplete":
+                raise
+        _check_cancel()
+        if delay > 60 or attempt == len(_RETRY_DELAYS):
+            hint = f"请至少等待 {delay} 秒再试" if delay else "请检查网络后重试"
+            raise ToolError(f"下载暂时中断，{hint}，也可离线导入。", "download_interrupted", 502)
+        delay = max(delay, _RETRY_DELAYS[attempt])
+        _update(retry=attempt + 1, _retry_at=time.monotonic() + delay)
+        _stop.wait(delay)
 
 
 def _download_file(item, url, start=0, expected=None):
@@ -216,12 +278,14 @@ def _download_file(item, url, start=0, expected=None):
             raise
         error.close()
         _check_cancel()
+        offset = 0
         response = urlopen(url, timeout=20)
     with response:
         _check_cancel()
         if response.status == 206:
             match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
-            if not match or int(match[1]) != offset or int(match[2]) + 1 != int(match[3]):
+            if (not match or int(match[1]) != offset or int(match[2]) < offset
+                    or int(match[2]) + 1 != int(match[3])):
                 raise ToolError("服务器返回的下载范围无效，请稍后重试。", "bad_range", 502)
             total = int(match[3])
         elif response.status == 200:
@@ -239,14 +303,17 @@ def _download_file(item, url, start=0, expected=None):
             raise ToolError("文件大小超出预期。", "invalid_size", 502)
         whole = item.size if expected else total
         _check_space(item, (whole or item.size) - start - offset)
-        _update(done=start + offset, total=whole)
+        _update(done=start + offset, total=whole, _baseline=start + offset)
         with item.part.open("r+b" if item.part.exists() else "xb") as out:
             out.seek(start + offset)
             out.truncate()
             ownership.record(item.part, "temp", name=item.name, streaming=True)
+            # A slow proxy may take minutes to fill a 512 KiB read. Report each available block.
+            read = response.read1 if isinstance(response, HTTPResponse) else response.read
             while True:
                 _check_cancel()
-                chunk = response.read(512 * 1024)
+                chunk = read(512 * 1024)
+                _check_cancel()
                 if not chunk:
                     break
                 offset += len(chunk)
