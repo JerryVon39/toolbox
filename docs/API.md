@@ -257,7 +257,7 @@ toolbox/
 | GET | `/api/components` | 返回 Windows 组件清单、已安装副本和旧版、程序候选路径、语言位置与当前选择。不会下载 |
 | POST | `/api/components/select` | `{name,path,confirm:true}` 验证并保存程序或 tessdata 目录。空路径恢复自动查找，程序可设置为 `off` |
 | POST | `/api/components/prepare-cleanup` | 检查任务占用。实际批量清理由桌面窗口确认、退出服务后执行，HTTP 接口不接受待删除路径 |
-| GET | `/api/models` | 返回 `models`、`current`、`default`、`package_available`、`cache_directory`、`directory_locked`、`free_bytes`、`runtime` 和最近一次安装任务 `job` |
+| GET | `/api/models` | 返回 `models`、`current`、`default`、`package_available`、`cache_directory`、`directory_locked`、`free_bytes`、`runtime`、`fast`、`fast_ready` 和最近一次安装任务 `job` |
 | POST | `/api/model` | `{model}` 仅加载本地文件。未知模型返回 400，未安装或校验失败返回 409，运行库缺失返回 503 |
 | POST | `/api/models/install` | `{name,source,confirm:true}`。来源为 `download` 或 `file`，后者还需字节数 `size`。202 返回任务。支持组件清单内的名称，配套 Core 另支持 `whisper-runtime` |
 | POST | `/api/models/import/<id>?offset=0` | 顺序发送原始文件分块，每块最多 4 MiB，offset 为已发送字节数。最后一块后自动校验 |
@@ -267,6 +267,8 @@ toolbox/
 
 运行期间一次处理一个安装、导入或迁移任务。通过 GET 轮询 `job.status`、`done` 和 `total`，未知总大小时为 null。任务状态包括 downloading、importing、verifying、extracting、migrating、cancelling、cancelled、done、error。下载地址、文件名和预期 SHA-256 由后端固定，用户请求不提供地址。
 
+- 下载期间可读取当前文件的 `host`、`filename`、`file_index`（从 1 开始）和 `file_count`。多文件安装的 `done` 与 `total` 为合计字节数。请求持续一秒后提供本次传输的平均速度 `bytes_per_second`，不计续传前的字节。连续传输至少 15 秒且平均速度低于 64 KiB/s 时 `slow` 为 true。
+- 退避期间状态仍为 `downloading`，`retry_in` 表示剩余秒数，`retry` 为即将进行的重试序号，`retry_limit` 为单文件上限。默认等待 1、3、6 秒。对可重试的 HTTP 错误会遵循更长的 `Retry-After`，超过 60 秒时停止自动重试并提示稍后手动尝试。此时或取消后保留可续传数据。
 - 模型：`tiny/base/small/medium/large-v3/turbo`，大小表沿用旧 `MODEL_SIZES_MB`。
 - `cached` 表示用户目录或应用内存在模型文件，首次加载前会核验官方 SHA-256。缺少 Whisper 运行库时，`package_available` 为 `false`，`/api/model` 返回 503。
 - 进度估算沿用旧 `_MODEL_SPEED`（tiny 1.5 … large-v3 30）。

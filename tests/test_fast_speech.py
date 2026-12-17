@@ -51,12 +51,17 @@ class AcceleratedSpeech(unittest.TestCase):
         first, second = io.BytesIO(b"78"), io.BytesIO(b"abcd")
         first.status, first.headers = 206, {"Content-Range": "bytes 2-3/4"}
         second.status, second.headers = 200, {"Content-Length": "4"}
-        with patch.object(model_manager, "urlopen", side_effect=[first, second]) as network, patch.object(
+        with patch.object(model_manager, "urlopen", side_effect=[first, TimeoutError(), second]) as network, patch.object(
+            model_manager._stop, "wait"
+        ), patch.object(
             model_manager, "_job", {}
         ):
             model_manager._download(asset)
             self.assertEqual(network.call_args_list[0].args[0].get_header("Range"), "bytes=2-")
-            self.assertEqual(network.call_count, 2)
+            self.assertEqual(network.call_count, 3)
+            self.assertEqual(network.call_args.args[0].full_url, pieces[2]["url"])
+            self.assertIsNone(network.call_args.args[0].get_header("Range"))
+            self.assertEqual(model_manager._job["file_index"], 3)
         self.assertTrue(model_manager._verify_partial(asset))
         for invalid in (b"12345678abcd!", b"12345678abc", b"1234xxxxabcd"):
             asset.part.write_bytes(invalid)

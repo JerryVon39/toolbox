@@ -302,7 +302,9 @@ def check_route(ui: UI, tool_id: str, name: str):
     if page.locator(".empty").count() < 1:
         raise AssertionError("结果面板缺少空态 .empty")
     if page.locator(".panel-tag").count() < 2:
-        raise AssertionError("面板缺少 mono 标签 .panel-tag（INPUT/RESULT）")
+        raise AssertionError("面板缺少输入状态或历史记录入口")
+    expect(page.locator(".panel-input .panel-tag")).not_to_be_empty()
+    expect(page.locator(".panel-result").get_by_role("button", name="历史记录")).to_be_visible()
     ok, scroll_width, client_width = ui.overflow()
     if ok:
         raise AssertionError(
@@ -389,6 +391,63 @@ def check_palette(ui: UI):
         raise AssertionError("命令面板 Enter 未导航到工具页，url=%r" % page.url)
     if page.locator(".palette").count() and page.locator(".palette").first.is_visible():
         page.keyboard.press("Escape")
+
+
+def check_history_search(ui: UI):
+    page = ui.page
+    long_name = "测试长文件名_" * 12 + "版本二.WEBP"
+    pattern = "**/api/history?*"
+    records = [{
+        "id": str(i), "tool": "image-convert", "tool_name": "图片格式转换", "title": f"样本 {i}",
+        "created_at": f"2025-05-{12 if i < 20 else 11}T14:30:00",
+        "files": [{"name": long_name if i == 31 else f"图片{i}.png", "url": f"/fixture/{i}", "size_bytes": 8192}],
+    } for i in range(32)]
+
+    def history(route):
+        route.fulfill(json={"ok": True, "data": {"items": records, "total": len(records)}})
+
+    page.route(pattern, history)
+    try:
+        ui.goto("/?qa=history-search#/tool/image-convert", ".panel-result")
+        page.locator(".panel-result .panel-tag").click()
+        drawer = page.locator("#historyDrawer")
+        search = drawer.get_by_role("searchbox")
+        items = drawer.locator(".history-item")
+        expect(items).to_have_count(30)
+        expect(drawer.locator(".history-day")).to_have_count(2)
+        search.fill("版本二.webp")
+        expect(items).to_have_count(1)
+        expect(items.locator("[download]")).to_have_attribute("download", long_name)
+        expect(drawer.locator("#historyClear")).to_be_disabled()
+        expect(drawer.locator(".history-more")).to_have_count(0)
+        page.set_viewport_size({"width": 360, "height": 760})
+        assert page.locator("#sidebar").evaluate("el => getComputedStyle(el).visibility === 'hidden'")
+        page.evaluate("document.documentElement.dataset.theme = 'dark'")
+        page.wait_for_function("""() => {
+            const drawer = document.getElementById('historyDrawer');
+            return getComputedStyle(drawer).opacity === '1' &&
+                drawer.contains(document.elementFromPoint(24, 96));
+        }""")
+        assert drawer.locator(".drawer-body").evaluate("el => el.scrollWidth <= el.clientWidth")
+        expect(items.locator("a[download]")).to_be_in_viewport()
+        ui.shot("history-search-mobile.png", full_page=False)
+        search.fill("搜索无结果")
+        drawer.get_by_role("button", name="清除搜索").click()
+        expect(search).to_be_focused()
+        expect(drawer.locator("#historyClear")).to_be_enabled()
+        search.fill("图片格式转换")
+        drawer.locator(".history-more").click()
+        expect(items).to_have_count(32)
+        search.fill("样本 18")
+        expect(items).to_have_count(1)
+        drawer.locator("#historyClose").click()
+        page.locator(".panel-result .panel-tag").click()
+        expect(search).to_have_value("")
+        expect(items).to_have_count(30)
+    finally:
+        page.unroute(pattern, history)
+        page.set_viewport_size({"width": 1440, "height": 900})
+        ui.goto("/", ".home")
 
 
 def check_history_drawer(ui: UI):
@@ -1492,9 +1551,11 @@ def check_subtitle_flow(ui: UI):
     video.set_input_files({"name": "sample.mp4", "mimeType": "video/mp4", "buffer": b"sample"})
     page.locator("#historyBtn").click()
     record = page.locator("#historyDrawer .history-item").filter(has_text=original_name + ".srt").first
-    with page.expect_download() as received:
-        record.get_by_role("link", name="下载").click()
-    assert received.value.suggested_filename == original_name + ".srt"
+    for name, text in [(original_name + ".srt", "字幕预览"), ("旧版.srt", "第二个")]:
+        with page.expect_download() as received:
+            record.get_by_role("link", name="下载 " + name, exact=True).click()
+        assert received.value.suggested_filename == name
+        assert text in received.value.path().read_text(encoding="utf-8-sig")
     alternative = page.locator(".history-file-row").filter(has_text="旧版")
     alternative.get_by_role("button", name="用于字幕烧录").first.click()
     assert "旧版" in slot.inner_text(), "从历史记录更换字幕失败"
@@ -1776,6 +1837,71 @@ def check_model_manager(ui: UI):
     finally:
         page.unroute(pattern, models)
         page.unroute("**/api/capabilities*", mock_engines)
+        ui.goto("/", ".home")
+
+
+def check_download_manager(ui: UI):
+    page = ui.page
+    pattern = "**/api/models**"
+    requests = []
+    job = {"id": "qa-download", "status": "downloading", "source": "download",
+           "name": "faster-runtime", "label": "加速运行库", "file_index": 2, "file_count": 3,
+           "filename": "av-16.1.0-cp312-cp312-win_amd64.whl", "host": "files.pythonhosted.org",
+           "total": 100000, "done": 54000, "bytes_per_second": 4096, "slow": True}
+
+    def intercept(route):
+        if route.request.method == "POST":
+            requests.append(route.request.post_data_json)
+            job.update(status="cancelled", message="安装已取消。")
+        route.fulfill(json={"ok": True, "data": {
+            "job": job, "cache_directory": "D:/" + "long-name" * 16, "package_available": True,
+            "models": [{"name": "tiny", "size_mb": 75, "cached": True, "bytes": 1000}],
+            "fast": [{"name": "faster-runtime", "fast": True, "size": 100000, "unpacked": 200000,
+                      "partial_bytes": 54000, "installed": False, "label": "加速运行库"},
+                     {"name": "faster-base", "fast": True, "size": 12345, "installed": True,
+                      "bytes": 56789, "label": "专用模型"}],
+        }})
+
+    page.route(pattern, intercept)
+    try:
+        ui.goto("/?qa=download#/", ".home")
+        page.click("#sidebar [data-models-open]")
+        modal = page.locator(".model-dialog")
+        expect(modal).to_contain_text("下载速度较慢")
+        expect(modal).to_contain_text("文件 2/3 · files.pythonhosted.org")
+        expect(modal).to_contain_text("4.0 KB/s")
+        expect(modal).to_contain_text("54%")
+        ui.shot("download-progress.png", full_page=False)
+        job.update(retry_in=3, retry=1, retry_limit=3)
+        expect(modal).to_contain_text("3 秒后自动重试")
+        modal.get_by_role("button", name="取消安装").click()
+        expect(modal).to_contain_text("还需安装 加速运行库")
+        ui.shot("model-filters.png", full_page=False)
+        page.set_viewport_size({"width": 360, "height": 780})
+        page.evaluate("document.documentElement.dataset.theme = 'dark'")
+        modal.get_by_role("button", name="已安装 2").click()
+        expect(modal.locator("[data-model]")).to_have_count(2)
+        expect(modal.locator('[aria-pressed="true"]')).to_be_focused()
+        modal.get_by_role("button", name="未完成 1").click()
+        expect(modal.locator("[data-model]")).to_have_count(1)
+        expect(modal.get_by_role("button", name="继续下载")).to_be_visible()
+        modal.locator(".model-storage summary").click()
+        expect(modal.locator(".model-storage details > div")).to_be_visible()
+        assert modal.locator(".model-body").evaluate("el => el.scrollWidth <= el.clientWidth")
+        modal.locator(".model-storage summary").click()
+        ui.shot("model-filters-mobile.png", full_page=False)
+        page.keyboard.press("Escape")
+        page.set_viewport_size({"width": 1440, "height": 900})
+        job.update(status="error", message="下载暂时中断")
+        page.click("#sidebar [data-models-open]")
+        notice = modal.locator(".model-notice")
+        expect(notice.get_by_role("button", name="导入")).to_be_visible()
+        notice.get_by_role("button", name="继续下载").click()
+        expect(modal).to_contain_text("确认下载并安装")
+        assert requests == [{"id": "qa-download"}]
+    finally:
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.unroute(pattern, intercept)
         ui.goto("/", ".home")
 
 
@@ -2231,6 +2357,7 @@ def main(argv=None) -> int:
             reporter.check("分类、搜索、收藏及跨端口恢复", guarded(ui, "catalog", lambda: check_catalog(ui)))
             reporter.check("组件来源、依赖、确认与离线失败", guarded(ui, "components", lambda: check_component_manager(ui)))
             reporter.check("模型管理仅在确认后提交安装并同步转写页", guarded(ui, "models", lambda: check_model_manager(ui)))
+            reporter.check("慢速提示、取消重试、模型筛选与失败恢复", guarded(ui, "downloads", lambda: check_download_manager(ui)))
             reporter.check("首页 console 无 error", lambda: ui.check_no_console("首页", index))
 
             # 2. 各工具路由
@@ -2312,6 +2439,7 @@ def main(argv=None) -> int:
                 guarded(ui, "history", lambda: check_history_drawer(ui)),
             )
             reporter.check("历史抽屉 console 无 error", lambda: ui.check_no_console("历史抽屉", index))
+            reporter.check("历史按日分组、搜索、分页与窄屏长文件名", guarded(ui, "history-search", lambda: check_history_search(ui)))
             index = ui.step("error-state")
             reporter.check(
                 "错误态渲染（.result-card.is-error + 中文文案 + 输入保留）",

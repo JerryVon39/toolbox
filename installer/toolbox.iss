@@ -1,13 +1,13 @@
 ﻿; 多媒体工具箱 — Windows 安装程序（Inno Setup 6）
 ; 由 scripts/build-installer.ps1 调用：
-;   ISCC.exe /DMyAppVersion=2.4.2 /DStageDir=..\dist\Toolbox-Portable-2.4.2-x64 installer\toolbox.iss
+;   ISCC.exe /DMyAppVersion=2.5.0 /DStageDir=..\dist\Toolbox-Portable-2.5.0-x64 installer\toolbox.iss
 ; 也可用 Inno Setup IDE 打开本文件（先确保 dist\Toolbox-Portable-<版本>-x64 已构建）。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.4.2"
+  #define MyAppVersion "2.5.0"
 #endif
 #ifndef StageDir
-  #define StageDir "..\dist\Toolbox-Portable-2.4.2-x64"
+  #define StageDir "..\dist\Toolbox-Portable-2.5.0-x64"
 #endif
 
 #define MyAppName "多媒体工具箱"
@@ -98,7 +98,7 @@ begin
         Result := '无法关闭正在运行的 Toolbox。请从托盘退出后重新安装。';
     end
     else if FileExists(AppDir + '\runtime\python.exe') then
-      Exec(AppDir + '\runtime\python.exe', '"' + AppDir + '\launcher.py" --stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode);
+      Exec(AppDir + '\runtime\python.exe', '-B "' + AppDir + '\launcher.py" --stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode);
   end;
 end;
 

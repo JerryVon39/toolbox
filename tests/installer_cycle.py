@@ -183,7 +183,8 @@ def run(root, old, current, compile_only):
         while app.exists() and time.monotonic() < deadline:
             time.sleep(.2)
         remaining = list(app.rglob("*")) if app.exists() else []
-        assert not any(p.is_file() for p in remaining), remaining[:6]
+        leftovers = [p for p in remaining if p.is_file()]
+        assert not leftovers, leftovers[:6]
         assert reginfo("{" + prod + "}") == production
 
     install(0)
@@ -199,8 +200,11 @@ def run(root, old, current, compile_only):
     assert all(p.read_bytes() == content for p, content in keep.items())
     print("PASS upgrade and original files", flush=True)
     for mode in (None, 0, 1, 2):
+        existing_bytecode = set(app.rglob("*.pyc"))
         subprocess.run([str(app / "Toolbox.exe"), "--verify-backend"], env=env, check=True,
                        startupinfo=HIDDEN, timeout=90)
+        generated = set(app.rglob("*.pyc")) - existing_bytecode
+        assert not generated, f"Backend wrote bytecode to install directory: {sorted(generated)[:3]}"
         subprocess.run([str(app / "runtime/python.exe"), "-I", "-B", "-c", FIXTURE, str(app)],
                        env=env, check=True, timeout=60)
         owned = [data / "components/managed/qa/fixture", data / "components/whisper-qa/fixture",

@@ -58,6 +58,7 @@ async function refresh() {
     }
     if (watchId) {
       watchId = null;
+      if (panel) panel.filter = "all";
       notifyChange();
       if (job?.status === "done") toast(job.message || displayName(job) + " 安装完成", { type: "success" });
       else if (job?.message && !panel) toast(job.message, { type: "error" });
@@ -98,19 +99,40 @@ function renderProgress(job) {
         showError(error);
       }
     });
-    body.replaceChildren(
+    body.replaceChildren(h("section", { class: "transfer" },
       h("h3", {}, displayName(job)),
-      h("p", { role: "status" }),
+      h("div", { class: "transfer-file" }),
+      h("div", { class: "transfer-header" },
+        h("strong", { role: "status" }), h("span", { class: "transfer-percent" })),
       h("progress", { "aria-label": "安装进度" }),
-      h("p", {}, job.source === "download" ? "可关闭此窗口。中断后需手动继续下载。" : "完成前请勿刷新或退出程序。"),
-      cancel
-    );
-    cancel.focus();
+      h("div", { class: "transfer-stats" }),
+      h("p", { class: "transfer-hint" }),
+      h("div", { class: "model-actions" }, cancel)
+    ));
+    body.scrollTop = 0;
+    cancel.focus({ preventScroll: true });
   }
   const progress = body.querySelector("progress");
-  body.querySelector("[role=status]").textContent = stages[job.status] + " · " + fmtBytes(job.done) +
-    (job.total ? " / " + fmtBytes(job.total) : "");
-  if (job.total && ["importing", "downloading", "migrating"].includes(job.status)) {
+  const downloading = job.status === "downloading";
+  const waiting = downloading && job.retry_in != null;
+  const active = downloading || ["importing", "migrating"].includes(job.status);
+  const status = waiting ? `等待重试（${job.retry}/${job.retry_limit}）` : stages[job.status];
+  const live = body.querySelector("[role=status]");
+  if (live.textContent !== status) live.textContent = status;
+  body.querySelector(".transfer-file").textContent = downloading && job.filename
+    ? [job.file_count > 1 ? `文件 ${job.file_index}/${job.file_count}` : "", job.host, job.filename].filter(Boolean).join(" · ") : "";
+  body.querySelector(".transfer-percent").textContent = active && job.total
+    ? Math.min(100, Math.floor(job.done / job.total * 100)) + "%" : "";
+  body.querySelector(".transfer-stats").textContent = fmtBytes(job.done) +
+    (job.total ? " / " + fmtBytes(job.total) : "") +
+    (downloading && job.bytes_per_second != null ? " · 平均 " + fmtBytes(job.bytes_per_second) + "/s" : "");
+  const hint = body.querySelector(".transfer-hint");
+  hint.classList.toggle("is-warning", waiting || (downloading && job.slow));
+  hint.textContent = waiting ? `网络暂时不可用或服务繁忙，${job.retry_in} 秒后自动重试。可取消并保留下载进度。`
+    : downloading && job.slow ? "下载速度较慢。可继续等待，或取消后检查网络和代理设置，再续传或离线导入。"
+    : downloading ? "可关闭此窗口，下载会在应用内继续。取消后保留已下载的部分。"
+    : "完成前请勿刷新或退出程序。";
+  if (job.total && active) {
     progress.max = job.total;
     progress.value = job.done;
   } else progress.removeAttribute("value");
@@ -209,7 +231,8 @@ function confirmAction(item, data, mode, file) {
     h("p", { class: "model-directory" }, directory),
     h("div", { class: "model-actions" }, cancel, confirm)
   );
-  cancel.focus();
+  panel.body.scrollTop = 0;
+  cancel.focus({ preventScroll: true });
 }
 
 function row(item, data) {
@@ -242,8 +265,8 @@ function row(item, data) {
   const state = [(runtime || item.fast) && item.installed && "已安装", data.current === item.name && "已加载", item.bundled && "内置", item.removable && (item.origin === "file" ? "已导入 · 已安装" : "已安装"), !item.fast && !runtime && item.bytes && !item.removable && "外部或未登记 · 保留"].filter(Boolean);
   return h("section", { class: "model-row", "data-model": item.name },
     h("div", {}, h("strong", {}, displayName(item)),
-      state.length ? h("span", { class: "engine-ready" }, " · " + state.join(" · ")) : null,
-      h("p", {}, info), item.partial_bytes ? h("p", {}, "临时文件 " + fmtBytes(item.partial_bytes)) : null),
+      state.length ? h("span", { class: "model-badge" }, state.join(" · ")) : null,
+      h("p", {}, info), item.partial_bytes ? h("p", { class: "model-partial" }, "可续传 · 已下载 " + fmtBytes(item.partial_bytes)) : null),
     actions
   );
 }
@@ -278,61 +301,104 @@ function changeDirectory(data) {
   input.focus();
 }
 
-function renderList(data) {
-  const { body } = panel;
-  delete body.dataset.job;
-  if (panel.components) {
-    body.replaceChildren(...renderComponents(data, panel.focus, { button, confirmAction, showError,
-      change: () => { panel.message.hidden = true; notifyChange(); refresh(); } }));
-    return;
+function modelList(data) {
+  const fast = data.fast || [];
+  const runtime = data.runtime && (!data.package_available || data.runtime.installed) ? [data.runtime] : [];
+  const original = [...runtime, ...data.models];
+  const items = [...fast, ...original];
+  const installed = item => item.installed || item.cached || item.bundled;
+  const available = item => !installed(item) && (item.fast || item === data.runtime || (data.package_available && !item.bytes));
+  const filters = [
+    ["all", "全部", () => true],
+    ["installed", "已安装", installed],
+    ["available", "可安装", available],
+    ["partial", "未完成", item => item.partial_bytes > 0],
+  ];
+  const include = filters.find(([key]) => key === panel.filter)[2];
+  const matches = items.filter(include);
+  const controls = h("div", { class: "model-filters", role: "group", "aria-label": "筛选模型和运行库" });
+  for (const [key, label, test] of filters) {
+    const control = button(label + " " + items.filter(test).length, () => {
+      panel.filter = key;
+      renderList(data);
+      panel.body.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
+    }, "btn-ghost");
+    control.setAttribute("aria-pressed", String(panel.filter === key));
+    controls.append(control);
   }
-  const usage = data.models.reduce((sum, model) => sum + (model.bytes || 0) + (model.partial_bytes || 0), 0);
-  body.replaceChildren(
-    h("div", { class: "model-directory" },
-      h("strong", {}, "用户模型占用 " + fmtBytes(usage) + (data.free_bytes != null ? " · 可用 " + fmtBytes(data.free_bytes) : "")),
-      h("div", {}, data.cache_directory),
+  const usage = data.models.reduce((sum, model) => sum + (model.bytes || 0), 0);
+  const missing = fast.filter(item => !item.installed).map(displayName);
+  return [
+    h("div", { class: "model-directory model-storage" },
+      h("details", {}, h("summary", {}, h("strong", {}, "原版模型目录 · 已用 " + fmtBytes(usage) +
+        (data.free_bytes != null ? " / 可用 " + fmtBytes(data.free_bytes) : ""))),
+        h("div", {}, data.cache_directory)),
       data.directory_locked ? h("span", {}, "目录由 TOOLBOX_WHISPER_DIR 指定")
         : button("更换目录", () => changeDirectory(data), "btn-ghost")),
-    data.job?.message ? h("p", { role: "status" }, data.job.message) : "",
-    ...(data.fast?.length ? [
+    controls,
+    !matches.length && h("p", { class: "model-empty", role: "status" },
+      panel.filter === "partial" ? "没有未完成的下载。" : "没有符合条件的模型或运行库。"),
+    ...(fast.some(include) ? [
       h("h3", {}, "faster-whisper · 可选加速"),
-      h("p", {}, "运行库和专用模型分别安装，保存在数据目录，不随原版模型迁移。默认 CPU INT8，转写页可选 NVIDIA GPU。"),
-      ...data.fast.map(item => row(item, data)),
-      h("h3", {}, "原版 Whisper")
+      h("p", {}, (missing.length ? "还需安装 " + missing.join("、") : "加速转写已就绪") +
+        "。保存在应用数据目录，不随原版模型迁移。"),
+      ...fast.filter(include).map(item => row(item, data)),
     ] : []),
-    h("p", {}, data.package_available ? "Whisper 运行库已就绪。选择模型不会下载文件。"
-      : data.runtime ? "请先安装语音运行库，或导入同版本的运行库 ZIP。模型需另行选择。"
-        : "当前环境缺少 Whisper 运行库，请使用 Whisper 便携版或在源码环境安装 requirements-whisper.txt。"),
-    data.runtime && (!data.package_available || data.runtime.installed) ? row(data.runtime, data) : "",
-    ...data.models.map(item => row(item, data))
-  );
+    ...(original.some(include) ? [
+      h("h3", {}, "原版 Whisper"),
+      h("p", {}, data.package_available ? "Whisper 运行库已就绪。选择模型不会下载文件。"
+        : data.runtime ? "请先安装语音运行库，或导入同版本的运行库 ZIP。模型需另行选择。"
+          : "当前环境缺少 Whisper 运行库，请使用 Whisper 便携版或在源码环境安装 requirements-whisper.txt。"),
+      ...original.filter(include).map(item => row(item, data)),
+    ] : []),
+  ];
+}
+
+function renderList(data) {
+  const { body, components } = panel;
+  delete body.dataset.job;
+  const content = components ? renderComponents(data, panel.focus, { button, confirmAction, showError,
+    change: () => { panel.message.hidden = true; notifyChange(); refresh(); } }) : modelList(data);
+  body.replaceChildren(...content.filter(Boolean));
+  const job = data.job;
+  if (!job?.message) return;
+  const target = [...body.querySelectorAll(".model-row")].find(el =>
+    (el.dataset.component || el.dataset.model) === job.name);
+  if (!target && (components || job.name !== "directory")) return;
+  const notice = h("div", { class: "model-notice", role: "status" }, job.message);
+  if (target && job.status === "error" && job.source === "download") {
+    notice.append(target);
+  }
+  body.prepend(notice);
 }
 
 export function openModels(view, focus) {
   if (panel) return;
   const body = h("div", { class: "model-body" }, "正在读取本机模型…");
   const message = h("p", { role: "alert", hidden: true });
+  const tabs = h("div", { class: "model-actions" });
   const dialog = h("dialog", { class: "engine-dialog model-dialog", "aria-labelledby": "models-title" },
     h("div", { class: "engine-heading" },
       h("h2", { id: "models-title" }, "模型管理"),
+      tabs,
       button("关闭", () => dialog.close(), "btn-ghost")),
     message, body
   );
-  panel = { dialog, body, message, components: view === "components", focus };
+  panel = { dialog, body, message, components: view === "components", focus, filter: "all" };
   const title = dialog.querySelector("h2");
-  const tabs = h("div", { class: "model-actions" });
   function switchView(components) {
     if (pending) return;
     panel.components = components;
     title.textContent = components ? "组件管理" : "模型管理";
     message.hidden = true;
-    tabs.replaceChildren(button(components ? "语音模型" : "外部组件", () => switchView(!components)));
-    if (desktop) tabs.append(button("清理本机数据", () => cleanup(false, showError), "btn-ghost"));
+    switchButton.textContent = components ? "语音模型" : "外部组件";
     delete body.dataset.job;
     body.replaceChildren("正在读取本机状态…");
     refresh();
   }
-  dialog.insertBefore(tabs, message);
+  const switchButton = button("", () => switchView(!panel.components));
+  tabs.append(switchButton);
+  if (desktop) tabs.append(button("清理本机数据", () => cleanup(false, showError), "btn-ghost"));
   dialog.addEventListener("keydown", event => event.stopPropagation());
   dialog.addEventListener("close", () => {
     dialog.remove();

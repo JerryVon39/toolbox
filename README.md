@@ -25,7 +25,7 @@ Core 的 15 项工具可直接使用，包括图片处理、PDF 文字层提取�
 - 当前安装包未签名，Windows 可能显示未知发布者。请从项目发布页下载，用 PowerShell 运行 `Get-FileHash 文件名 -Algorithm SHA256`，对照同一版本的 `SHA256SUMS.txt`。
 - 升级前请等待任务完成，从托盘退出程序。便携版也会沿用本机的输出、偏好和历史记录。
 
-![Toolbox 2.4.1 开发版首页，已配置全部引擎](docs/assets/home-light.png)
+![Toolbox 2.5.0 首页，已配置全部引擎](docs/assets/home-light.png)
 
 [查看 Core 版引擎管理界面](docs/assets/engine-manager.png)
 
@@ -49,7 +49,7 @@ PDF 页面管理支持缩略图预览、重排、旋转和删页，切换工具�
 
 ## 从源码运行
 
-当前源码版本为 **2.4.2**，构建步骤见 [Windows 构建指南](docs/DISTRIBUTION.md)。需要 Windows 和 Python 3.10+。在仓库根目录打开 PowerShell，创建虚拟环境并启动。
+当前源码版本为 **2.5.0**，构建步骤见 [Windows 构建指南](docs/DISTRIBUTION.md)。需要 Windows 和 Python 3.10+。在仓库根目录打开 PowerShell，创建虚拟环境并启动。
 
 ```powershell
 py -m venv .venv
@@ -89,9 +89,9 @@ py -m venv .venv
 
 **离线安装加速引擎**
 
-将以下三个文件放入同一文件夹，保留原名，在加速运行库中点「导入三个文件」后一起选中。无需解压或手动运行 pip。随后在加速模型中单独导入 [base 模型 ZIP](https://github.com/JerryVon39/toolbox/releases/download/v2.4.2/Toolbox-2.4.2-faster-base-x64.zip)。
+以下以稳定版 2.5.0 为例。使用其他版本时，请从对应版本的发布页获取配套 ZIP。将以下三个文件放入同一文件夹，保留原名，在加速运行库中点「导入三个文件」后一起选中。无需解压或手动运行 pip。随后在加速模型中单独导入 [base 模型 ZIP](https://github.com/JerryVon39/toolbox/releases/download/v2.5.0/Toolbox-2.5.0-faster-base-x64.zip)。
 
-- [Toolbox 2.4.2 加速运行库主包](https://github.com/JerryVon39/toolbox/releases/download/v2.4.2/Toolbox-2.4.2-faster-runtime-x64.zip)
+- [Toolbox 2.5.0 加速运行库主包](https://github.com/JerryVon39/toolbox/releases/download/v2.5.0/Toolbox-2.5.0-faster-runtime-x64.zip)
 - [PyAV 16.1.0 · CPython 3.12 Windows x64](https://files.pythonhosted.org/packages/c8/b9/275df9607f7fb44317ccb1d4be74827185c0d410f52b6e2cd770fe209118/av-16.1.0-cp312-cp312-win_amd64.whl)
 - [CTranslate2 4.8.1 · CPython 3.12 Windows x64](https://files.pythonhosted.org/packages/c0/82/0a5f7f2b03b4e10aacb3146715724e1b96bb993cc7d199be28c9825aa120/ctranslate2-4.8.1-cp312-cp312-win_amd64.whl)
 
@@ -99,9 +99,11 @@ py -m venv .venv
 
 从侧栏或「语音识别」页进入[模型管理](docs/assets/model-manager.png)。启动、浏览模型、选择模型、切换模型和提交转写都不会自动下载。尚未安装所选模型时，转写按钮保持禁用。
 
-1. **准备运行库**。完整构建中的 Core 支持单独安装 CPU 语音运行库。可以直接导入同一次构建提供的 `Toolbox-2.4.2-Whisper-runtime-x64.zip`，无需手动解压。在线安装依赖对应版本的 GitHub Release 附件，也可离线导入。Whisper 便携版已包含运行库和 base。
+1. **准备运行库**。完整构建中的 Core 支持单独安装 CPU 语音运行库。可以直接导入同一次构建提供的 `Toolbox-<版本>-Whisper-runtime-x64.zip`，无需手动解压。在线安装依赖对应版本的 GitHub Release 附件，也可离线导入。Whisper 便携版已包含运行库和 base。
 2. **选择模型**。可选 tiny、base、small、medium、turbo 和 large-v3。点「安装」查看预计体积、来源和保存位置，再点「确认下载并安装」。也可以导入对应的 OpenAI 原版 `.pt` 文件。导入和下载都会核对 SHA-256。转写需要另行配置 FFmpeg 和 FFprobe。
 3. **继续或取消**。一次处理一项。关闭面板后下载可继续。中断或取消后手动选择「继续下载」，若服务器不支持断点续传，会重新下载。也可清除临时文件。导入本地文件期间请勿刷新或退出程序。
+
+   短暂网络故障会触发自动重试，每个文件最多三次。若提示速度较慢，可继续等待，或取消后检查网络和代理。通过「未完成」筛选找到模型或运行库，再选择「继续下载」或「导入」。确认离线导入会替换该项的下载临时文件。
 4. **管理空间**。只允许移除本应用登记的模型副本，内置和外部模型保留。「更换目录」会将模型复制到本地文件夹下的 `Toolbox-Whisper` 子目录，校验通过后切换。原文件保留，确认新目录可用后可自行清理。设置了 `TOOLBOX_WHISPER_DIR` 时以环境变量为准。
 
 ### 常见问题
@@ -116,11 +118,11 @@ py -m venv .venv
 - 可以按分类查找工具，在顶部按名称、格式或用途筛选，或点「仅看可用」隐藏缺少组件的工具。引擎管理旁的数字表示满足默认组件要求的工具数量。
 - 点星标收藏工具，最近收藏的三项会出现在首页。首次打开预设 PDF 合并、图片格式转换和文件校验。可在「我的收藏」逐项取消，也可以全部清空。
 - 转写默认自动检测语言。若短录音被识别成其他语言，可在「录音语言」指定中文、英语、日语等。CPU 上建议先用 base，遇到错字可截取一段用 turbo 或 large-v3 对照，未安装的模型请先在模型管理中安装。
-- 右上角的历史记录可找回已处理的文件，侧栏存储管理可以查看占用和清理输出。
+- 点击右上角的时钟或工具结果栏的「历史记录」，按日期浏览处理结果。支持按工具、标题或文件名搜索最近 100 条记录，多文件任务可分别下载。删除记录会保留输出文件，删除文件则需要再次确认。
 - `Ctrl+K` 搜索工具，`Ctrl+Enter` 提交当前任务，`Esc` 关闭浮层。
 - 「取消转换」可停止后台转码。语音识别的「取消等待」会解除当前任务与页面的关联，重新运行会提交新任务。其他工具的「取消等待」让界面恢复操作，已经开始的任务可能继续运行，成品可在历史记录中找回。
 
-[深色界面](docs/assets/home-dark.png) · [窄窗口界面](docs/assets/home-mobile.png) · [语音识别结果](docs/assets/transcribe-result.png)
+[工具操作区](docs/assets/tool-workspace.png) · [历史记录](docs/assets/history.png) · [深色界面](docs/assets/home-dark.png) · [窄窗口界面](docs/assets/home-mobile.png) · [语音识别结果](docs/assets/transcribe-result.png)
 
 ## 开发与测试
 
@@ -145,7 +147,7 @@ py -m venv .venv
 构建便携目录后，可用真实 WebView2 验证端口、文件传输和媒体预览。
 
 ```powershell
-.\.venv\Scripts\python.exe tests/desktop_check.py dist/Toolbox-Portable-2.4.2-x64
+.\.venv\Scripts\python.exe tests/desktop_check.py dist/Toolbox-Portable-2.5.0-x64
 ```
 
 测试含 Whisper 和 base 模型的便携版时，可在命令末尾加上 `--speech-sample .\spoken.wav`，用一段清晰的人声录音验证转写、SRT 生成和字幕烧录。

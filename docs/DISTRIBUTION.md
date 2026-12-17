@@ -7,7 +7,7 @@
 
 ## 1. 使用方式
 
-从 [GitHub 稳定版](https://github.com/JerryVon39/toolbox/releases/latest) 下载时，文件名带 Core 或 Whisper。公开版均不附带外部引擎，2.4.2可在组件管理中按需安装，缺少 WebView2 时需联网补装。下文未标注版本类型的文件名对应开发者本地标准构建。
+从 [GitHub 稳定版](https://github.com/JerryVon39/toolbox/releases/latest) 下载时，文件名带 Core 或 Whisper。公开版均不附带外部引擎，可在组件管理中按需安装。缺少 WebView2 时需联网补装。下文未标注版本类型的文件名对应开发者本地标准构建。
 
 ### 1.1 安装包（推荐给普通用户）
 
@@ -17,7 +17,7 @@
 
 - 安装位置：`%LOCALAPPDATA%\Programs\Toolbox`
 - 用户数据（输出文件、历史、日志、模型、工作台偏好）：`%LOCALAPPDATA%\Toolbox`
-- 卸载默认**保留数据**。2.4.2可按类别勾选清理范围，删除输出需要额外确认。便携版从「模型管理 → 清理本机数据」进入。
+- 卸载默认**保留数据**。可按类别勾选清理范围，删除输出需要额外确认。便携版从「模型管理 → 清理本机数据」进入。
 
 ### 1.2 便携版（免安装）
 
@@ -214,19 +214,19 @@ py scripts/build_public.py --edition Both
 - 构建时跳过本机外部引擎，核对 Python 依赖清单、许可文件和模型。依赖有增减时先检查来源与分发要求，再更新脚本清单。两个应用便携包包含 `COMPONENTS.txt`。独立运行库 ZIP 只含语音依赖和相应的包元数据。检查 [第三方说明](../THIRD_PARTY_NOTICES.md) 和 [发布准备](OPEN_SOURCE.md)。
 - 在隔离 Windows 环境验证安装、升级、卸载和两种便携包。无外部引擎时检查 15 项内置工具，补齐引擎后用真实音频检查转写与烧录。只将 assets 中的文件放入 Release，核对标签、版本及 SHA-256 后手动发布。
 
-## 2.4.1 独立语音运行库
+## 独立语音运行库
 
 用 `py scripts/build_public.py --edition Both` 构建全套 Windows x64 包。脚本先构建 Whisper，再从两个 Python 3.12 运行时的 site-packages 中提取语音依赖，生成独立 ZIP。Core 仅带该 ZIP 的 SHA-256 和体积信息。单独使用 `--edition Core` 不会生成配套 ZIP 或安装入口，仍可使用独立 Whisper 便携版。
 
-发布时将同一次构建的全部附件和校验清单放在 `v2.4.1` 下。不要重压缩或混用其他批次的运行库，否则 Core 将拒绝安装。开发版测试直接导入 ZIP。运行库安装在用户数据目录的 `components` 下，模型位置可在应用内另行指定。
+发布时将同一次构建的全部附件和校验清单放在与源码版本一致的标签下，例如 `v2.5.0`。不要重压缩或混用其他批次的运行库，否则 Core 将拒绝安装。开发版测试直接导入 ZIP。运行库安装在用户数据目录的 `components` 下，模型位置可在应用内另行指定。
 
-## 2.4.2 可选语音加速
+## 可选语音加速
 
 在 Windows x64 构建机使用 uv、CPython 3.12 和已审核的运行时。以下操作仅构建本地候选包。选择构建加速附件时才会获取依赖与模型。
 
 ```powershell
-py scripts/build_fast.py --out dist/fast-2.4.2
-py scripts/build_public.py --edition Both --fast-dir dist/fast-2.4.2 --out dist/public-2.4.2
+py scripts/build_fast.py --out dist/fast-2.5.0
+py scripts/build_public.py --edition Both --fast-dir dist/fast-2.5.0 --out dist/public-2.5.0
 ```
 
 加速构建固定依赖版本与上游模型提交，校验四个模型文件并额外收集许可。可通过 `--runtime`、`--weights`、`--notices` 指定可信的本地输入。公开构建核对两个附件摘要，只把 `fast-assets.json` 写入 Core 和 Whisper 主程序。省略 `--fast-dir` 时不提供加速安装入口。源码调试使用 Windows CPython 3.12，设置 `TOOLBOX_FAST_BUNDLE` 为生成的加速附件目录，再启动 app.py。
