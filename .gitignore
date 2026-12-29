@@ -18,6 +18,8 @@ runtime/
 logs/
 *.spec
 .venv/
+/.trial-env/
+/.trial-data/
 /model-directory.json
 /.toolbox-owned/
 /engine-paths.json
@@ -25,3 +27,5 @@ logs/
 /components/whisper-*/
 /components/.toolbox-*.part
 /components/faster-whisper-*/
+/components/qwen-runtime-*/
+/components/qwen-cuda-*/

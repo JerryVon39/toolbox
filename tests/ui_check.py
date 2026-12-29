@@ -98,6 +98,14 @@ class UI:
         self.state = {"step": "boot"}
         page.on("console", self._on_console)
         page.on("pageerror", self._on_pageerror)
+        page.on("requestfailed", self._on_resource_error)
+
+    def _on_resource_error(self, request):
+        # A navigation can cancel an in-flight request. Other static asset
+        # failures must not be grouped with expected API failure responses.
+        if (request.resource_type in {"script", "stylesheet"}
+                and request.failure != "net::ERR_ABORTED"):
+            self.console_errors.append(f"{self.state['step']} :: {request.url} {request.failure}")
 
     # -- 事件
     def _on_console(self, msg):
@@ -165,7 +173,7 @@ class UI:
 
     def shot_on_failure(self, filename: str):
         try:
-            self.shot("fail-" + filename)
+            self.shot("fail-" + filename + ".png")
         except Exception:  # noqa: BLE001
             pass
 
@@ -393,6 +401,34 @@ def check_palette(ui: UI):
         page.keyboard.press("Escape")
 
 
+def check_reduced_height(ui: UI):
+    """Emulate a shrinking layout viewport. A physical soft keyboard still needs device QA."""
+    page = ui.page
+    session = page.context.new_cdp_session(page)
+    try:
+        page.set_viewport_size({"width": 360, "height": 760})
+        ui.goto("/", ".home")
+        page.keyboard.press("Control+k")
+        field = page.locator("#paletteInput")
+        expect(field).to_be_focused()
+        page.set_viewport_size({"width": 360, "height": 340})
+        session.send("Input.imeSetComposition", {"text": "tupian", "selectionStart": 6, "selectionEnd": 6})
+        expect(field).to_have_value("tupian")
+        session.send("Input.insertText", {"text": "图片"})
+        expect(field).to_have_value("图片")
+        expect(field).to_be_focused()
+        expect(field).to_be_in_viewport(ratio=1)
+        expect(page.locator("#paletteList .palette-item").first).to_be_in_viewport()
+        assert page.locator("#paletteList").evaluate("el => el.clientHeight >= 44")
+        ui.shot("palette-reduced-height.png", full_page=False)
+        page.keyboard.press("Enter")
+        page.wait_for_url("**/#/tool/**", timeout=5000)
+    finally:
+        session.detach()
+        page.set_viewport_size({"width": 1440, "height": 900})
+        ui.goto("/", ".home")
+
+
 def check_history_search(ui: UI):
     page = ui.page
     long_name = "测试长文件名_" * 12 + "版本二.WEBP"
@@ -431,6 +467,16 @@ def check_history_search(ui: UI):
         assert drawer.locator(".drawer-body").evaluate("el => el.scrollWidth <= el.clientWidth")
         expect(items.locator("a[download]")).to_be_in_viewport()
         ui.shot("history-search-mobile.png", full_page=False)
+        search.focus()
+        page.set_viewport_size({"width": 360, "height": 340})
+        expect(search).to_be_focused()
+        expect(search).to_be_in_viewport(ratio=1)
+        expect(drawer.locator("#historyClose")).to_be_in_viewport(ratio=1)
+        assert drawer.locator("#historyBody").evaluate("el => el.clientHeight >= 44")
+        items.locator("a[download]").scroll_into_view_if_needed()
+        expect(items.locator("a[download]")).to_be_in_viewport()
+        ui.shot("history-reduced-height.png", full_page=False)
+        page.set_viewport_size({"width": 360, "height": 760})
         search.fill("搜索无结果")
         drawer.get_by_role("button", name="清除搜索").click()
         expect(search).to_be_focused()
@@ -1793,6 +1839,56 @@ def mock_engines(route):
     route.fulfill(json={"ok": True, "data": {"engines": engines, "whisper": {"models": []}}})
 
 
+def check_qwen_options(ui: UI):
+    page = ui.page
+    calls = []
+    pattern = "**/api/models**"
+    def handle(route):
+        if route.request.method != "GET":
+            calls.append(route.request.url)
+        route.fulfill(json={"ok": True, "data": {
+            "package_available": False, "models": [], "qwen_ready": True,
+            "qwen": [{"name": "qwen-align", "label": "字幕对齐", "size": 80, "unpacked": 80,
+                      "qwen": True, "compatible": True, "installed": False, "pieces": [
+                          {"filename": "model.safetensors", "size": 80, "url": "https://example.invalid/model"}
+                      ]}]}})
+    page.route(pattern, handle)
+    page.route("**/api/capabilities*", mock_engines)
+    try:
+        ui.goto("/?qa=qwen#/tool/transcribe", "#field-model")
+        model = page.locator("#field-model")
+        output = page.locator("#field-qwen_output")
+        model.select_option("")
+        expect(output).to_be_visible()
+        expect(model.locator("option:checked")).to_contain_text("Qwen3-ASR")
+        model.select_option("qwen-asr")
+        expect(output).to_be_visible()
+        output.select_option("text")
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
+        expect(page.locator("[data-run]")).to_be_enabled()
+        output.select_option("subtitles")
+        expect(page.locator("[data-run]")).to_be_disabled()
+        expect(page.locator("#whisper-model-details")).to_contain_text("对齐")
+        page.locator(".tool-view [data-models-open]").first.click()
+        modal = page.locator(".model-dialog")
+        modal.locator('[data-model="qwen-align"]').get_by_text("安装", exact=True).click()
+        expect(modal).to_contain_text("Hugging Face")
+        expect(modal).to_contain_text("SHA-256")
+        modal.get_by_text("返回", exact=True).click()
+        page.keyboard.press("Escape")
+        output.select_option("text")
+        page.locator("#field-language").select_option("yue")
+        model.select_option("")
+        expect(page.locator("#field-language")).to_have_value("yue")
+        expect(output).to_be_visible()
+        page.locator("#field-language").select_option("auto")
+        assert not calls, calls
+    finally:
+        page.unroute(pattern, handle)
+        page.unroute("**/api/capabilities*", mock_engines)
+        ui.goto("/", ".home")
+
+
 def check_model_manager(ui: UI):
     page = ui.page
     installs = []
@@ -1872,6 +1968,9 @@ def check_download_manager(ui: UI):
         expect(modal).to_contain_text("4.0 KB/s")
         expect(modal).to_contain_text("54%")
         ui.shot("download-progress.png", full_page=False)
+        job.update(parallel=True)
+        expect(modal).to_contain_text("分段下载中")
+        job.update(parallel=False)
         job.update(retry_in=3, retry=1, retry_limit=3)
         expect(modal).to_contain_text("3 秒后自动重试")
         modal.get_by_role("button", name="取消安装").click()
@@ -2010,6 +2109,9 @@ def check_transcription_resume(ui: UI):
         language = page.locator("#field-language")
         expect(language).to_have_value("auto")
         expect(language.locator("option")).to_have_count(11)
+        mode = page.locator("#field-segmentation")
+        expect(mode).to_have_value("whole")
+        mode.select_option("pauses")
         language.select_option("zh")
         page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
         page.locator("[data-run]").click()
@@ -2024,6 +2126,9 @@ def check_transcription_resume(ui: UI):
         expect(page.locator("[data-status]")).to_contain_text("已完成")
         assert state["submitted"] == 1
         assert b'name="language"\r\n\r\nzh\r\n' in state["payload"]
+        assert b'name="segmentation"\r\n\r\npauses\r\n' in state["payload"]
+        expect(mode).to_have_value("pauses")
+        mode.select_option("whole")
         expect(language).to_have_value("zh")
         language.select_option("auto")
         assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
@@ -2040,6 +2145,7 @@ def check_transcription_cancel_and_replace(ui: UI):
     submitted = []
     start_path = "**/api/transcribe"
     status_path = start_path + "/replace-*"
+    cancelled = set()
 
     def start(route):
         submitted.append(route.request.post_data_buffer)
@@ -2047,6 +2153,11 @@ def check_transcription_cancel_and_replace(ui: UI):
 
     def status(route):
         number = int(route.request.url.rsplit("-", 1)[-1])
+        if route.request.method == "DELETE":
+            cancelled.add(number)
+        if number in cancelled:
+            route.fulfill(json={"ok": True, "data": {"status": "cancelled"}})
+            return
         route.fulfill(json={"ok": True, "data": {
             "status": "processing", "stage": "transcribing", "progress": number / 10,
         }})
@@ -2067,7 +2178,8 @@ def check_transcription_cancel_and_replace(ui: UI):
             expect(page.locator("[data-status]")).to_contain_text(f"{number * 10}%")
             assert len(submitted) == number and name.encode() in submitted[-1]
             page.locator("[data-cancel]").click()
-            expect(page.locator("[data-status]")).to_contain_text("已取消等待")
+            expect(page.locator("[data-status]")).to_contain_text("转写已取消")
+            assert number in cancelled
             assert page.evaluate("sessionStorage.getItem('toolbox.task.transcribe')") is None
     finally:
         page.unroute("**/api/capabilities*")
@@ -2075,6 +2187,66 @@ def check_transcription_cancel_and_replace(ui: UI):
         page.unroute(start_path)
         page.unroute(status_path)
         page.unroute("**/api/models")
+
+
+def check_simultaneous(ui):
+    """Two transcriptions, one conversion, refresh, two cancellations and task recovery."""
+    page = ui.page
+    started = []
+    cancelled = set()
+    def respond(route, data):
+        route.fulfill(json={"ok": True, "data": data})
+    def submit(route):
+        task = "speech" + str(len(started)) if route.request.url.endswith("transcribe") else "video"
+        started.append(task)
+        respond(route, {"task_id": task})
+    def status(name):
+        return {"status": "cancelled" if name in cancelled else "processing",
+                "stage": "queued" if name == "speech1" else "transcribing" if name == "speech0" else "converting",
+                "progress": 0.25, "elapsed_seconds": 2}
+    def poll(route):
+        name = route.request.url.split("/")[-1]
+        if route.request.method == "DELETE":
+            cancelled.add(name)
+        respond(route, status(name))
+    def summary(route):
+        respond(route, {"items": [dict(status(name), task_id=name, tool="convert" if name == "video" else "transcribe",
+                                       filename=name + ".wav", params={}) for name in started]})
+    def models(route):
+        respond(route, {"package_available": True, "models": [{"name": "base", "cached": True}]})
+    routes = {"**/api/tasks": summary, "**/api/transcribe": submit, "**/api/transcribe/speech*": poll,
+              "**/api/ffmpeg/convert/jobs": submit, "**/api/ffmpeg/convert/jobs/video": poll,
+              "**/api/models": models, "**/api/capabilities*": mock_engines}
+    for pattern, handler in routes.items():
+        page.route(pattern, handler)
+    try:
+        ui.goto("/?multi#/tool/transcribe", "#field-model")
+        for index in range(2):
+            page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.wav")))
+            page.locator("[data-run]").click()
+            expect(page.locator("[data-status]")).to_contain_text("排队" if index else "25%")
+            if not index:
+                page.get_by_text("留在后台，提交新任务").click()
+        page.evaluate("location.hash = '#/tool/convert'")
+        page.wait_for_selector('[data-tool="convert"] #primary-file-input', state="attached")
+        page.locator("#primary-file-input").set_input_files(str(H.fixture("sample.mp4")))
+        page.locator("[data-run]").click()
+        expect(page.locator("[data-status]")).to_contain_text("25%")
+        page.reload()
+        page.locator("#tasksBtn").click()
+        expect(page.locator(".task-item")).to_have_count(3)
+        page.locator('[data-task="speech1"]').get_by_text("取消任务").click()
+        expect(page.locator('[data-task="speech1"] .task-state')).to_have_text("已取消")
+        page.locator('[data-task="speech0"]').get_by_text("查看进度").click()
+        expect(page.locator("[data-status]")).to_contain_text("25%")
+        page.locator("[data-cancel]").click()
+        expect(page.locator("[data-status]")).to_contain_text("转写已取消")
+        assert started == ["speech0", "speech1", "video"] and cancelled == {"speech0", "speech1"}
+    finally:
+        for pattern in routes:
+            page.unroute(pattern)
+        page.evaluate("sessionStorage.removeItem('toolbox.conversion-task')")
+        page.evaluate("sessionStorage.removeItem('toolbox.task.transcribe')")
 
 
 def check_global_progress_reset(ui: UI):
@@ -2356,6 +2528,7 @@ def main(argv=None) -> int:
             reporter.check("首页渲染（24 工具卡/分类/引擎概览/令牌）", guarded(ui, "home", lambda: check_home(ui)))
             reporter.check("分类、搜索、收藏及跨端口恢复", guarded(ui, "catalog", lambda: check_catalog(ui)))
             reporter.check("组件来源、依赖、确认与离线失败", guarded(ui, "components", lambda: check_component_manager(ui)))
+            reporter.check("Qwen 纯文本、字幕依赖和安装确认", guarded(ui, "qwen", lambda: check_qwen_options(ui)))
             reporter.check("模型管理仅在确认后提交安装并同步转写页", guarded(ui, "models", lambda: check_model_manager(ui)))
             reporter.check("慢速提示、取消重试、模型筛选与失败恢复", guarded(ui, "downloads", lambda: check_download_manager(ui)))
             reporter.check("首页 console 无 error", lambda: ui.check_no_console("首页", index))
@@ -2401,6 +2574,8 @@ def main(argv=None) -> int:
             reporter.section("命令面板与历史抽屉")
             index = ui.step("palette")
             reporter.check("命令面板 Ctrl+K 搜索并跳转", guarded(ui, "palette", lambda: check_palette(ui)))
+            reporter.check("缩短视口后命令面板中文输入、选项可见及导航",
+                           guarded(ui, "palette-reduced", lambda: check_reduced_height(ui)))
             reporter.check("命令面板 console 无 error", lambda: ui.check_no_console("命令面板", index))
             index = ui.step("overlay-a11y")
             reporter.check(
@@ -2543,9 +2718,56 @@ def main(argv=None) -> int:
             index = ui.step("conversion-resume")
             reporter.check("后台转码切换恢复、刷新恢复与取消", lambda: check_conversion_resume(ui))
             reporter.check("语音识别切换和刷新恢复同一任务", lambda: check_transcription_resume(ui))
-            reporter.check("语音识别取消等待后更换文件", lambda: check_transcription_cancel_and_replace(ui))
+            reporter.check("语音识别取消任务后更换文件", lambda: check_transcription_cancel_and_replace(ui))
             reporter.check("PDF 页面缩略图、键盘重排、旋转删页与另存", lambda: check_pdf_pages(ui))
             reporter.check("后台转码 console 无 error", lambda: ui.check_no_console("后台转码", index))
+            reporter.check("同工具并发任务、排队、刷新与独立取消", lambda: check_simultaneous(ui))
+            import workbench_check
+            index = ui.step("workbench-260")
+            import next_check
+            import rc5_media_check
+            import rc5_workbench_check
+            extra = [next_check.checksum_batch, next_check.batch_failure, next_check.video_options,
+                     next_check.webvtt, next_check.lost_acknowledgement, next_check.unsaved_warning]
+            if ui.isolated:
+                import qa281_limits
+                import qa281_results
+                import qa281_speech
+                import qa281_workspace
+                import qa290_preflight
+                import qa291_batch
+                extra += [rc5_workbench_check.draft_consent, rc5_workbench_check.encoding_editors,
+                          rc5_workbench_check.replace_completed, rc5_media_check.batch_warnings,
+                          qa281_workspace.generic_mkv, qa281_workspace.markdown_refresh,
+                          qa281_workspace.visible_primary, qa281_limits.upload_limits,
+                          qa281_results.deleted_results, qa281_results.checksum_resume,
+                          qa281_results.numbered_downloads, qa281_speech.check_speech_models,
+                          qa281_speech.check_subtitle_search, qa281_speech.check_srt_download,
+                          qa290_preflight.inspect_tracks, qa290_preflight.stale_plan,
+                          qa290_preflight.preflight_release, qa290_preflight.preflight_invalid_response,
+                          *qa291_batch.SCENARIOS]
+            if os.getenv("TOOLBOX_TEST_SPEECH_WAV"):
+                extra.append(next_check.speech_batch)
+            for scenario in (*extra, workbench_check.editor, workbench_check.large_editor, workbench_check.batch,
+                             workbench_check.batch_controls, workbench_check.batch_tracks):
+                def exercise(scenario=scenario):
+                    # Each independent scenario owns a tab. Reload tests still use
+                    # the same tab, including the original session queue.
+                    tab = context.new_page()
+                    case = UI(tab, base, reporter, isolated=ui.isolated)
+                    case.step(scenario.__name__)
+                    try:
+                        case.goto("/?qa=" + scenario.__name__ + "#/", ".home")
+                        scenario(tab)
+                    except Exception:
+                        case.shot_on_failure(scenario.__name__)
+                        raise
+                    finally:
+                        tab.close()
+                        ui.console_errors.extend(case.console_errors)
+                        ui.network_logs.extend(case.network_logs)
+                reporter.check("工作台 " + scenario.__name__, exercise)
+            reporter.check("2.6 工作台 console 无 error", lambda: ui.check_no_console("2.6", index))
             index = ui.step("r2-number")
             reporter.check(
                 "数字越界客户端拦截（无请求/中文提示/可恢复）",

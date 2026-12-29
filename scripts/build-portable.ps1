@@ -507,6 +507,8 @@ function Invoke-SmokeTest([string]$StageDir) {
     $toolbox = Join-Path $StageDir "Toolbox.exe"
     $process = Start-Process -FilePath $toolbox -ArgumentList @("--verify-backend", "--data-dir", ('"' + $dataDir + '"')) `
         -WorkingDirectory $StageDir -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout
+    # Windows PowerShell 5.1 needs the handle cached before the process exits.
+    $null = $process.Handle
     $smokePassed = $false
     try {
         if (-not $process.WaitForExit(55000) -or $process.ExitCode -ne 0) {
@@ -561,7 +563,6 @@ function Clear-StageJunk([string]$StageDir) {
 
 function New-Zip([string]$StageDir, [string]$DistRoot, [string]$Version) {
     $zip = Join-Path $DistRoot "Toolbox-$Version-portable-x64.zip"
-    if (Test-Path $zip) { Remove-Item $zip -Force }
     Write-Step "压缩便携包（体积较大，约 1-3 分钟）…"
     Add-Type -AssemblyName System.IO.Compression | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
@@ -603,20 +604,22 @@ $DistRoot = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $
 $DistRoot = [IO.Path]::GetFullPath($DistRoot)
 $Stage = Join-Path $DistRoot "Toolbox-Portable-$Version-x64"
 
-$drive = Get-PSDrive C
-if ($drive.Free -lt 3GB) { Fail "C 盘剩余空间不足 3 GB，无法构建。" }
+$spaceArgs = @((Join-Path $PSScriptRoot "build_space.py"), "--out", $DistRoot)
+if ($RuntimePython -and $SkipDeps) { $spaceArgs += @("--runtime", $RuntimePython) }
+if ($OfflineWebViewInstaller) { $spaceArgs += @("--offline", $OfflineWebViewInstaller) }
+if ($IncludeWhisper) { $spaceArgs += @("--models", $WhisperModels) }
+if (-not $SkipEngines) { $spaceArgs += "--engines" }
+if ($SkipZip) { $spaceArgs += "--no-zip" }
+$checker = if (Get-Command py -ErrorAction SilentlyContinue) { "py" } else { "python" }
+& $checker -B @spaceArgs
+if ($LASTEXITCODE -ne 0) { Fail "磁盘空间预检未通过，已保留原文件。" }
 
 Write-Step "构建 多媒体工具箱 $Version → $Stage"
-if (Test-Path -LiteralPath $Stage) {
-    $existing = Get-Item -LiteralPath $Stage
-    $parent = (Resolve-Path -LiteralPath $DistRoot).Path
-    if ((Split-Path -Parent $existing.FullName) -ne $parent -or
-        ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Fail "拒绝清理重解析点或构建目录以外的路径：$Stage"
-    }
-    Remove-Item -LiteralPath $existing.FullName -Recurse -Force
+if ((Test-Path -LiteralPath $Stage) -or
+    (-not $SkipZip -and (Test-Path -LiteralPath (Join-Path $DistRoot "Toolbox-$Version-portable-x64.zip")))) {
+    Fail "本版本的构建目录或 ZIP 已存在，请用 -OutDir 指定新目录。"
 }
-New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+New-Item -ItemType Directory -Path $Stage | Out-Null
 
 Copy-AppSources -StageDir $Stage
 

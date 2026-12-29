@@ -4,6 +4,9 @@ import io
 import os
 import tempfile
 import time
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+from zipfile import ZipFile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -61,11 +64,62 @@ class Components(unittest.TestCase):
         bad = self.create(self.root / "first/pandoc.exe")
         good = self.create(self.root / "second/pandoc.exe")
         config.BIN_DIRS.extend([bad.parent, good.parent])
-        with patch.object(capabilities, "_run_version", side_effect=["", "3.14"]):
+        with patch.object(capabilities, "validated_version", side_effect=["", "3.14"]):
             item = capabilities._probe_program("Pandoc", "--version", "")
         self.assertEqual(item["path"], str(good))
         self.assertEqual(capabilities._which("pandoc"), str(good))
         self.assertFalse((self.root / "engine-paths.json").exists())
+
+    def test_pandoc_auto_fallback_after_illegal_instruction(self):
+        first = self.create(self.root / "first/pandoc.exe")
+        second = self.create(self.root / "second/pandoc.exe")
+        config.BIN_DIRS.extend([first.parent, second.parent])
+        probes = []
+
+        def answer(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return CompletedProcess(cmd, 0, "pandoc 3.14", "")
+            probes.append(Path(cmd[-1]))
+            self.assertEqual(probes[-1].parent, Path(kwargs["cwd"]))
+            self.assertEqual(probes[-1].read_bytes(), b"# Toolbox\n")
+            if cmd[0] == str(first):
+                return CompletedProcess(cmd, 0xC000001D, "", "")
+            return CompletedProcess(cmd, 0, '<h1 id="toolbox">Toolbox</h1>', "")
+
+        with patch.object(capabilities, "run", side_effect=answer):
+            item = capabilities._probe_program("Pandoc", "--version", "")
+        self.assertEqual(len(probes), 2)
+        self.assertTrue(all(not f.parent.exists() for f in probes))
+        self.assertEqual(item["version"], "3.14")
+        self.assertEqual(capabilities._which("pandoc"), str(second))
+
+    def test_pandoc_wrong_body_does_not_replace_preference_or_install(self):
+        path = self.create(self.root / "bin/pandoc.exe")
+        with patch.object(capabilities, "_run_version", return_value="3.14"), patch.object(
+            capabilities, "run", return_value=CompletedProcess([], 0, "pandoc 3.14", "")
+        ):
+            with self.assertRaisesRegex(ToolError, "文档转换"):
+                components.select("pandoc", str(path))
+            self.assertFalse((self.root / "engine-paths.json").exists())
+            archive = self.root / "candidate.zip"
+            with ZipFile(archive, "w") as z:
+                z.writestr("bin/pandoc.exe", b"test")
+            with self.assertRaisesRegex(ToolError, "未切换版本"):
+                components.extract(SimpleNamespace(name="pandoc", part=archive), self.root/"stage", lambda: None)
+            self.assertFalse(components.package_path("pandoc").exists())
+
+    def test_pandoc_conversion_timeout_never_falls_back_from_manual_selection(self):
+        bad = self.create(self.root / "bin/pandoc.exe")
+        good = self.create(self.root / "other/pandoc.exe")
+        config.BIN_DIRS.append(good.parent)
+        with patch.object(components, "preferences", return_value={"pandoc": str(bad)}), patch.object(
+            capabilities, "_run_version", return_value="3.14"
+        ), patch.object(capabilities, "run", side_effect=ToolError("超时")) as run:
+            item = capabilities._probe_program("Pandoc", "--version", "")
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(item["available"])
+        self.assertIn("文档转换", item["hint"])
+        self.assertEqual(item["path"], str(bad))
 
     def test_only_owned_model_copy_is_removed(self):
         target = self.create(self.cache / "base.pt")

@@ -94,7 +94,7 @@ def _upload_request(pipe, key, method, headers, upload, length, limit):
                 return
             if offset + length > limit:
                 storage.remove_quietly(path)
-                _reply(pipe, "413 Request Entity Too Large", "所选文件超过工具箱允许的大小。", "file_too_large")
+                _reply(pipe, "413 Request Entity Too Large", config.UPLOAD_LIMIT_MESSAGE, "file_too_large")
                 return
             try:
                 if offset == 0:
@@ -133,10 +133,12 @@ def _dispatch(app, pipe, token):
     method = request["method"]
     chunk_route = UPLOAD_ROUTE.fullmatch(relative.path)
     limit = app.config["MAX_CONTENT_LENGTH"]
+    if chunk_route or headers.get("content-type", "").partition(";")[0].strip().lower() == "multipart/form-data":
+        limit += config.MULTIPART_OVERHEAD
     with SpooledTemporaryFile(max_size=UPLOAD_CHUNK_LIMIT, dir=config.UPLOAD_DIR) as upload:
         length = _copy_upload(pipe, upload, UPLOAD_CHUNK_LIMIT if chunk_route else limit)
         if length is None:
-            _reply(pipe, "413 Request Entity Too Large", "所选文件超过工具箱允许的大小。", "file_too_large")
+            _reply(pipe, "413 Request Entity Too Large", config.UPLOAD_LIMIT_MESSAGE, "file_too_large")
             return
         upload.seek(0)
         if chunk_route:

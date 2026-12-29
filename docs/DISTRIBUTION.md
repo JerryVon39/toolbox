@@ -12,12 +12,13 @@
 ### 1.1 安装包（推荐给普通用户）
 
 1. 下载 `Toolbox-Setup-<版本>-x64.exe`，双击安装（**无需管理员权限**，装到当前用户目录）。
-2. 安装器检查 Microsoft Edge WebView2 Runtime。缺少时调用随包提供的离线安装程序或联网引导程序。
+2. 安装器检查 Microsoft Edge WebView2 Runtime。缺少时调用随包提供的离线安装程序或联网引导程序。如果当前网络需要代理，请确认安装账户的 Windows 系统代理可以访问微软的下载服务。若联网安装长时间未完成，等当前安装程序退出后，按下文离线流程先安装 Microsoft Evergreen Standalone Installer（x64），再运行 Toolbox 安装包。不要同时启动多个安装程序。
 3. 从开始菜单、桌面快捷方式或 `Toolbox.exe` 打开独立工作台。关闭窗口后任务可以在托盘继续，从托盘菜单选择「退出 Toolbox」会关闭工作台。
 
 - 安装位置：`%LOCALAPPDATA%\Programs\Toolbox`
 - 用户数据（输出文件、历史、日志、模型、工作台偏好）：`%LOCALAPPDATA%\Toolbox`
 - 卸载默认**保留数据**。可按类别勾选清理范围，删除输出需要额外确认。便携版从「模型管理 → 清理本机数据」进入。
+- **升级前请先保存草稿，等待任务完成并从托盘退出。** 正在运行的 2.9.1 会在任务未完成时拒绝维护。用户拒绝丢弃修改时，本版卸载器会中止。静默卸载遇到未保存的修改时会返回失败，处理后可重试。从旧版升级时，退出行为取决于旧宿主。
 
 ### 1.2 便携版（免安装）
 
@@ -201,6 +202,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 | 静默卸载 | `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES` → exit 0，安装目录被完全删除（修复了旧版 `InitializeUninstall` 在静默模式仍弹确认框导致挂起的问题） |
 | 自动化回归 | `tests/run_all.ps1` → fixtures 11 / 静态检查 0 / unit 75（1 skip） / API 68 / UI 95，exit 0 |
 
+## 以实际磁盘为准的构建预检
+
+使用 `py -B scripts/build_space.py` 盘点 dist，或使用 `--inventory 路径1 路径2 --json` 查看机器可读结果。相同物理根目录只统计一次，跳过子目录中的联接。统计为逻辑文件字节数，未计入 NTFS 分配开销。旧版中间目录缺少逐件归属记录，当前仅预览，不自动清理。
+
+打包前按构建输出、临时目录及共享缓存所在卷合并空间预算。预算包含运行环境、模型、外部组件及压缩和暂存副本，属于估算值。空间不足时在复制之前结束。已有同版本目录或便携 ZIP 时改用新的 `-OutDir`。公开包请为 `--out` 传入尚未创建的目录。
+
 ## GitHub 公开发行候选包
 
 在 Windows x64 上准备 Python 3.10+、PowerShell 7 和 Inno Setup 6。安装构建依赖后，在仓库根目录运行以下命令。脚本不提交、不上传也不创建标签。
@@ -218,16 +225,27 @@ py scripts/build_public.py --edition Both
 
 用 `py scripts/build_public.py --edition Both` 构建全套 Windows x64 包。脚本先构建 Whisper，再从两个 Python 3.12 运行时的 site-packages 中提取语音依赖，生成独立 ZIP。Core 仅带该 ZIP 的 SHA-256 和体积信息。单独使用 `--edition Core` 不会生成配套 ZIP 或安装入口，仍可使用独立 Whisper 便携版。
 
-发布时将同一次构建的全部附件和校验清单放在与源码版本一致的标签下，例如 `v2.5.0`。不要重压缩或混用其他批次的运行库，否则 Core 将拒绝安装。开发版测试直接导入 ZIP。运行库安装在用户数据目录的 `components` 下，模型位置可在应用内另行指定。
+发布时将同一次构建的全部附件和校验清单放在与源码版本一致的标签下，例如 `v2.9.1`。不要重压缩或混用其他批次的运行库，否则 Core 将拒绝安装。开发版测试直接导入 ZIP。运行库安装在用户数据目录的 `components` 下，模型位置可在应用内另行指定。
 
 ## 可选语音加速
 
 在 Windows x64 构建机使用 uv、CPython 3.12 和已审核的运行时。以下操作仅构建本地候选包。选择构建加速附件时才会获取依赖与模型。
 
 ```powershell
-py scripts/build_fast.py --out dist/fast-2.5.0
-py scripts/build_public.py --edition Both --fast-dir dist/fast-2.5.0 --out dist/public-2.5.0
+py scripts/build_fast.py --out dist/fast-2.9.1
+py scripts/build_public.py --edition Both --fast-dir dist/fast-2.9.1 --out dist/release-2.9.1
+py scripts/verify_release.py dist/release-2.9.1
 ```
+
+上例使用新建输出目录。[2.9.1 发布页](https://github.com/JerryVon39/toolbox/releases/tag/v2.9.1)提供 7 份附件。重建同一版本时文件名相同，勿混用不同批次的附件。`verify_release.py` 需传入包含 Core、Whisper 和 assets 的完整构建目录。仅复核附件时在 assets 内比对 SHA256SUMS.txt。Qwen 的可选运行库和权重直接从锁定的上游取得，七份发行文件中不含这几项。[组件清单和离线操作](QWEN_DESKTOP.md)
+
+本地 2.7.0 在更新 Pandoc 验证后已重新构建，第二批的核验命令为 `py scripts/verify_release.py dist/release-2.7.0-r2`。只使用同一批次 `assets` 目录中的全部文件。
+
+当前离线包位于 `dist/local-offline-2.9.1-prepush/Toolbox-Setup-2.9.1-Core-WebView2-offline-x64.exe`，内含微软签名的 WebView2 独立运行时，校验清单位于同目录。外部引擎和语音组件仍需单独安装。此包未列入公开候选附件。在断网且缺少 WebView2 的干净系统上仍待复测。
+
+RC4 从桌面宿主启动内置解释器时使用 `-I -B`。即使由 uv 虚拟环境启动，也会使用包内 Python 和依赖，继续读取 Toolbox 的数据目录设置。无需更改系统的 `PYTHONHOME` 或 `PYTHONPATH`。验证步骤见[桌面启动回归](../tests/REPORT.md#22-toolbox-280-rc4)。
+
+检测 Pandoc 时会在临时目录中执行一次 Markdown 转 HTML。若版本查询正常但转换失败，自动模式会尝试其他已发现版本，手动选择和组件安装会拒绝切换。可在组件管理中指定另一份已验证的兼容版本。在关闭 XSAVE、AVX 和 AVX2 的 Windows 10 虚拟机中，3.10 和 3.14 均未通过转换检查。仅凭该结果无法确定物理处理器的最低要求。
 
 加速构建固定依赖版本与上游模型提交，校验四个模型文件并额外收集许可。可通过 `--runtime`、`--weights`、`--notices` 指定可信的本地输入。公开构建核对两个附件摘要，只把 `fast-assets.json` 写入 Core 和 Whisper 主程序。省略 `--fast-dir` 时不提供加速安装入口。源码调试使用 Windows CPython 3.12，设置 `TOOLBOX_FAST_BUNDLE` 为生成的加速附件目录，再启动 app.py。
 

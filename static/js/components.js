@@ -24,7 +24,7 @@ export function effect(item) {
   return impact[item.name] || "图片和 PDF 文字识别，需 Tesseract";
 }
 
-export function renderComponents(data, focus, { button, change, confirmAction, showError }) {
+export function renderComponents(data, focus, { button, change, confirmAction, showError, repairActions }) {
   const { paths, choices, packages, languages } = data;
   function selector(name) {
     const title = name === "tessdata" ? "OCR 语言目录" : name === "cuda" ? "NVIDIA CUDA 库目录" : name;
@@ -67,7 +67,9 @@ export function renderComponents(data, focus, { button, change, confirmAction, s
     const pick = h("input", { type: "file", hidden: true,
       onChange: () => { if (pick.files[0]) confirmAction(item, data, "file", pick.files[0]); } });
     const installed = item.installed;
-    if (!installed) {
+    if (item.needs_repair) {
+      repairActions(item, data, actions);
+    } else if (!installed) {
       const label = item.partial_bytes ? "继续下载" : item.older.length ? "更新" : "安装";
       actions.append(pick, button(label, () => confirmAction(item, data, "download")),
         button("导入", () => { pick.value = ""; pick.click(); }, "btn-ghost"));
@@ -75,18 +77,21 @@ export function renderComponents(data, focus, { button, change, confirmAction, s
       actions.append(button("卸载", () => confirmAction(item, data, "remove"), "btn-ghost"));
     }
     if (item.partial_bytes) actions.append(button("清除临时文件", () => confirmAction(item, data, "discard"), "btn-ghost"));
-    const status = installed ? installed.source === "file" ? "已导入" : "已安装" : "";
+    const status = item.needs_repair ? "需要修复" : installed ? installed.source === "file" ? "已导入" : "已安装" : "";
     const external = paths[item.name]?.[0]?.source || (languages[item.name.slice(4)] && "已有语言包");
     return h("section", { class: "model-row component-row", "data-component": item.name },
       h("div", {}, h("strong", {}, item.label + " " + item.version),
         (status || external) && h("span", { class: "model-badge" }, status || external),
         h("p", {}, item.provider + " · " + (installed ? "占用 " : "下载 ") + fmtBytes(installed?.bytes ?? item.size)),
         h("p", {}, effect(item)),
+        item.needs_repair && h("p", { class: "model-directory" }, item.repair_message,
+          !item.repair_message.includes(item.directory) && " " + item.directory),
         item.partial_bytes ? h("p", { class: "model-partial" }, "可续传 · 已下载 " + fmtBytes(item.partial_bytes)) : null,
         installed && h("p", {}, item.directory)),
       actions,
       ...item.older.map(entry => button("卸载旧版 " + entry.version + " · " + fmtBytes(entry.bytes),
-        () => confirmAction({ ...item, installed: entry, directory: entry.path, version: entry.version }, data, "remove"))));
+        () => confirmAction({ ...item, installed: entry, directory: entry.path, version: entry.version,
+          repairable: false }, data, "remove"))));
   }
 
   const preferred = focus === "ffprobe" ? "ffmpeg" : focus;

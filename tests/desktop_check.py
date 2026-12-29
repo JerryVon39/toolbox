@@ -82,6 +82,29 @@ def stop(stage: Path, data: Path, process) -> None:
     process.wait(timeout=10)
 
 
+def check_python_isolation(stage: Path, data: Path) -> None:
+    """Exercise the real desktop entry point even on CI without uv."""
+    foreign = data / "foreign python"
+    foreign.mkdir()
+    (foreign / "flask.py").write_text("raise ImportError('external Flask loaded')\n", encoding="ascii")
+    for key in ("PYTHONHOME", "PYTHONPATH", "TOOLBOX_PORT"):
+        env = os.environ.copy()
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env[key] = "invalid" if key == "TOOLBOX_PORT" else str(foreign)
+        local = data / key
+        probe = subprocess.run(
+            [str(stage / "Toolbox.exe"), "--data-dir", str(local), "--verify-backend"],
+            cwd=stage, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+            capture_output=True, timeout=60,
+        )
+        assert probe.returncode == 0, (key, probe.returncode, probe.stderr[-500:])
+        result = json.loads(probe.stdout)
+        assert result["ok"] and result["data"]["app"]["version"], result
+        assert (local / "logs").is_dir(), f"{key}: explicit data directory ignored"
+        print("PASS packaged backend ignores inherited", key)
+
+
 def check_normal_launch(stage: Path, data: Path) -> None:
     process = launch(stage, data)
     try:
@@ -131,7 +154,7 @@ def check_large_upload(page, data: Path, size_mib: int) -> None:
             digest.update(block)
     page.locator("#primary-file-input").set_input_files(str(path))
     run_tool(page)
-    wait_result(page)
+    expect(page.locator("[data-status]")).to_contain_text("已完成", timeout=120_000)
     expect(page.locator(".result-card")).to_contain_text(digest.hexdigest())
     print(f"PASS {size_mib} MiB upload and checksum")
 
@@ -213,8 +236,17 @@ def check_transcription(page, data: Path, sample: Path) -> None:
     expect(page.locator("[data-status]")).to_contain_text("已完成", timeout=120_000)
     subtitles = list((data / "output" / "transcriptions").glob("*.srt"))
     assert len(subtitles) == 1 and "-->" in subtitles[0].read_text(encoding="utf-8")
-    page.get_by_role("button", name="用于字幕烧录").first.click(no_wait_after=True)
+    original = subtitles[0].read_bytes()
+    page.locator(".result-card").get_by_text("校订字幕", exact=True).first.click()
+    editor = page.locator(".subtitle-editor[open]")
+    editor.get_by_label("字幕正文").fill("Toolbox revised transcript")
+    editor.get_by_text("另存 SRT").click()
+    editor.get_by_role("button", name="用于字幕烧录").click(no_wait_after=True)
     page.wait_for_selector('[data-tool="burn-subtitles"]')
+    expect(page.locator('[data-file-slot="srt"]')).to_contain_text("_edited_")
+    assert subtitles[0].read_bytes() == original
+    revised = list((data / "output" / "media").glob("*_edited_*.srt"))
+    assert len(revised) == 1 and "Toolbox revised transcript" in revised[0].read_text("utf8")
     upload_fixture(page, "sample.mp4")
     run_tool(page)
     wait_result(page)
@@ -302,6 +334,22 @@ def check_webview(stage: Path, data: Path, size_mib: int, startup_only: bool = F
             check_conversion_job(page)
             if speech_sample:
                 check_transcription(page, data, speech_sample)
+            import workbench_check
+            import next_check
+            if speech_sample:
+                next_check.speech_batch(page, speech_sample)
+                print("PASS batch transcription and archive")
+            next_check.checksum_batch(page)
+            next_check.video_options(page)
+            next_check.webvtt(page)
+            print("PASS checksums, clip, track selection, compression and WebVTT")
+            workbench_check.editor(page)
+            print("PASS WebView2 SRT editing, history and burn")
+            workbench_check.batch(page)
+            print("PASS WebView2 queue, task list and retry")
+            from qa281_results import numbered_downloads
+            numbered_downloads(page)
+            print("PASS numbered downloads with duplicate input names")
     finally:
         stop(stage, data, process)
 
@@ -317,13 +365,14 @@ def main() -> None:
     stage = args.stage.resolve()
     if os.name != "nt" or not (stage / "Toolbox.exe").is_file():
         parser.error("requires Windows and a staged Toolbox.exe")
-    if not 1 <= args.upload_mib < 500:
-        parser.error("test upload must range from 1 through 499 MiB")
+    if not 1 <= args.upload_mib <= 500:
+        parser.error("test upload must range from 1 through 500 MiB")
     if args.speech_sample and (args.startup_only or not args.speech_sample.is_file()):
         parser.error("--speech-sample requires a recording and a full desktop check")
     with tempfile.TemporaryDirectory(prefix="toolbox-native-qa-", ignore_cleanup_errors=True) as workspace:
         data = Path(workspace)
         try:
+            check_python_isolation(stage, data)
             check_normal_launch(stage, data / "regular")
             check_webview(stage, data / "diagnostics", args.upload_mib, args.startup_only, args.speech_sample)
         except Exception:

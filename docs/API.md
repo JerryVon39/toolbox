@@ -34,7 +34,7 @@ toolbox/
 
 - **顶层绝不 import whisper / torch / pdfplumber / pandas 等重依赖**：全部在函数内部惰性导入，缺失时返回能力不可用而不是启动崩溃。
 - 启动时**不加载 Whisper 模型**；首次转写任务内加载（任务 stage 呈现给前端）。
-- `create_app()` 内 `app.config["MAX_CONTENT_LENGTH"] = config.MAX_CONTENT_LENGTH`（500 MB），并注册 400/404/405/413/415/422/500 JSON 错误处理；写请求跨站 Origin/Referer 校验失败 403。
+- 单次提交文件的有效载荷合计上限 500 MiB（524,288,000 字节），包含同名字段和本地字幕。multipart 表单头、分隔符与参数额外预留 1 MiB，编码后的请求体最大 501 MiB。非 multipart 请求体上限仍为 500 MiB。单个工具可以声明更小的上限。写请求跨站 Origin/Referer 校验失败返回 403。
 - 数据目录在启动时创建：`uploads/`、`output/{transcriptions,conversions,documents,media}/`、`logs/`；源码模式默认仓库根，打包模式默认 `%LOCALAPPDATA%\Toolbox`（`TOOLBOX_DATA_DIR` 可覆盖）。
 - 线程安全：转写任务与历史写入用 `threading.Lock`；历史读取损坏时备份为 `.history.corrupt-*.json` 再重建，绝不静默覆盖。
 
@@ -104,15 +104,16 @@ toolbox/
 | 404 | `not_found` / `file_not_found` | 路由或文件不存在（可能已被清理） |
 | 409 | `model_busy` | 正在转写时切换模型 |
 | 413 | `table_too_large` | 表格展开超过 500 万个数据单元格，或导出超过上限（CSV 32 MiB、JSON 128 MiB） |
-| 413 | `file_too_large` | 超过 500 MB 上传上限，或文本/CSV/JSON 超过 `TEXT_FILE_LIMIT`（32 MB） |
+| 413 | `file_too_large` | 同一请求的文件总量超过 500 MiB、multipart 封装后超过 501 MiB，或工具自己的单文件限制被触发 |
 | 415 | `unsupported_media_type` | 不支持的请求体类型 |
 | 422 | `pdf_too_many_pages` / `too_many_images` / `too_many_frames` / `fps_too_high` | PDF 页数、图片张数、截帧总帧数或抽帧频率超过上限 |
+| 500 | `html_cleanup_failed` | 清洗 HTML 时读写失败。未发布文件，也不写入成功历史 |
 | 500 | `*_failed` | 处理失败，`error` 含可操作原因 |
 | 503 | `engine_missing` / `too_many_tasks` | 引擎缺失（提示安装） / 转写任务数已达上限（20） |
 | 503 | `history_unavailable` / `history_backup_failed` | 历史暂时无法读取或加锁，或损坏文件无法备份。停止重建并保留原文件 |
 | 504 | `ocr_timeout` / `timeout` | OCR 超过 tesseract 120s；ffmpeg 600s / pandoc 300s 超时（`timeout`，中文提示缩小输入） |
 
-- 413：`{ok:false,error:"文件超过 500 MB 上限，请压缩或截取后再试。",code:"file_too_large"}`
+- 413 示例 `{"ok":false,"error":"每次提交的文件合计不能超过 500 MiB，含表单的请求不能超过 501 MiB。","code":"file_too_large"}`
 - 413 文本类：`{ok:false,error:"文本文件超过 32 MB 上限，请拆分后再试。",code:"file_too_large"}`
 - 404（路由不存在、文件不存在）一律返回 JSON 错误信封；页面只有 `/`，不会命中 404。
 
@@ -172,7 +173,14 @@ toolbox/
 - `total` 统计四个输出分类中的成品，`uploads` 统计临时上传，`orphans` 列出已结束进程遗留的未完成输出。`history.missing` 计数历史引用中已缺失的文件。
 - `human` 用 B/KB/MB/GB（1 位小数）。
 
-`POST /api/storage/clean` body `{"targets":["documents","media","transcriptions","conversions","uploads","history","orphans"]}`；**必须显式传 targets**（缺失/空体/畸形体 → 400 `missing_targets` / `invalid_body`，绝不隐式按「全部」清理），未知 target → 400 `invalid_targets`。
+清理成品时，先请求 `GET /api/storage`，向用户展示这次返回的数量和大小。确认后将同一响应里的 `data.preview_id` 原样放进请求。下面的占位符须换成本次预览的值。
+
+```json
+{"targets":["documents","media"],"preview_id":"<本次预览标识>"}
+```
+
+- `POST /api/storage/clean` 必须显式传非空 `targets` 数组。缺失、格式错误或目标未知返回 400。任一成品分类均需一次性 `preview_id`。预览在服务进程内最多保留 16 份，有效期 15 分钟。缺失、过期、重放或服务重启后返回 409 `preview_expired`，需要重新预览和确认。
+- 只处理预览时存在且身份和变更时间均匹配的普通文件。新增文件不参与删除。已确认项若发生变化、消失、被共享或无法安全移除则跳过，计入 `data.skipped_outputs`。Windows 通过同一文件句柄核对身份并标记删除。
 
 - `history` 清空历史记录。`uploads` 清理遗留上传，并保护仍在使用的工作目录。`orphans` 清理未完成输出。提交 `orphan_ids` 可限定为预览并确认的文件。
 - 成品在发布后归入对应分类。历史滚动、历史清空和历史损坏均不会使成品成为清理候选。
@@ -227,6 +235,8 @@ toolbox/
 | POST | `/api/storage/clean` | 见 §3.5 |
 | DELETE | `/api/files/<category>/<name>` | 删除单个输出文件（见 §3） |
 
+**正文保存**　`params.qrcode` 和 `params.markdown` 不参与普通参数迁移。用户勾选「记住正文」后才允许 PUT，例如 `{"value":{"remember_text":"1","text":"示例"}}`。请求总长不超过 192 KiB。保存成功返回 `data.revision`，再次写入或清除时在顶层带上相同的 `revision`。清除请求使用空对象作为 `value`。版本冲突返回 409 `draft_conflict`，需保留当前输入并刷新确认，避免其他窗口把已清除的正文写回。
+
 `/api/capabilities`：
 
 ```json
@@ -267,20 +277,40 @@ toolbox/
 
 运行期间一次处理一个安装、导入或迁移任务。通过 GET 轮询 `job.status`、`done` 和 `total`，未知总大小时为 null。任务状态包括 downloading、importing、verifying、extracting、migrating、cancelling、cancelled、done、error。下载地址、文件名和预期 SHA-256 由后端固定，用户请求不提供地址。
 
+- `GET /api/models?progress=1` 在安装、导入、迁移或取消进行中只返回 `data.job`，跳过组件目录扫描。任务结束或尚无任务时返回完整列表，尚无任务时 `job` 为 null。
+- 组件目录异常时返回 `needs_repair=true` 和 `repair_message`。仅缺少登记文件时标记 `repairable=true`。对 Qwen、加速版和受管外部组件，可在确认后提交 `POST /api/models/remove`，传入 `{name,confirm:true,remnants:true}`。清理前再次检查，若目录已恢复或发生冲突则返回 409。原版 Whisper 运行库需通过桌面退出清理。
+
 - 下载期间可读取当前文件的 `host`、`filename`、`file_index`（从 1 开始）和 `file_count`。多文件安装的 `done` 与 `total` 为合计字节数。请求持续一秒后提供本次传输的平均速度 `bytes_per_second`，不计续传前的字节。连续传输至少 15 秒且平均速度低于 64 KiB/s 时 `slow` 为 true。
+- 首次传输持续至少 15 秒、平均速度低于 64 KiB/s、当前文件已知剩余至少 8 MiB 且服务器声明或已证明支持 Range 时，尝试 1 MiB 分段下载，最多四路并发。`parallel` 为 true 表示当前使用分段模式。`done` 只累计按序写入的连续前缀。额外的范围探测遇到 403、忽略范围或返回异常范围时沿用原连接。后续分段遇到 403、短读或范围错误时按现有重试预算切回单连接。原始下载或普通续传请求遇到 403 仍报告失败。最终仍逐文件校验。
 - 退避期间状态仍为 `downloading`，`retry_in` 表示剩余秒数，`retry` 为即将进行的重试序号，`retry_limit` 为单文件上限。默认等待 1、3、6 秒。对可重试的 HTTP 错误会遵循更长的 `Retry-After`，超过 60 秒时停止自动重试并提示稍后手动尝试。此时或取消后保留可续传数据。
 - 模型：`tiny/base/small/medium/large-v3/turbo`，大小表沿用旧 `MODEL_SIZES_MB`。
 - `cached` 表示用户目录或应用内存在模型文件，首次加载前会核验官方 SHA-256。缺少 Whisper 运行库时，`package_available` 为 `false`，`/api/model` 返回 503。
 - 进度估算沿用旧 `_MODEL_SPEED`（tiny 1.5 … large-v3 30）。
 
+### 任务中心
+
+`GET /api/tasks` 返回 `data.items`，按任务登记时间倒序排列，响应禁止缓存。每条摘要含 `task_id`、`tool`、`filename`、`params`、`status`、`stage`、`created_at`、`elapsed_seconds`、`progress`、`processed_seconds`、`duration_seconds`、`estimated_seconds` 和 `error`。不适用的字段可为 null。摘要不带文件内容和转写正文，结果由各工具的原有轮询接口提供。
+
+任务类型包括 `transcribe`、`convert`、`video-gif` 和 `burn-subtitles`。重试复用原参数和用户选定的源文件，通过原提交接口创建新任务。已提交任务按 ID 恢复，查询失败不自动重新提交。组件安装与迁移继续使用独立接口。
+
+2.8.1 将执行状态与文件可用性分开。成功任务保持 `status=done`，有文件时另返回 `result_state`，取值为 `available`、`partial`、`deleted`。查询详情只返回仍可用的成品，全部已删时返回 404 `file_not_found`。引用历史字幕的烧录任务提供 `subtitle_available`。重试上传新字幕时去掉旧的 `srt_name` 和 `srt_category`。
+
 ### 转写任务
+
+原版 Whisper、加速版和 Qwen 都读取第一条音轨。导出前将时间戳映射到媒体播放时间，扣除容器起始时间，保留音轨延迟和中间断音。已编码的静音不再补偿，普通 WAV 沿用采样时间。字幕跨越断音处时保留完整语句并提示校订。无法核对媒体时间时保留原识别时间，结果、JSON 和历史中的 `warnings` 会说明原因。
+
+2.8.0 的 `GET /api/models` 增加 `qwen` 数组与 `qwen_ready`。四个组件名为 `qwen-runtime`、`qwen-asr`、`qwen-align` 和 `qwen-cuda`。每项提供 `installed`、`compatible`、`directory`、`bytes`、`size`、`unpacked`、`partial_bytes` 和有序的 `pieces`，安装和导入沿用上述接口。离线导入的 offset 是所有部件拼接后的累计字节数。运行库和识别模型就绪后才返回 `qwen_ready=true`。对齐和 CUDA 分别检查。原版 `POST /api/model` 不用于加载 Qwen。
 
 2.4.2 的 `GET /api/models` 增加 `fast` 和 `fast_ready`。运行库 `faster-runtime` 和模型 `faster-base` 分开走原有的安装、导入、取消与卸载接口。加速运行库的 `pieces` 按顺序列出主包和两个 PyPI wheel 的文件名、来源、长度和 SHA-256。离线导入时按顺序拼接三个原始文件的字节流，`size` 填总长度。所有文件通过独立校验后才会解包。加速模型只在实际转写时载入，不走原版预加载接口。
 
 提交 `model=faster-base` 选择加速引擎。设备为 `cpu`（默认 INT8）或 `cuda`（FP16）。CUDA 进程失败会进入 `cpu_fallback` 阶段。成功结果和导出的 JSON 含 `engine`、`device`、`precision` 和 `fallback`。未安装时只提示安装，不自动访问网络。
 
-`POST /api/transcribe`（multipart: `file`，可选 `language`、`model`、`device`）
+`POST /api/transcribe`（multipart: `file`，可选 `language`、`model`、`device`、`segmentation`、`qwen_output`、`batch_index`）
 → `data:{"task_id":"…","duration_seconds":12.3,"estimated_seconds":37,"model":"base","filename":"a.mp3"}`
+
+选择 `model=qwen-asr` 时，默认 `qwen_output=text`。指定 `subtitles` 时需额外安装对齐模型，强制使用 `pauses`。缺少对齐模型返回 409 `alignment_missing`。支持自动检测和 `zh/yue/en/fr/de/ja/ko/es/it/pt/ru`。阶段包括 `preparing` 与 `aligning`。结果和 JSON 包含 `engine`、`device`、`precision`、`fallback`、`qwen_output`、`warnings`，对齐成功时还有 `alignment_device`。对齐失败保留正文、给出提示并返回空 segments。纯文本或未通过检查时不生成 SRT。没有语音时仅输出 JSON。详见[运行说明](QWEN_DESKTOP.md)。
+
+Whisper 的 `segmentation` 可为 `whole`（默认）或 `pauses`。其他值返回 400 和 `invalid_segmentation`。分段模式以 20 ms 为一帧，寻找至少 700 ms 的低能量间隔，保留至少 3 秒上下文。相邻停顿距离过近时优先选择更长的一处。切点通常取停顿中点，若中点到下一段声音前 200 ms 之间全为零，则向后移动切点。未发现合适停顿时仍整段处理。自动语言下 `language` 可能为按出现顺序去重的多种语言，如 `zh, en`。识别结果和导出 JSON 都带 `segmentation`，时间戳以原始录音起点为基准。两种模式对解码后全零的音频都返回空结果。时间戳缺失或完全重叠时，优先将文本并入同一识别片段的相邻字幕。无法定位时使用该段的完整正文和时间范围。发生此类修复时，结果及 JSON 附带 `timing_adjusted=true` 与 `warnings`。
 
 `GET /api/transcribe/<task_id>`：
 
@@ -288,7 +318,7 @@ toolbox/
 ```json
 {"ok":true,"data":{"status":"processing","stage":"loading_model","progress":0.0,"elapsed_seconds":2.1,"estimated_seconds":37,"model":"base","duration_seconds":12.3}}
 ```
-- `stage` 为 `loading_model` 或 `transcribing`。转写仅使用已安装的模型，缺少文件时提交返回 409。模型安装使用上方的独立任务。
+- `stage` 包括 `queued`、`loading_model`、`transcribing`、`cpu_fallback` 和 `publishing`。分段处理有实际进度时 `measured=true`，按已处理的音频时间计算比例。整段推理未产生可测进度时比例为 0，前端仅显示阶段、耗时和估算。转写仅使用已安装的模型，缺少文件时提交返回 409。模型安装使用上方的独立任务。
 - 完成后同接口返回：
 
 ```json
@@ -302,11 +332,95 @@ toolbox/
 }}}
 ```
 - 出错（500）：`{ok:false,error:"转写失败：…",code:"transcribe_failed"}`
+- `DELETE /api/transcribe/<task_id>` 请求取消并返回当前状态。处理中先进入 `cancelling`，停止并清理后 GET 返回 `cancelled`。进入 `publishing` 后保留成品。重复取消不会重启任务。失败原因可在任务保留期内重复查询。全部转写成品被删除后查询返回 404。
 - 转写与媒体任务共用 20 个名额。完成的任务最多保留 1 小时，容量不足时优先回收最早结束的任务。全部名额都在使用时，新任务返回 503 `too_many_tasks`。未知或已回收的任务返回 404。
 - 输出文件写入 `output/transcriptions/`：`<id>.txt`（带时间戳）、`<id>.srt`、`<id>.json`（完整结果，含 segments）。
 - 转写未检出语音时，返回 `empty: true`，仅提供诊断 JSON。提示保留在结果界面，避免被当作字幕内容烧录。
 - 完成后写历史（tool=`transcribe`, tool_name=`语音识别`, title=原文件名）。
 - 多个转写任务可同时提交，模型加载与推理串行执行。模型正在使用时，切换请求返回 409 `model_busy`。
+
+### 媒体转换前预检
+
+2.9.0 新增单文件预检，需要 FFprobe。与正式转换共用参数校验、音轨选择、字幕兼容性、附件规则和尺寸计算。预检不会启动编码任务、写历史或发布结果。响应使用 `Cache-Control: no-store`。
+
+| 操作 | 请求 |
+| --- | --- |
+| 首次读取 | `POST /api/ffmpeg/preflight`，multipart 的 `file` 和转换参数，目标 `format` 缺省为 `mp3` |
+| 修改选项 | 同地址 POST JSON，传 `probe_id` 和当前完整参数，省略的字段恢复默认值。不会再次读取源文件的轨道 |
+| 执行转换 | `POST /api/ffmpeg/convert` 或 `POST /api/ffmpeg/convert/jobs`，传 `probe_id` 代替 `file`，并传当前转换参数。同步和后台入口仍接受原有上传方式 |
+| 放弃预检 | `DELETE /api/ffmpeg/preflight/<probe_id>`，可重复调用。文件被占用时 `data.pending=true`，ID 已不可用，后台会有限次重试删除 |
+
+例如，首次读取后切换到精确裁剪并只保留第二条音轨，重新发送以下 JSON。检查 `data.blocking` 为空后，同一组参数可以发给后台转换接口。
+
+```json
+{
+  "probe_id": "<首次预检返回的标识>",
+  "format": "mp4",
+  "audio_track": 2,
+  "trim": "exact",
+  "start": 1.25,
+  "end": 4.75,
+  "resolution": 720
+}
+```
+
+| 响应字段 | 语义 |
+| --- | --- |
+| `probe_id`、`expires_in` | 进程内一次性引用和空闲有效期（秒）。每次读取有效引用会延长有效期。不要写入历史或持久保存 |
+| `source` | 输入扩展名、容器、时长、起始时间、旋转和像素尺寸。`display_width`、`display_height` 考虑旋转方向 |
+| `output` | 目标格式、编码、显示尺寸和以播放起点为零的选段时间。`duration_seconds` 是计划选段时长。`audio_duration_seconds` 是可计算时的单一音轨重合时长。快速裁剪 `exact=false`，关键帧可能早于计划起点 |
+| `streams`、`audio` | 全部源流和其中的音轨子集。`index` 是源流下标，`number` 是同类轨道从 1 开始的序号。`offset_seconds` 相对容器播放起点。每项含 `action`、`output_codec`、`reason` 及可用的语言、标题、声道等信息 |
+| `warnings`、`blocking` | 前者提示风险，后者列出必须修正的问题。可修正的参数问题保留 200 和同一份输入，正式提交时服务端再次校验，拒绝无效参数 |
+
+`action` 为 `copy`、`transcode`、`omit` 或 `unknown`。未知数值使用 null。精确裁剪的字幕是否有内容、是否有重叠及复杂样式的实际转换效果留到执行阶段确认。自动提取按默认标志、声道数、源流顺序选择一条音轨，视频默认保留所有适用音轨。AVI 有延迟的音轨以 `leading_silence_ms` 表示需要补入的静音毫秒数。
+
+同一服务最多保留 4 份预检副本，合计 1 GiB，空闲 600 秒释放。超过容量时优先淘汰最久未使用的副本。上传中的表单和已接管的运行任务另计。令牌失效、已使用、文件已变更或进程重启后返回 410 `preflight_expired`，不能用旧标识重复提交。混合提供 `file` 与 `probe_id` 返回 400。已接管的副本由任务负责清理，迟到的释放请求不会删除运行中的文件。旧 `/api/ffmpeg/tracks` 入口仍只返回音轨信息，读完即清理。
+
+### 批量媒体预检
+
+2.9.1 复用单文件接口。浏览器以队列管理 2–20 个文件，每个请求只发送一个文件。使用两种互不通用的标识。
+
+| 目的 | 请求 | 服务端保留内容 |
+| --- | --- | --- |
+| 只生成报告 | `POST /api/ffmpeg/preflight`，multipart 中提供 `file`、`format` 和字符串 `summary_only=1` | 返回 `summary_id`，读取后释放源文件，仅在内存保留探测元数据和扩展名 |
+| 改格式重算 | 同地址 POST JSON，例如 `{"summary_id":"<返回的摘要标识>","format":"wav"}` | 使用同一摘要，不进行第二次上传或探测 |
+| 逐项确认并转换 | 每次用队首的原件发起普通单项预检，随后向 `/api/ffmpeg/convert/jobs` 提交 `probe_id`、`format`、`batch_index` | 当前源文件副本只交给一个任务。后续文件等待当前项结束 |
+| 释放 | `DELETE /api/ffmpeg/preflight/<id>` | 同时支持两类标识，可重复调用 |
+
+两类预检均返回 `review_reasons` 字符串数组，包含已有风险警告、未选音轨、字幕省略或转码可能改变样式等情况。先判断 `blocking`，有阻断时不可确认，只有提示时用户可以确认或跳过。单纯提取普通单音轨视频的声音不会因不输出画面而反复询问。
+
+摘要池独立于可转码文件副本。每进程最多 64 份、序列化元数据合计 16 MiB，空闲 600 秒后失效。失效返回 410 `preflight_expired`。混用源文件与标识或混用两种标识返回 400 `ambiguous_source`。转换接口拒绝 `summary_id` 和 `summary_only`，返回 400 `summary_not_convertible`。摘要不能代替原件。
+
+批量队列不持久化源文件、摘要标识或可转换的文件标识。刷新后未提交的文件要重选，已提交的任务沿用任务 ID。失败重试和跳过操作均保留原批次序号。
+
+客户端会核对预检响应中的标识、输出格式、轨道和风险信息。预检答复不完整或与请求不符时不能放行。提交回执丢失、202 响应损坏或桌面桥返回 `desktop_unavailable` 时，任务可能已创建，队列暂停并提示核对任务中心。已有任务 ID 的项目若持续查询失败，点「继续查询」只会重新查询原任务，不会再次提交。
+
+### 批量提交与音视频设置
+
+单文件接口与原有任务查询地址保留。转换、校验、转写各自维护最多 20 项的标签页队列，逐个上传。校验使用 `POST /api/tools/checksum`，原有 `fields` 外新增精确整数 `size_bytes` 和 `digests.md5`、`digests.sha256`。浏览器导出的 JSON 清单将校验成功、失败、取消、未完成分别标为 `success`、`failed`、`skipped`、`incomplete`。刷新中断的同步校验没有任务 ID，需重新选择对应输入，已经取得的摘要保留。
+
+批量转写与转码可传 `batch_index`（1 到 20 的十进制序号）。非法值返回 400 `invalid_batch_index`。服务端为成品生成 `download_name` 并存入输出收据，下载响应按校验后的建议名发送，例如 `02-会议.srt`。内部 `name` 和文件 URL 保持不变。转写工具栏与文件列表引用同一份 SRT，时间按总毫秒舍入后再换算时分秒。
+
+`POST /api/transcribe/archive` 接收 JSON `{"items":[{"name":"recording.wav","files":["20261220-110000-1234abcd.srt"]}]}`。每项仅允许同一结果 ID 的 TXT、SRT、JSON 成品名。空文件列表和缺失文件写入说明，全部缺失返回 404，空间不足返回 507。ZIP 位于 transcriptions，按批次序号及源文件名分组。
+
+`POST /api/ffmpeg/tracks` 接收单个 `file`，返回 `audio` 列表，按源文件顺序列出 codec、language 和 title。下列可选参数适用于同步和异步格式转换，使用高级设置时需要 FFprobe。
+
+| 参数 | 值和限制 |
+| --- | --- |
+| `audio_track` | auto 或从 1 开始的音轨序号。视频输出默认保留全部音轨，音频输出默认由 FFmpeg 选择 |
+| `trim` | none、exact 或 keyframe。后者仅限同容器 MP4、MKV、MOV 流复制，不与压缩同时启用 |
+| `subtitle_policy` | 精确裁剪默认在字幕无法可靠处理时停止，返回 `subtitle_clip_unsupported`。用户明确勾选允许省略后传 `omit`，结果逐轨说明 |
+| `start` / `end` | 秒，默认从 0 到片尾。越过片尾的终点会截断并提示 |
+| `profile` | default、quality、balanced、compact、compatible。非默认预设要求 MP4、MKV 或 MOV 输出 |
+| `resolution` | original、1080、720、480。保持宽高比，按方向限制尺寸，不放大 |
+
+启用高级设置后，结果补充 `original_bytes`、`duration_seconds`、`requested_duration_seconds`、`duration_delta_seconds`，无法测量的时长值为 null。精确裁剪先求字幕与选段的交集，再按选段起点归零。单轨中间字幕上限 4 MiB。兼容预设选择原尺寸时保留画面，奇数边补至偶数。转码损失提示位于结果和历史条目的 `warnings` 数组。
+
+### SRT 与 WebVTT 校订
+
+`POST /api/media/subtitles/edit` 接收 multipart 字段 `file`（SRT 或 VTT，上限 4 MiB）和 `mode`。默认 `open`，可指定与字幕转换相同的 `encoding`。返回 `cues` 数组，每条包括 `start`、`end`、`suffix` 和 `text`，时间统一为 `HH:MM:SS,mmm`。只读解析不写历史。VTT 解析为 SRT 时间轴，`lossy` 标记可能损失的样式或定位。
+
+`save` 接收编辑后的 UTF-8 SRT 文件及 `count` 条数，重新校验时间和条数。无效条目或数量不符返回 400 `invalid_srt`。成功后按新文件名发布至 `media`，返回 `kind=file`，在字幕工具历史中单独记录。重叠字幕保留原时序。批量音视频转换由客户端顺序调用原有单文件后台接口。
 
 ## 7. 工具接口
 
@@ -314,8 +428,10 @@ toolbox/
 
 | 路径 | 字段 | 输出目录 | data 要点 |
 |---|---|---|---|
-| POST `/api/ffmpeg/convert` | `file`, `format` | conversions | 同步返回 file 和音频或视频预览 |
-| POST `/api/ffmpeg/convert/jobs` | `file`, `format` | conversions | `202` 和 `{task_id}` |
+| POST `/api/ffmpeg/preflight` | `file` 或 `probe_id`，可选 `format` 和高级参数 | 无成品 | 输入信息、预计输出、各轨道处理方式、提示和阻断项 |
+| DELETE `/api/ffmpeg/preflight/<probe_id>` | – | 无成品 | 释放未接管的预检文件 |
+| POST `/api/ffmpeg/convert` | `file` 或 `probe_id`，另加 `format` | conversions | 同步返回 file 和音频或视频预览 |
+| POST `/api/ffmpeg/convert/jobs` | `file` 或 `probe_id`，另加 `format` | conversions | `202` 和 `{task_id}` |
 | GET `/api/ffmpeg/convert/jobs/<task_id>` | – | – | 后台转换状态，完成时附带 `result` |
 | DELETE `/api/ffmpeg/convert/jobs/<task_id>` | – | – | `{status}`，处理中可请求取消 |
 | GET `/api/ffmpeg/formats` | – | – | `{audio:[…],video:[…]}` |
@@ -343,11 +459,11 @@ toolbox/
 | POST `/api/media/video-to-gif` | `file`, `start`, `duration`, `fps`, `width` | media | file + GIF 预览 + `duration_seconds` |
 | POST `/api/media/video-to-gif/jobs` | 同同步接口 | media | `202` 和 `{task_id}` |
 | POST `/api/media/extract-frames` | `file`, `fps` | media | file(zip) + meta 帧数 |
-| POST `/api/media/burn-subtitles` | 视频 `file` 和字幕 `srt`（SRT/ASS/SSA），或视频 `file` 加 `srt_category` 和 `srt_name`。可选 `offset_ms` | media | file + preview video |
+| POST `/api/media/burn-subtitles` | 视频 `file` 和字幕 `srt`（SRT/ASS/SSA/VTT），或视频 `file` 加 `srt_category` 和 `srt_name`。可选 `offset_ms` | media | file + preview video |
 | POST `/api/media/burn-subtitles/jobs` | 同同步接口 | media | `202` 和 `{task_id}` |
 | GET `/api/media/jobs/<task_id>` | – | – | GIF 或烧录任务状态，完成时含 `result` |
 | DELETE `/api/media/jobs/<task_id>` | – | – | `{status}`，处理中可请求取消 |
-| POST `/api/media/subtitle-convert` | 重复的 `file`（ASS/SSA/SRT），可选 `encoding` 和 `font_size` | media | files + 每个文件的 `text_preview` 和 `meta`，部分失败用 `warnings` 返回 |
+| POST `/api/media/subtitle-convert` | 重复的 `file`（ASS/SSA/SRT/VTT），可选 `encoding`、`font_size` 和 `srt_target` | media | files + 每个文件的 `text_preview` 和 `meta`，部分失败用 `warnings` 返回 |
 | POST `/api/media/pitch-speed` | `file`, `speed`, `pitch` | media | file + preview audio |
 
 后台格式转换、GIF 和烧录任务的 `status` 可为 `processing`、`cancelling`、`publishing`、`done`、`cancelled` 或 `error`。`stage` 标记准备、转换或保存阶段。`progress` 为 `0` 至 `1`，源时长未知时在处理阶段为 `null`，仍可读取 `processed_seconds` 和 `elapsed_seconds`。`result` 与同步接口的输出结构一致。取消请求进入 `cancelling` 后，后台会终止 FFmpeg 并清理临时文件，再返回 `cancelled`。进入 `publishing` 后会继续保存结果。任务状态保存在当前服务进程中，任务过期或成品已删除时返回 `404`。
@@ -358,17 +474,17 @@ toolbox/
 
 PDF 页面管理的 `pages` 是 JSON 数组，例如 `[{"page":3,"rotation":90},{"page":1,"rotation":0}]`。页码从 1 开始，每页只能出现一次。`rotation` 是在原方向上顺时针增加的角度，可选 0、90、180 或 270，缺省为 0。未列出的页不会写入新 PDF。预览中的 `jpeg` 是 Base64 图像，单页无法渲染时为 `null`。
 
-CSV 的 `delimiter` 可为 `comma`（默认）、`semicolon`、`tab` 或 `pipe`。`encoding` 可为 `utf-8`（默认）或 `utf-8-sig`。导入和导出都选择 `values=json` 时，单元格使用 JSON 值，空白单元格表示缺失字段，`null` 和 `""` 分别表示空值和空字符串。默认 `values=text` 适合普通表格，输出中的对象和数组仍用标准 JSON 表示。
+CSV 的 `delimiter` 可为 `comma`（默认）、`semicolon`、`tab` 或 `pipe`。`encoding` 可为 `utf-8`（默认）或 `utf-8-sig`。导入和导出都选择 `values=json` 时，单元格使用 JSON 值，空白单元格表示缺失字段，`null` 和 `""` 分别表示空值和空字符串。默认 `values=text` 适合普通表格，输出中的对象和数组仍用标准 JSON 表示。两种导出模式均保留高精度小数原文，包括嵌套值。导入选 `values=json` 时保留数字类型，继续拒绝非有限值和超出浮点上限的数字。
 
 实现要求（必须修复的旧缺陷）：
 
 1. **媒体/二维码文件下载**：旧版把 media 文件链接指向 `/api/doc/download/` 导致 404。新版统一 `/api/files/<category>/<name>`。
 2. **PDF 拆分参数校验**：`pages` 非数字、越界、空结果 → 400 中文错误；`parts` 超过总页数时按总页数。
 3. **图片 resize/convert**：输出扩展名与格式一致（`jpg`→JPEG、`tif/tiff` 正确保存），透明通道转 JPEG 时填白底而不是报错。
-4. **text/encoding**：未知编码名 → 400；无法解码 → 400 明确提示；输出文件名安全（去路径分隔符）。
+4. **text/convert-encoding** 优先识别带 BOM 的 UTF-8、UTF-16 和 UTF-32，其次尝试 UTF-8。GB18030、Shift-JIS 与 Big5 解码内容不同时返回 400 `ambiguous_encoding` 与简短对照，手动指定 `from` 后重试。无 BOM 的 UTF-16 请指定 `utf-16-le` 或 `utf-16-be`。原始字节同时符合不同编码时不能保证自动识别。
 5. **extract-frames**：失败/异常时清理 `frames_*` 临时目录；zip 名唯一；限制 fps 0.1–30（>30 返回 422 `fps_too_high`），并按「时长 × fps > 1200」提前返回 422 `too_many_frames`，ffmpeg 侧 `-frames:v 1200` 兜底。
-6. **字幕格式转换**支持每批 20 个文件、单个 4 MB。ASS/SSA 转为 SRT，SRT 转为 ASS，输出均使用带 BOM 的 UTF-8，按起始时间排序并提供前 5 条预览。SRT 转 ASS 的 `font_size` 默认为 48，可选 16 至 120。编码可以自动识别或手选。
-7. **字幕烧录**接受上传或已生成的 SRT、ASS 和 SSA。引用用 `srt_category`（`media` 或 `transcriptions`）和 `srt_name`（文件名）。同一请求只能使用一个字幕来源。文件缺失返回 404 `file_not_found`。引用旧版静音转写生成的诊断字幕时返回 `422 no_speech_subtitle`。FFmpeg 在私有工作目录读取字幕副本。
+6. **字幕格式转换**支持每批 20 个文件、单个 4 MB。ASS/SSA 和 VTT 转为 SRT。SRT 默认转 ASS，`srt_target=vtt` 转 WebVTT。格式转换输出使用带 BOM 的 UTF-8，提供前 5 条预览，WebVTT 互转保留输入顺序。SRT 转 ASS 的 `font_size` 默认为 48，可选 16 至 120。编码可以自动识别或手选。
+7. **字幕烧录**接受上传或已生成的 SRT、ASS、SSA 和 VTT。本地上传支持与字幕转换相同的 `encoding`，自动识别有歧义时请手选。VTT 先转为 SRT 再应用偏移。引用用 `srt_category`（`media` 或 `transcriptions`）和 `srt_name`（文件名），不套用本地编码选项。同一请求只能使用一个字幕来源。文件缺失返回 404 `file_not_found`。引用旧版静音转写生成的诊断字幕时返回 `422 no_speech_subtitle`。FFmpeg 在私有工作目录读取字幕副本。
 8. **pitch-speed**：`atempo` 只接受 0.5–2.0，超出时用链式 atempo；pitch 用 asetrate/aresample 保持时长可预期。
 9. **上传清理**：所有 `finally` 必须删除 `uploads/` 临时文件；文件名只取 basename，禁止 `..`。
 10. **并发**：历史写、任务字典加锁；输出文件名统一 `<原stem>_<id>.<ext>`，sanitize 掉非法字符。

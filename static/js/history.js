@@ -21,6 +21,7 @@ import {
   iconForFile,
 } from "./ui.js";
 import { getTool } from "./registry.js";
+import { editButton } from "./subtitle-editor.js";
 import { subtitleBurnButton, subtitleDisplayName } from "./subtitle-handoff.js";
 
 const DRAWER_PAGE = 30;
@@ -71,6 +72,13 @@ function itemIcon(item) {
 
 function availableFiles(item) {
   return Array.isArray(item.files) ? item.files.filter(file => file && file.available !== false) : [];
+}
+
+export function warningDetails(warnings) {
+  if (!Array.isArray(warnings) || !warnings.length) return null;
+  return h("details", { class: "conversion-warnings" },
+    h("summary", {}, warnings.length + " 条处理提示"),
+    warnings.map(message => h("p", {}, String(message))));
 }
 
 function itemTitle(item, outputs = []) {
@@ -130,6 +138,9 @@ function informativeMeta(item, firstFile) {
 
 function itemMeta(item, outputs, grouped) {
   const parts = [];
+  if (Array.isArray(item.files) && item.files.length > outputs.length) {
+    parts.push(outputs.length ? "部分结果已删除" : "结果已删除");
+  }
   if (item.tool_name) parts.push(item.tool_name);
   const first = outputs[0];
   if (outputs.length > 1) parts.push(outputs.length + " 个文件");
@@ -211,7 +222,7 @@ function buildHistoryFileRows(item, files, onChanged) {
           ? h("span", { class: "history-file-size" }, fmtBytes(file.size_bytes))
           : null,
         item.meta?.some?.((field) => field?.label === "提示" && field?.value === "未识别到语音内容")
-          ? null : subtitleBurnButton(item.tool, file),
+          ? null : [editButton(file), subtitleBurnButton(item.tool, file)],
         (file.url || file.inline_url) && downloadAnchor(file),
         del
       )
@@ -326,7 +337,8 @@ export function renderHistoryList(container, items, {
           },
         },
         itemTitle(item, removable ? files : [])),
-      h("span", { class: "history-item-meta" }, itemMeta(item, files, removable))
+      h("span", { class: "history-item-meta" }, itemMeta(item, files, removable)),
+      warningDetails(item.warnings)
     );
 
     const row = h("div",
@@ -543,7 +555,7 @@ export function openHistory() {
       drawerHandle = null;
     },
   });
-  loadDrawer(false);
+  loadDrawer(true);
 }
 
 export function closeHistory({ restoreFocus = true } = {}) {

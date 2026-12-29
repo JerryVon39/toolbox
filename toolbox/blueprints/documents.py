@@ -112,14 +112,12 @@ def _sanitize_html_output(path, *, docx: bool = False) -> None:
     """Pandoc 生成的 HTML 落盘前做白名单清洗（审计 S1：防 script/handler 注入）。"""
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return
-    cleaned = sanitize_html(raw, allow_document=True, image_source=_docx_image_source if docx else None)
-    if cleaned != raw:
-        try:
+        cleaned = sanitize_html(raw, allow_document=True, image_source=_docx_image_source if docx else None)
+        if cleaned != raw:
             path.write_text(cleaned, encoding="utf-8")
-        except OSError:
-            pass
+    except OSError as exc:
+        raise ToolError("无法读取或保存清洗后的 HTML，未发布文件。请检查磁盘空间和目录权限。",
+                        "html_cleanup_failed", 500) from exc
 
 
 def _check_document_package(path: Path) -> None:

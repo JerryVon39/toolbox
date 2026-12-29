@@ -165,7 +165,7 @@ function buildStats(fields, data) {
   return stats;
 }
 
-function buildCategoryRow(category) {
+function buildCategoryRow(category, previewId) {
   const id = category && category.id ? String(category.id) : "";
   const label = (category && category.label) || id || "分类";
   const files = category && Number.isFinite(category.files) ? category.files : 0;
@@ -182,9 +182,10 @@ function buildCategoryRow(category) {
         disabled: files === 0,
         title: files ? "清理「" + label + "」中的输出文件" : "该分类没有可清理的文件",
         onClick: () => requestClean([id], {
+          previewId,
           title: "清理「" + label + "」",
           message: "确定清理「" + label + "」中的 " + files +
-            " 个文件（" + size + "）？文件会从磁盘删除，历史记录中的相关条目也会同步更新。",
+            " 个文件（" + size + "）？只删除本次统计中未变化的文件，保留历史记录。删除后无法撤销。",
           confirmLabel: "清理",
         }),
       },
@@ -271,10 +272,11 @@ function buildActions(data) {
       class: "btn btn-danger btn-sm",
       type: "button",
       onClick: () => requestClean(ALL_OUTPUT_TARGETS, {
+        previewId: data.preview_id,
         title: "清理全部输出",
         message: "这会删除「文档 / 格式转换 / 语音转写 / 音视频」中的全部输出文件（共 " +
           totalFiles + " 个 · " + totalSize + "），操作不可撤销。" +
-          "历史记录会保留，但其中引用的文件将不可再打开。确定继续吗？",
+          "只删除本次统计中未变化的文件，保留历史记录。确定继续吗？",
         confirmLabel: "全部清理",
       }),
     },
@@ -298,7 +300,7 @@ function renderPanel(data) {
 
   if (categories.length) {
     const list = h("div", { class: "storage-categories", role: "list" });
-    categories.forEach((category) => list.appendChild(buildCategoryRow(category)));
+    categories.forEach((category) => list.appendChild(buildCategoryRow(category, data.preview_id)));
     section.appendChild(list);
   } else {
     section.appendChild(h("div", { class: "storage-empty" }, "还没有输出文件。"));
@@ -343,21 +345,22 @@ function cleanSummary(data) {
   return "已清理 · 存储空间已更新";
 }
 
-async function requestClean(targets, { title, message, details, orphanIds, confirmLabel = "清理", danger = true }) {
+async function requestClean(targets, { title, message, details, orphanIds, previewId, confirmLabel = "清理", danger = true }) {
   if (cleaning || !targets || !targets.length) return;
   const confirmed = await confirmDialog({ title, message, details, confirmLabel, danger });
   if (!confirmed) return;
 
   cleaning = true;
   try {
-    const data = await cleanStorage(targets, orphanIds);
-    const summary = cleanSummary(data);
+    const data = await cleanStorage(targets, orphanIds, previewId);
+    const summary = cleanSummary(data) + (data.skipped_outputs ? " · 跳过 " + data.skipped_outputs + " 个已变化或无法删除的文件" : "");
     toast(summary, { type: "ok", duration: 4200 });
     announce(summary);
     refreshHistoryDrawer();
     await refreshStorage();
   } catch (error) {
     toast((error && error.message) || "清理失败，请稍后重试。", { type: "error" });
+    if (error?.code === "preview_expired") await refreshStorage();
   } finally {
     cleaning = false;
   }

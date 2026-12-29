@@ -364,21 +364,23 @@ export function fmtDate(iso) {
 
 /** Seconds → "HH:MM:SS.cc" (transcript segment timestamps). */
 export function fmtTimestamp(seconds) {
-  const s = Math.max(0, Number(seconds) || 0);
+  const ticks = Math.round(Math.max(0, Number(seconds) || 0) * 100);
+  const s = Math.floor(ticks / 100);
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = Math.floor(s % 60);
-  const cs = Math.floor((s % 1) * 100);
+  const cs = ticks % 100;
   return pad2(h) + ":" + pad2(m) + ":" + pad2(sec) + "." + pad2(cs);
 }
 
 /** Seconds → SRT timestamp "HH:MM:SS,mmm". */
 export function fmtSrtTimestamp(seconds) {
-  const s = Math.max(0, Number(seconds) || 0);
+  const ticks = Math.round(Math.max(0, Number(seconds) || 0) * 1000);
+  const s = Math.floor(ticks / 1000);
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = Math.floor(s % 60);
-  const ms = Math.floor((s % 1) * 1000);
+  const ms = ticks % 1000;
   return pad2(h) + ":" + pad2(m) + ":" + pad2(sec) + "," + String(ms).padStart(3, "0");
 }
 

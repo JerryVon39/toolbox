@@ -104,7 +104,7 @@ def candidates(name):
     if manual and manual != "off":
         yield Path(manual), "指定路径"
     managed = package_path(key)
-    if ownership.lookup(managed, "components"):
+    if ownership.directory_status(managed, ownership.lookup(managed, "components"), PACKAGES[key]["sha"])["installed"]:
         yield managed / (name + ".exe"), "Toolbox 安装"
     for directory in config.BIN_DIRS:
         for suffix in ((".exe",) if os.name == "nt" else ("", ".exe")):
@@ -118,7 +118,8 @@ def candidates(name):
     for directory, source in _windows_dirs(key):
         yield directory / (name + ".exe"), source
     for data in ownership.records("components"):
-        if data.get("name") == key:
+        if (data.get("name") == key and Path(data["path"]) != managed
+                and ownership.directory_status(Path(data["path"]), data)["installed"]):
             yield Path(data["path"]) / (name + ".exe"), "Toolbox 旧版"
 
 
@@ -185,7 +186,9 @@ def select(name, value):
                 if not path.exists():
                     path = path.parent / "bin" / path.name
             if (path.name.lower() != name + ".exe" or not path.is_file() or
-                    not capabilities._run_version(str(path), [flag(name)])):
+                    not capabilities.validated_version(name, str(path), flag(name))):
+                if name == "pandoc":
+                    raise ToolError("无法验证 Pandoc 的启动和文档转换，请检查路径并选择兼容版本。")
                 raise ToolError(f"无法验证 {name}.exe，请检查路径和版本。")
         value = str(path)
     with changing():
@@ -205,9 +208,11 @@ def languages():
     choice = preferences().get("tessdata")
     dirs = [Path(choice)] if choice else []
     dirs += [package_path(key) for key in PACKAGES if key.startswith("ocr-") and key != "ocr-helper"
-             and ownership.lookup(package_path(key), "components")]
+             and ownership.directory_status(package_path(key), ownership.lookup(package_path(key), "components"),
+                                            PACKAGES[key]["sha"])["installed"]]
     dirs.extend(Path(v["path"]) for v in ownership.records("components")
-                if v.get("name", "").startswith("ocr-") and v.get("name") != "ocr-helper")
+                if v.get("name", "").startswith("ocr-") and v.get("name") != "ocr-helper"
+                and ownership.directory_status(Path(v["path"]), v)["installed"])
     if os.environ.get("TESSDATA_PREFIX"):
         dirs.append(Path(os.environ["TESSDATA_PREFIX"]))
     if exe := resolve("tesseract"):
@@ -283,5 +288,7 @@ def extract(item, stage, check):
                             out.write(block)
     for program in programs:
         check()
-        if not capabilities._run_version(str(stage / (program + ".exe")), [flag(program)]):
+        if not capabilities.validated_version(program, str(stage / (program + ".exe")), flag(program)):
+            if program == "pandoc":
+                raise ToolError("Pandoc 启动或文档转换检查失败，未切换版本。请在组件管理中指定兼容版本。")
             raise ToolError(f"{program} 启动检查失败，未切换版本。")

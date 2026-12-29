@@ -20,6 +20,19 @@ export function watchEngines(update) {
   return () => window.removeEventListener("toolbox:engines", listener);
 }
 
+// Keep the automatic preference separate from the engine actually submitted.
+// Only the accelerated backend can decode WAV without either FFmpeg utility.
+export function automaticSpeechModel(data, capabilities, language) {
+  const available = id => capabilities?.engines?.find(e => e.id === id)?.available !== false;
+  if (language === "yue") return "qwen-asr";
+  const cached = data.models.filter(m => m.cached).map(m => m.name);
+  const original = [data.current, data.default, "base", ...cached].find(name => cached.includes(name));
+  if (original && data.package_available !== false && available("whisper") && available("ffmpeg")) return original;
+  if (data.fast_ready) return "faster-base";
+  if (data.qwen_ready) return "qwen-asr";
+  return original && data.package_available !== false ? original : "";
+}
+
 // Home summarizes default capabilities. The workbench also knows the selected
 // language, input type, and optional PDF OCR setting.
 export function toolIssue(tool, data, values, file) {
@@ -27,15 +40,16 @@ export function toolIssue(tool, data, values, file) {
   const engine = id => data.engines.find(item => item.id === id);
   const needs = [];
   const fast = tool.id === "transcribe" && (values?.model === "faster-base" || (!values && data.fast_ready));
-  if (tool.engine === "FFmpeg" || (tool.id === "transcribe" && !fast)) needs.push("ffmpeg");
+  const qwen = tool.id === "transcribe" && (values?.model === "qwen-asr" || (!values && data.qwen_ready && !fast));
+  if (qwen || tool.engine === "FFmpeg" || (tool.id === "transcribe" && !fast)) needs.push("ffmpeg");
   if (tool.id === "extract-frames" || (tool.id === "transcribe" && !/\.wav$/i.test(file || ""))) needs.push("ffprobe");
-  if (tool.id === "transcribe" && !fast) needs.push("whisper");
+  if (tool.id === "transcribe" && !fast && !qwen) needs.push("whisper");
   if (tool.id === "doc-convert") needs.push("pandoc");
   const ocr = tool.id === "ocr" || (tool.id === "pdf-extract" && values?.ocr === "missing");
   if (ocr) needs.push("tesseract");
   const missing = needs.map(engine).filter(item => item && !item.available);
   if (missing.length) return missing.map(item => item.name + (item.found ? " 检测失败" : " 未安装")).join("、");
-  if (tool.id === "transcribe" && !fast && !values && data.whisper?.models?.length &&
+  if (tool.id === "transcribe" && !fast && !qwen && !values && data.whisper?.models?.length &&
       !data.whisper.models.some(item => item.cached)) return "请先在模型管理中安装模型";
   if (tool.id === "burn-subtitles" && engine("ffmpeg")?.subtitles === false) return "FFmpeg 缺少字幕滤镜（libass）";
   const installed = engine("tesseract")?.languages;
@@ -74,7 +88,7 @@ function details(item, data) {
       return item.languages?.length ? "语言包 · " + item.languages.map(languageName).join("、") : "未检测到可用语言包，请检查 tessdata 目录。";
     case "whisper": {
       const cached = data.whisper.models.filter(model => model.cached).map(model => model.name);
-      return (data.fast_ready ? "faster-whisper 可用 · " : "") + (data.whisper.current_model ? "当前模型 " + data.whisper.current_model : "尚未加载模型")
+      return (data.qwen_ready ? "Qwen 可用 · " : "") + (data.fast_ready ? "faster-whisper 可用 · " : "") + (data.whisper.current_model ? "当前模型 " + data.whisper.current_model : "尚未加载模型")
         + (cached.length ? " · 已缓存 " + cached.join("、") : " · 可在模型管理中安装或导入");
     }
   }

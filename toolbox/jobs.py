@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any
 
+from . import storage
 from .helpers import ToolError
 
 # 终态任务保留 1 小时（前端轮询通常在完成后几秒内取走）
@@ -122,6 +123,49 @@ def remove(task_id: str) -> dict[str, Any] | None:
     """删除并返回任务。"""
     with _lock:
         return _tasks.pop(task_id, None)
+
+
+def summaries():
+    """Snapshot only public fields, without copying transcripts or file data."""
+    now = time.time()
+    with _lock:
+        _purge_expired_locked(now)
+        snapshots = []
+        for key, task in reversed(_tasks.items()):
+            if "tool" not in task:
+                continue
+            info = {field: task.get(field) for field in (
+                "tool", "filename", "status", "stage", "created_at", "progress", "error",
+                "processed_seconds", "duration_seconds", "estimated_seconds", "params",
+            )}
+            info.update(task_id=key, elapsed_seconds=round((task.get("finished_at") or now) - task["created_at"], 1))
+            files = (task.get("result") or {}).get("files") or []
+            snapshots.append((info, files))
+    # Do not hold the registry lock during filesystem calls. A user can move,
+    # delete or restore files without changing the task's execution state.
+    items = []
+    for info, files in snapshots:
+        if info["status"] == "done" and files:
+            available = sum(storage.output_available(file) for file in files)
+            info["result_state"] = "available" if available == len(files) else "partial" if available else "deleted"
+        params = info["params"] or {}
+        if info["tool"] == "burn-subtitles" and params.get("srt_name"):
+            info["subtitle_available"] = storage.output_available(
+                {"category": params["srt_category"], "name": params["srt_name"]}
+            )
+        items.append(info)
+    return items
+
+
+def speech_turn(task_id):
+    """The insertion order of the registry is also the speech queue order."""
+    with _lock:
+        for key, task in _tasks.items():
+            if key == task_id:
+                return True
+            if task.get("tool") == "transcribe" and task["status"] == "processing":
+                return False
+        return False
 
 
 def count(status: str | None = None) -> int:

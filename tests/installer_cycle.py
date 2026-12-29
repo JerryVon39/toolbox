@@ -8,7 +8,6 @@ import ctypes as ct
 import os
 import shutil
 import subprocess
-import sys
 import time
 import uuid
 import winreg

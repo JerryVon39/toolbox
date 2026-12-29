@@ -36,30 +36,46 @@
 ## 1. voice 语音
 
 ### `transcribe` 语音识别
-- desc：上传音频或视频，用 Whisper 在本机转成带时间戳的文字与 SRT 字幕。
-- icon `mic`；accept `audio/*,video/*,.mp3,.wav,.m4a,.ogg,.flac,.webm,.mp4,.wma,.aac,.opus,.aiff,.mka`；acceptLabel `MP3 · WAV · M4A · OGG · FLAC · MP4 · 最大 500 MB`
+- desc：用 Whisper 或 Qwen 在本机转写录音和视频，可导出文字和 SRT 字幕。
+- 语音识别接受常见音视频文件。浏览器未识别类型时按已支持的扩展名筛选，包括 MKV、MOV 和 AVI。每个文件最多 500 MiB。
 - engine `Whisper`；outputHint `output/transcriptions/`；primary `开始转写`；custom `transcribe`
 - upload `{field:"file"}`；endpoint `/api/transcribe`；body multipart
 - fields：
-  - `model` 从 `/api/models` 获取，自动优先使用当前已加载的本地模型，其次选用 base 或其他已安装模型。未安装时保留选择并提示打开「模型管理」，不会自动下载。
+  - [Qwen 桌面转写](QWEN_DESKTOP.md)使用 `model=qwen-asr`，支持 `device=cpu|cuda`。纯文本模式 `qwen_output=text` 导出 TXT 和 JSON。字幕模式 `qwen_output=subtitles` 需对齐权重，通过时间轴检查再导出 SRT。Qwen 可手动选粤语 `yue`。
+  - `model` 从 `/api/models` 获取。自动模式按可用性优先选择原版 Whisper、faster-whisper、Qwen。指定粤语时自动模式选 Qwen。手选模型即使缺件也会保留并提示打开「模型管理」，不会自动下载。
   - `language` 默认 `auto`，可手动选择 `zh/en/ja/ko/fr/de/es/it/pt/ru`。选项独立于 OCR 语言包，随工具参数保存。
+  - `segmentation` 默认 `whole` 整段识别。选 `pauses` 按停顿分段时，自动模式按段检测语言，指定语言则全程沿用。适合句间换语，不能保证识别句中的外语词。时间戳保留原始停顿。
 - 规格条显示输出格式 TXT、SRT 和 JSON。
-- 返回语音识别页或刷新界面后，可以继续查看同一后台任务。点击「取消等待」后可提交新文件，已提交的旧任务可能继续运行。检出语音时可复制正文、下载 TXT/SRT/JSON 和直接烧录 SRT。未检出语音时显示提示，并提供诊断 JSON。
+- 返回语音识别页或刷新界面后，可以继续查看同一后台任务。多选最多 20 个文件后按批次设置顺序处理。可下载成功项 ZIP、逐项编辑或烧录。点击「留在后台，提交新任务」可继续排队。点击「取消转写」请求停止，进入保存阶段后仍会保留成品。检出语音时可复制正文，实际生成 SRT 时提供校订与烧录。未检出语音时显示提示，并提供诊断 JSON。
 
 ---
 
 ## 2. media 音视频
 
 ### `convert` 格式转换
-- desc：音视频互转。音频 8 种、视频 6 种格式，按需选择编码。
-- icon `shuffle`；accept `audio/*,video/*`；acceptLabel `MP3 · WAV · FLAC · MP4 · MKV · MOV · WEBM · 最大 500 MB`
-- 使用 FFmpeg，结果位于 `output/conversions/`。点击「开始转换」会提交后台任务。
+- 音频 8 种、视频 6 种。单文件可预检、裁剪、提取音轨或压缩。多选时按同一格式逐个转换。
+- **整批报告**。选 2–20 个文件，点「批量预检」。报告区分可转换、需确认、无法转换和检查失败，展开条目可查看各轨道与预计输出。「停止后续」会等当前文件读完，之后可继续检查。检查失败可单独重试。报告不创建转换任务、成品或历史。详见[操作示例](assets/batch-291-overview.png)。
+- **选择范围**。报告默认选中可转换和需确认的项目，可以逐项取消或点「只选无风险项」。已知无法转换和检查失败的项目不可勾选。修改格式时会按现有摘要重算，调整顺序仍保留同一文件的选择，追加文件后点「继续预检」。关闭报告会恢复全部文件。报告只在当前工具页面保留。
+- **逐项预检**。开始整批报告后自动勾选，也能跳过整批报告直接勾选。每项到队首时只读取一次源文件，使用同一份临时副本提交转换。低风险项自动执行，可能省略音轨、字幕、附件或有其他风险时等待「确认转换」或「跳过此项」。已知无法转换的项不能强行确认。[风险提示](assets/batch-291-confirm.png) · [窄屏报告](assets/batch-291-mobile.png)
+- **恢复与空间**。报告不缓存原件，因此看过整批报告后开始转换会重新读取所选文件。大文件可直接勾选逐项预检。队列开始后固定本批输出格式。每次确认只对当前文件生效，副本过期时需重新预检。跳过、取消或预检失败的项不产生新成品。停止后续并继续、仅重试失败项或重选文件时，已完成项不重复提交。
+- **连接中断**。预检超时、返回不完整或与所选格式不符时，请重新检查。若显示「查询中断」，点「继续查询」可查看原任务进度。若显示「提交状态未知」，请先到任务中心和历史记录核对是否已有成品，避免重复转换。
+- 点「转换前预检」或「读取音轨」会用 FFprobe 读取当前文件。预检可选，选择文件本身不会启动上传。右侧显示原片与预计输出、片段区间，以及各条视频、音频、字幕、封面和附件。窄屏可点「查看预检」跳到详情，用「调整设置」回到输入区。
+- **保留**表示复制原流，**转码**表示重新编码，**省略**表示该流不会写入目标容器，**待确认**表示元数据不足以判断实际结果。切换格式会重新计算，若有阻断项请先修正。缺 FFprobe 时仍可使用支持的基础转换。
+- [双音轨 MKV 转 MP4](assets/preflight-overview.png)会提示不能写入的字体附件。[裁剪到不兼容格式](assets/preflight-blocked.png)时，改为支持字幕的容器，或明确勾选允许省略。预检不实际编码，不保证编码器一定可用，不能从元数据推断最终文件体积。
+- [仅提取音频](assets/preflight-audio.png)时，「有效音频」显示所选音轨与选段重合的估计时长。例如选取 1.25–4.75 秒，音轨从 2 秒开始，选段长 3.5 秒，其中该音轨覆盖 2.75 秒。
+- AVI 中已知的音轨起始延迟按选段补足静音，起点未知时会提示风险。部分格式的容器时长可能包含起始延迟或编码器填充，请同时核对有效音频和实际画面。
+- 首次读取会保留本地临时副本。调整参数时不重复上传。取消预检、移除文件、切换工具会请求释放副本。已提交的任务独立完成或取消。过期后可以重新预检，也可以用已选文件直接转换。
+- 接受常见音视频文件，支持从选择器或拖放区加入系统未识别类型的 MKV。提交后由媒体工具验证实际内容。每个文件最多 500 MiB。
+- 使用 FFmpeg，结果位于 `output/conversions/`。单文件可展开裁剪、选轨与压缩。选择音频格式可提取指定音轨。快速裁剪按关键帧定位，精确模式重新编码。多选最多 20 个文件，按同一格式顺序转换。每项独立下载、记录历史。支持取消当前、停止后续、重选和只重试失败项。
+- 精确裁剪按片段起点重排内嵌字幕，跨边界的字幕只保留片段以内的部分。无法可靠处理的轨道默认中止本次操作，明确勾选允许省略后才能跳过。单轨中间字幕上限 4 MiB。转码时丢弃的字幕、附件和可能损失的样式在批次和历史中标注。
+- 选择兼容优先并保持原尺寸时，奇数宽或高会在右侧或底部补 1 像素黑边。已完成单文件后新选文件会替换当前输入。如需再次处理原文件，选择「追加到批次」。批次不使用单文件裁剪、压缩和选轨设置。
 - fields：
   - `{type:"select", name:"format", label:"输出格式", value:"mp3", groups:[{label:"音频",options:[mp3 音频, wav 无损 WAV, ogg OGG, flac 无损 FLAC, m4a M4A (AAC), aac AAC, opus Opus, wma WMA]},{label:"视频",options:[mp4 MP4 (H.264), webm WebM, avi AVI, mkv MKV, mov MOV, wmv WMV]}]}`
 - 结果：file + 预览（音频播放器/视频播放器）。
 - 可查看实际转换进度和耗时。源时长未知时显示已处理的媒体时间。服务持续运行时，在同一工作台切换工具或刷新后可继续查看已提交的任务。
 - 「取消转换」会终止正在运行的转换并清理临时文件。进入保存阶段后会保留成品。
 - 视频输出保留全部音轨。MKV、WebM、MP4 和 MOV 保留兼容的字幕轨。MKV 同时保留兼容附件，包括内嵌字幕字体。省略字幕轨或附件时，结果区会提示。
+- 批量下载的文件名带有两位序号。历史记录仍使用内部唯一文件定位。任务中心会标明部分成品缺失，全部删除时可重选源文件。
 
 ### `audio-trim` 音频裁剪
 - desc：按起始时间和时长截取音频片段，不重新编码，速度快。
@@ -100,11 +116,11 @@
 - 结果为 ZIP 并显示帧数。按所选频率取不到画面时尝试保留首帧。
 
 ### `burn-subtitles` 字幕烧录
-- 将 SRT、ASS 或 SSA 渲染进视频画面，导出 MP4。ASS 和 SSA 保留源样式，实际字形取决于系统可用字体。
+- 将 SRT、ASS、SSA 或 WebVTT 渲染进视频画面，导出 MP4。ASS 和 SSA 保留源样式，实际字形取决于系统可用字体。本地字幕有多种解读时选择「本地字幕编码」。引用工作台生成的字幕时自动读取。
 - icon `captions`；accept `video/*`；acceptLabel `MP4 · MKV · MOV · WEBM`
 - engine `FFmpeg`；outputHint `output/media/`；primary `烧录字幕`；endpoint `/api/media/burn-subtitles`
 - upload：`{field:"file"}` 视频；字段里再挂一个第二文件：
-  - `srt` 可上传 `.srt`、`.ass` 或 `.ssa`。可填写字幕偏移量，正值延后，负值提前，单位为毫秒。
+  - `srt` 可上传 `.srt`、`.ass`、`.ssa` 或 `.vtt` 字幕。可填写字幕偏移量，正值延后，负值提前，单位为毫秒。
 - 结果：file + 视频预览。输出保留全部音轨、顺序、MP4 支持的语言标签和已有的默认音轨。源文件未指定默认音轨时，MP4 将第一条音轨作为默认轨。无音轨的视频仍可烧录。
 - 字幕转换和语音识别的结果卡及历史记录可将成品直接送到烧录工具。
 - 烧录在后台运行，处理中可以取消。进入保存阶段后会保留成品。
@@ -112,8 +128,10 @@
 ---
 
 ### `subtitle-convert` 字幕格式转换
+- 可从此页、本地 SRT 或 VTT、历史和转写结果打开校订面板。支持搜索、逐条调整时间和正文、合并下一条、光标拆分、撤销与本地媒体试听。另存创建新的 UTF-8 SRT 和历史记录，可直接烧录。未保存的草稿可在当前页面会话继续，刷新或退出后清除。
+- 搜索后左侧选中项和右侧正文保持同步。中文输入法完成组词后更新匹配。没有匹配时编辑框不可用。修改命中词后保留当前条目并显示完整列表，避免下一次输入改到其他字幕。
 - ASS / SSA 转为 UTF-8 SRT 时保留时间轴和文字。SRT 转 ASS 时可设置字号，保留多行文本及加粗、斜体、下划线和删除线。ASS 时间码精度为百分之一秒。
-- 接受 `.ass`、`.ssa` 和 `.srt`，输出在 `output/media/`。显示和下载沿用原文件名，替换扩展名。
+- 支持 SRT 与 WebVTT 双向转换，复杂定位与样式可能丢失。接受 `.ass`、`.ssa`、`.vtt` 和 `.srt`，输出在 `output/media/`。显示和下载沿用原文件名，替换扩展名。
 - upload `{field:"file", multiple:true, maxFiles:20, maxBytes:4194304}`。原文件编码默认自动，可选择 UTF-8、UTF-16 LE/BE、GB18030、Big5、Shift-JIS、Windows-1252。
 - 逐个下载或手动展开预览，也可直接送往字幕烧录。部分输入失败时，显示出错文件和跳过的字幕数量。
 
@@ -223,7 +241,7 @@
 - icon `encoding`；accept `.txt,.csv,.md,.json,.html,.htm,.xml`；acceptLabel `TXT · CSV · MD · JSON · HTML · XML`
 - engine `Python`；outputHint `output/documents/`；primary `转换编码`；endpoint `/api/text/convert-encoding`
 - fields：
-  - `{type:"select", name:"from", label:"原始编码", value:"auto", options:[auto 自动检测, utf-8 UTF-8, gbk GBK, shift-jis Shift-JIS, latin-1 Latin-1]}`
+  - 原始编码 `from` 默认自动检测。可手选 UTF-8、带 BOM 的 UTF-16、无 BOM 的 UTF-16 LE / BE、GBK、GB18030、Big5、Shift-JIS 或 Latin-1。不同旧编码均能解读时先核对原文片段，再手动选择。无 BOM 的文件可能无法可靠识别。
   - `{type:"select", name:"to", label:"目标编码", value:"utf-8", options:[utf-8 UTF-8, gbk GBK, shift-jis Shift-JIS]}`
 - 结果：file + meta 编码。
 
@@ -243,10 +261,11 @@ CSV 与 JSON 双向转换最多处理 500 万个数据单元格，按展开后�
 - icon `braces`；accept `.json`；acceptLabel `JSON（对象数组）`
 - engine `Python`；outputHint `output/documents/`；primary `转换为 CSV`；endpoint `/api/text/json-to-csv`
 - 可选择分隔符和输出编码。需要用 Excel 打开时可选择 UTF-8 BOM。
-- 普通表格中的嵌套对象和数组以 JSON 文本写入。导入和导出都用「JSON 值」模式可区分空字符串、`null` 和缺失字段。
+- 普通表格中的嵌套对象和数组以 JSON 文本写入。导入和导出都用「JSON 值」模式可区分空字符串、`null` 和缺失字段。高精度小数在 CSV 导出与 JSON 值往返时保留原有数字。
 - 结果：file + meta 行数。
 
 ### `qrcode` 二维码
+- 二维码和 Markdown 的输入默认只在当前页面会话中保留，切换工具后可以继续。勾选「记住正文」才会保存到本机，写入完成或失败时都有提示。旧稿可手动恢复或清除。清除已存正文不影响已生成的二维码图片。
 - desc：把文字或链接生成二维码 PNG，可直接下载。
 - icon `qr`；accept null；acceptLabel `无需文件`；upload null
 - engine `qrcode`；outputHint `output/media/`；primary `生成二维码`；endpoint `/api/tools/qrcode`；body json
@@ -255,19 +274,20 @@ CSV 与 JSON 双向转换最多处理 500 万个数据单元格，按展开后�
 - 结果：file + 图片预览。
 
 ### `checksum` 文件校验
-- desc：计算文件的 MD5 与 SHA256，用于校验完整性。
+- 刷新后保留已完成的摘要，当前中断项和未上传项可分别重选。导出的清单用 `incomplete` 表示尚未完成，取消项为 `skipped`，已成功的文件不会再次上传。
+- desc：单文件校验或最多 20 项顺序校验。支持失败重试、摘要复制和 UTF-8 JSON 清单导出。
 - icon `shield`；`accept: null` 表示**不限制文件类型**（input 不设 accept 过滤），`upload:{field:"file"}` 仍然必填；acceptLabel `任意文件`
 - engine `hashlib`；outputHint null；primary `计算校验和`；endpoint `/api/tools/checksum`
 - fields：无。
 - 结果：fields（文件名/大小/MD5/SHA256，可复制）。
 
 ### `markdown` Markdown 预览
-- desc：输入 Markdown，实时预览渲染后的 HTML。
+- 输入 Markdown 后点「渲染预览」或按 Ctrl+Enter。更改文字后需要重新渲染。
 - icon `markdown`；accept null；acceptLabel `无需文件`；upload null
 - engine `Python-Markdown`；outputHint null；primary `渲染预览`；endpoint `/api/tools/markdown-preview`；body json
 - fields：
   - `{type:"textarea", name:"text", label:"Markdown", value:"# 标题\n\n在左侧输入 Markdown，右侧即可看到渲染结果。", rows:8, required:true}`
-- 结果：html（`.prose` 渲染）。
+- 修改正文后显示「预览已过期」。请求期间继续编辑不会让过时响应覆盖新的正文。结果使用经过清洗的 HTML。
 
 ---
 

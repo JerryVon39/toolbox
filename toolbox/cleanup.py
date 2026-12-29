@@ -70,7 +70,7 @@ def scan(selected=(), confirm_outputs=False, token=None, original_only=False):
                         freed += amount
                     else:
                         available, skipped = ownership.inspect(data)
-                        if available and not (skipped and data["directory"]):
+                        if not skipped and (available or (data["directory"] and Path(data["path"]).is_dir())):
                             paths.append(data["path"])
                             size += sum(identity[2] for _, identity in available)
                     errors.extend(skipped)
@@ -83,7 +83,7 @@ def scan(selected=(), confirm_outputs=False, token=None, original_only=False):
         folders = {
             "components": [config.COMPONENTS_DIR / "managed", config.COMPONENTS_DIR],
             "runtime": [config.COMPONENTS_DIR],
-            "models": [config.MODELS_DIR / "whisper", config.MODELS_DIR / "faster-whisper", config.MODELS_DIR],
+            "models": [config.MODELS_DIR / "whisper", config.MODELS_DIR / "faster-whisper", config.MODELS_DIR / "qwen", config.MODELS_DIR],
             "logs": [config.LOG_DIR],
             "outputs": [*config.OUTPUT_DIRS.values(), config.OUTPUT_DIR],
         }

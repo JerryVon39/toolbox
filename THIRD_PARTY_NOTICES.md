@@ -23,6 +23,12 @@
 
 开发测试使用 [Playwright](https://github.com/microsoft/playwright-python/blob/main/LICENSE)。一键测试脚本使用 [Node.js](https://github.com/nodejs/node/blob/main/LICENSE) 检查 JavaScript 语法。
 
+## 可选 Qwen 语音组件
+
+2.9.1 的 Core 和 Whisper 仅包含调用代码与下载清单。选择 Qwen 后，须在模型管理确认安装或导入。[Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) 和 [Qwen3-ForcedAligner 0.6B](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B) 的模型卡标注 Apache-2.0，固定版本及文件摘要见 [权重清单](toolbox/qwen-assets.json)。
+
+[CPU 运行库](toolbox/qwen-runtime.json)从 PyPI 获取原始 wheel，用于本机离线推理。包含 qwen-asr、Transformers、PyTorch、NumPy、SciPy、faster-whisper、CTranslate2、PyAV 等，保留各 wheel 内附的许可和声明。可选 [CUDA 版 PyTorch](toolbox/qwen-cuda.json) 来自 PyTorch 官方下载站，包含独立许可的 NVIDIA 组件。权重和 wheel 不随本项目的公开附件再分发。
+
 ## 外部引擎与 Windows 构建
 
 | 组件 | 集成方式 | 许可证与条款 |

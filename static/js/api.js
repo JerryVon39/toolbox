@@ -21,6 +21,18 @@ const desktop = window.location.origin === DESKTOP_ORIGIN;
 const NETWORK_MESSAGE = desktop ? "无法连接桌面后端，请重新启动 Toolbox。"
   : "无法连接后端服务，请确认 app.py 已启动，然后刷新页面。";
 const UPLOAD_CHUNK = 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const UPLOAD_LIMIT_MESSAGE = "每次提交的文件合计不能超过 500 MiB，含表单的请求不能超过 501 MiB。";
+
+function checkUpload(form) {
+  let total = 0;
+  for (const value of form.values()) {
+    if (value instanceof Blob) total += value.size;
+    if (total > MAX_UPLOAD_BYTES) {
+      throw new ApiError(UPLOAD_LIMIT_MESSAGE, { status: 413, code: "file_too_large" });
+    }
+  }
+}
 
 function attachMessage(data, envelope) {
   if (data && typeof data === "object" && envelope && envelope.message) {
@@ -38,7 +50,7 @@ function attachMessage(data, envelope) {
 function messageFor(status, payload) {
   if (payload && payload.error) return payload.error;
   if (status === 0) return NETWORK_MESSAGE;
-  if (status === 413) return "文件超过 500 MB 上限，请压缩或截取后再试。";
+  if (status === 413) return UPLOAD_LIMIT_MESSAGE;
   if (status === 404) return "接口或文件不存在（HTTP 404）。";
   if (status === 405) return "请求方式不被支持（HTTP 405）。";
   return "请求失败（HTTP " + status + "）。请稍后重试。";
@@ -52,6 +64,18 @@ async function parseBody(response) {
   } catch {
     return null;
   }
+}
+
+// Preserve the HTTP status on malformed replies. A 202 with a damaged
+// acknowledgement can still represent a job that is running on the server.
+function readEnvelope(status, payload) {
+  if (status < 200 || status >= 300 || payload?.ok === false) {
+    throw new ApiError(messageFor(status, payload), { status, code: payload?.code });
+  }
+  if (payload?.ok !== true || !Object.hasOwn(payload, "data")) {
+    throw new ApiError("后端返回了非标准响应，请检查后端版本。", { status });
+  }
+  return attachMessage(payload.data, payload);
 }
 
 /**
@@ -71,17 +95,7 @@ export async function requestJSON(path, { method = "GET", body, headers, signal,
     if (err && err.name === "AbortError") throw err;
     throw new ApiError(NETWORK_MESSAGE, { code: "network", cause: err });
   }
-  const payload = await parseBody(response);
-  if (!response.ok || !payload || payload.ok === false) {
-    throw new ApiError(messageFor(response.status, payload), {
-      status: response.status,
-      code: payload && payload.code ? payload.code : "",
-    });
-  }
-  if (!payload || !("data" in payload)) {
-    throw new ApiError("后端返回了非标准响应，请检查后端版本。", { status: response.status });
-  }
-  return attachMessage(payload.data, payload);
+  return readEnvelope(response.status, await parseBody(response));
 }
 
 export function getJSON(path, options = {}) {
@@ -119,7 +133,11 @@ async function tryNativeUpload(path, form, key, { signal, onProgress, onUploaded
       }
     }
   };
-  const cancel = () => acknowledge(false);
+  const cancel = () => {
+    acknowledge(false);
+    // Aborting WebView2's fetch alone cannot stop the host's file copy.
+    host.postMessage({ kind: "toolbox-upload-cancel", key });
+  };
   host.addEventListener("message", onMessage);
   signal?.addEventListener("abort", cancel, { once: true });
   let timer;
@@ -133,9 +151,24 @@ async function tryNativeUpload(path, form, key, { signal, onProgress, onUploaded
         resolve(false);
       }
     });
+    clearTimeout(timer);
     signal?.throwIfAborted();
     if (!accepted) return null;
-    return await fetch(path, { method: "POST", signal, headers: { "X-Toolbox-Native-Upload": key } });
+    // Keep the response channel open for background jobs. After the pipe's
+    // commit frame the caller needs the real task ID to cancel and poll it.
+    // A completed preflight upload may already have a temporary file lease.
+    // Read its ID so a cancelled or replaced selection can release it.
+    const startsTask = path === "/api/transcribe" || path.endsWith("/jobs") || path === "/api/ffmpeg/preflight";
+    const response = await fetch(path, {
+      method: "POST", signal: startsTask ? undefined : signal, headers: { "X-Toolbox-Native-Upload": key },
+    });
+    if (response.status === 409 && signal?.aborted) {
+      const payload = await parseBody(response.clone());
+      if (["native_upload_cancelled", "native_upload_missing"].includes(payload?.code)) {
+        throw new DOMException("Upload cancelled", "AbortError");
+      }
+    }
+    return response;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
@@ -144,6 +177,7 @@ async function tryNativeUpload(path, form, key, { signal, onProgress, onUploaded
 }
 
 export async function fetchMultipart(path, form, { signal, onProgress, onUploaded } = {}) {
+  checkUpload(form);
   if (!desktop) return fetch(path, { method: "POST", body: form, signal });
 
   const key = crypto.randomUUID().replaceAll("-", "");
@@ -168,8 +202,11 @@ export async function fetchMultipart(path, form, { signal, onProgress, onUploade
     "%" + char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
 
   async function flush() {
+    // Finish the current bounded PUT before deleting its staging file. An
+    // interrupted WebView2 fetch can otherwise write *after* the DELETE.
+    signal?.throwIfAborted();
     const response = await fetch(staging, {
-      method: "PUT", signal,
+      method: "PUT",
       headers: { "Content-Type": "application/octet-stream", "X-Toolbox-Offset": String(sent) },
       body: packet.subarray(0, buffered),
     });
@@ -180,6 +217,7 @@ export async function fetchMultipart(path, form, { signal, onProgress, onUploade
     sent += buffered;
     buffered = 0;
     if (expected) onProgress?.(Math.min(0.99, sent / expected));
+    signal?.throwIfAborted();
   }
 
   async function append(bytes) {
@@ -227,7 +265,7 @@ export async function fetchMultipart(path, form, { signal, onProgress, onUploade
     if (!response.ok) void fetch(staging, { method: "DELETE" }).catch(() => {});
     return response;
   } catch (error) {
-    void fetch(staging, { method: "DELETE" }).catch(() => {});
+    await fetch(staging, { method: "DELETE" }).catch(() => {});
     if (error instanceof ApiError || error.name === "AbortError") throw error;
     throw new ApiError(NETWORK_MESSAGE, { code: "network", cause: error });
   }
@@ -240,14 +278,11 @@ export async function fetchMultipart(path, form, { signal, onProgress, onUploade
 export function uploadXHR(path, formData, { onProgress, onUploaded, signal } = {}) {
   if (desktop) {
     return fetchMultipart(path, formData, { onProgress, onUploaded, signal }).then(async (response) => {
-      const payload = await parseBody(response);
-      if (!response.ok || !payload || payload.ok === false) {
-        throw new ApiError(messageFor(response.status, payload), { status: response.status, code: payload?.code });
-      }
-      return "data" in payload ? attachMessage(payload.data, payload) : payload;
+      return readEnvelope(response.status, await parseBody(response));
     });
   }
   return new Promise((resolve, reject) => {
+    checkUpload(formData);
     const xhr = new XMLHttpRequest();
     let settled = false;
 
@@ -255,12 +290,6 @@ export function uploadXHR(path, formData, { onProgress, onUploaded, signal } = {
       if (settled) return;
       settled = true;
       reject(error);
-    }
-
-    function succeed(data, payload) {
-      if (settled) return;
-      settled = true;
-      resolve(attachMessage(data, payload));
     }
 
     xhr.open("POST", path);
@@ -284,14 +313,13 @@ export function uploadXHR(path, formData, { onProgress, onUploaded, signal } = {
       } catch {
         payload = null;
       }
-      if (xhr.status >= 200 && xhr.status < 300 && payload && payload.ok !== false) {
-        if (payload && "data" in payload) succeed(payload.data, payload);
-        else succeed(payload, null);
-      } else {
-        fail(new ApiError(messageFor(xhr.status, payload), {
-          status: xhr.status,
-          code: payload && payload.code ? payload.code : "",
-        }));
+      if (settled) return;
+      try {
+        const data = readEnvelope(xhr.status, payload);
+        settled = true;
+        resolve(data);
+      } catch (error) {
+        fail(error);
       }
     });
     xhr.addEventListener("error", () =>
@@ -380,6 +408,7 @@ export async function pollTranscribe(taskId, { onUpdate, signal, interval = 900 
       if (!data.result) throw new ApiError("转写完成但没有返回结果内容，请重试。");
       return data.result;
     }
+    if (data.status === "cancelled") throw new ApiError("转写已取消", { code: "task_cancelled" });
     if (typeof onUpdate === "function") onUpdate(data);
     if (Date.now() - startedAt > maxMs) {
       throw new ApiError("转写等待超过 40 分钟，已停止查询。请检查任务是否仍在运行。");
@@ -422,7 +451,7 @@ export function clearHistory() {
 
 /** GET /api/storage → 存储统计（fields/categories/history/uploads/total）。 */
 export function fetchStorage() {
-  return getJSON("/api/storage");
+  return getJSON("/api/storage", { cache: "no-store" });
 }
 
 /**
@@ -440,10 +469,10 @@ async function notifyDeletedOutputs(request, selectFiles) {
   return data;
 }
 
-export function cleanStorage(targets, orphanIds) {
+export function cleanStorage(targets, orphanIds, previewId) {
   const list = Array.isArray(targets) ? targets.filter(Boolean) : [];
   return notifyDeletedOutputs(
-    postJSON("/api/storage/clean", { targets: list, orphan_ids: orphanIds }),
+    postJSON("/api/storage/clean", { targets: list, orphan_ids: orphanIds, preview_id: previewId }),
     (data) => data.deleted_outputs,
   );
 }

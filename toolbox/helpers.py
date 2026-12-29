@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import math
 import mimetypes
 import re
@@ -53,7 +54,7 @@ def tool_route(fn):
             raise  # 413/404 等 HTTP 错误交给 Flask 错误处理器，不能吞成 500
         except ToolError as exc:
             return fail(exc.message, exc.code, exc.status)
-        except Exception as exc:  # noqa: BLE001 - 兜底，避免 HTML 错误页
+        except Exception:  # noqa: BLE001 - 兜底，避免 HTML 错误页
             try:
                 current_app.logger.exception("未处理异常：%s", request.path)
             except Exception:  # pragma: no cover - 日志失败也绝不能再抛
@@ -83,23 +84,17 @@ def now_iso() -> str:
 
 def fmt_srt(seconds: float) -> str:
     """秒 → SRT 时间戳 HH:MM:SS,mmm"""
-    h = int(seconds // 3600)
-    m = int(seconds % 3600 // 60)
-    s = int(seconds % 60)
-    ms = int(round((seconds - int(seconds)) * 1000))
-    if ms >= 1000:
-        ms = 999
+    whole, ms = divmod(math.floor(max(0, seconds) * 1000 + 0.5), 1000)
+    minutes, s = divmod(whole, 60)
+    h, m = divmod(minutes, 60)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 def fmt_txt(seconds: float) -> str:
     """秒 → 可读时间戳 HH:MM:SS.cc"""
-    h = int(seconds // 3600)
-    m = int(seconds % 3600 // 60)
-    s = int(seconds % 60)
-    cs = int(round((seconds - int(seconds)) * 100))
-    if cs >= 100:
-        cs = 99
+    whole, cs = divmod(math.floor(max(0, seconds) * 100 + 0.5), 100)
+    minutes, s = divmod(whole, 60)
+    h, m = divmod(minutes, 60)
     return f"{h:02d}:{m:02d}:{s:02d}.{cs:02d}"
 
 
@@ -203,6 +198,7 @@ _MIME_TYPES = {
     "csv": "text/csv",
     "tsv": "text/tab-separated-values",
     "srt": "text/plain",
+    "vtt": "text/vtt",
     "rst": "text/x-rst",
     "tex": "text/x-tex",
     "latex": "text/x-tex",
@@ -226,17 +222,65 @@ def display_encoding(name: str) -> str:
 
 # ── 文本解码 ───────────────────────────────────────────────
 
-_DECODE_ORDER = ("utf-8-sig", "utf-8", "gbk", "gb18030", "shift-jis", "big5", "latin-1")
+_UNICODE_BOMS = (
+    (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+)
 
 
-def decode_bytes(data: bytes) -> tuple[str, str]:
-    """按常见编码依次尝试解码文本，返回 (文本, 实际编码)。"""
-    for encoding in _DECODE_ORDER:
+def decode_legacy(data: bytes, *, preview: bool = False) -> tuple[str, str]:
+    """Lossless decoding alone doesn't distinguish common East Asian encodings."""
+    match = None
+    choices = []
+    start = 0
+    for encoding in ("gb18030", "shift-jis", "big5"):
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if match is None:
+            match = (text, encoding)
+        elif match[0] != text:
+            if not choices:
+                # Show nearby text, not a long ASCII header. Keep at most two full
+                # decoded copies in memory, even if all three codecs are valid.
+                start = max(0, next((i for i, (a, b) in enumerate(zip(match[0], text)) if a != b),
+                                    min(len(match[0]), len(text))) - 6)
+                choices.append((display_encoding(match[1]), match[0][start:start + 36]))
+            choices.append((display_encoding(encoding), text[start:start + 36]))
+        del text
+    if choices:
+        examples = [f"{label}「{sample}」" if preview else label for label, sample in choices]
+        raise ToolError("文件可按多种编码解读，结果不同。请指定原始编码后重试。" + " 或 ".join(examples),
+                        "ambiguous_encoding", 400)
+    if match is None:
+        raise ToolError("无法自动识别编码，请手动指定原始编码。", "unknown_encoding", 400)
+    return match
+
+
+def decode_bytes(data: bytes, *, strict: bool = False) -> tuple[str, str]:
+    """Prefer an explicit Unicode signature. Never guess ambiguous conversion input."""
+    for bom, encoding in _UNICODE_BOMS:
+        if data.startswith(bom):
+            try:
+                return data.decode(encoding), encoding
+            except UnicodeError as exc:
+                raise ToolError("文件编码标记与内容不符，请检查原文件。", "decode_failed", 400) from exc
+    if strict and b"\0" in data:
+        raise ToolError("文件含空字节，请指定 UTF-16 等原始编码后重试。", "unknown_encoding", 400)
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    if strict:
+        return decode_legacy(data, preview=True)
+    for encoding in ("gbk", "gb18030", "shift-jis", "big5"):
         try:
             return data.decode(encoding), encoding
-        except (UnicodeDecodeError, LookupError):
+        except UnicodeDecodeError:
             continue
-    return data.decode("utf-8", errors="replace"), "utf-8"
+    return data.decode("latin-1"), "latin-1"
 
 
 def detect_encoding(data: bytes) -> str:
@@ -258,7 +302,7 @@ _register_kinds("png jpg jpeg webp gif bmp tif tiff svg ico avif", "image")
 _register_kinds("mp3 wav flac ogg m4a aac opus wma aiff aif mka", "audio")
 _register_kinds("mp4 webm mkv mov avi wmv m4v", "video")
 _register_kinds("pdf doc docx odt epub rst md markdown html htm tex latex", "document")
-_register_kinds("txt csv json srt tsv log xml yaml yml", "text")
+_register_kinds("txt csv json srt vtt tsv log xml yaml yml", "text")
 _register_kinds("zip", "archive")
 
 

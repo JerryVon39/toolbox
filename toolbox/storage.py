@@ -7,17 +7,19 @@ import contextlib
 import json
 import logging
 import os
+import re
 import threading
 import time
+import unicodedata
 from datetime import datetime
-from uuid import uuid4
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import quote
+from uuid import uuid4
 
 from flask import current_app, send_file
 
-from . import config
+from . import config, output_guard, ownership
 from .helpers import (
     ToolError,
     clean_basename,
@@ -69,6 +71,7 @@ def output_path(category: str, filename: str) -> Path:
 # Each server owns a private work directory until it exits. An OS-held lock
 # distinguishes work abandoned by another process from work still in progress.
 _WORK_LOCK = threading.Lock()
+_OUTPUT_LOCK = threading.Lock()
 _WORK_DIRS = {}
 _WORKSPACE = ".toolbox-work"
 _LEASE = ".lease"
@@ -172,16 +175,46 @@ def pending_output_path(category: str, filename: str) -> Path:
     return _work_dir(config.OUTPUT_DIR) / target.name
 
 
-def publish_output(category: str, path: Path) -> dict[str, Any]:
+def batch_index(form) -> int | None:
+    """The batch supplies only the one-based queue position, never a download path."""
+    value = form.get("batch_index")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[1-9]|1[0-9]|20)", value):
+        raise ToolError("批次序号必须为 1 到 20 的整数。", "invalid_batch_index", 400)
+    return int(value)
+
+
+def _download_label(source, suffix, index=None):
+    # Keep international names but discard path components, control characters,
+    # directional overrides, Windows device names and trailing dots/spaces.
+    stem = Path(clean_basename(source)).stem
+    stem = "".join(
+        "_" if c in '<>:"/\\|?*' or unicodedata.category(c) in {"Cc", "Cf", "Cs"} else c
+        for c in unicodedata.normalize("NFC", stem)
+    )
+    stem = stem.strip(" .") or "file"
+    if index is not None:
+        stem = f"{index:02d}-{stem}"
+    elif re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", stem.split(".")[0].rstrip()):
+        stem = "_" + stem
+    return stem.encode("utf-8")[:160].decode("utf-8", "ignore").rstrip(" .") + suffix
+
+
+def publish_output(category: str, path: Path, *, source_name=None, batch_index=None) -> dict[str, Any]:
     target = output_path(category, path.name)
     entry = _file_entry(category, path)
-    path.replace(target)
-    from . import ownership
-    if target.parent in config.OUTPUT_DIRS.values() and config.DATA_DIR in target.parents:
-        try:
-            ownership.record(target, "outputs")
-        except (OSError, ToolError):
-            _logger.warning("无法记录输出归属，卸载时将保留该文件。")
+    label = None
+    if source_name and (batch_index is not None or (category == "transcriptions" and target.suffix == ".srt")):
+        label = _download_label(source_name, target.suffix, batch_index)
+        entry["download_name"] = label
+    with _OUTPUT_LOCK:
+        path.replace(target)
+        if target.parent in config.OUTPUT_DIRS.values() and config.DATA_DIR in target.parents:
+            try:
+                ownership.record(target, "outputs", **({"download_name": label} if label else {}))
+            except (OSError, ToolError):
+                _logger.warning("无法记录输出归属，卸载时将保留该文件。")
     return entry
 
 
@@ -273,6 +306,33 @@ def preview_for_file(entry: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": ptype, "url": entry.get("inline_url", "")}
 
 
+def output_available(entry) -> bool:
+    """Use the same existence check for live tasks, detail pages and history."""
+    if not isinstance(entry, dict):
+        return False
+    if not entry.get("category"):
+        return entry.get("available") is not False  # Legacy entries without a local category.
+    try:
+        return resolve_output_file(entry["category"], entry.get("name")).is_file()
+    except (OSError, ToolError):
+        return False
+
+
+def available_result(result, missing_message):
+    """Never mutate the registered task. Re-check the current files on each poll."""
+    files = result.get("files") or []
+    available = [entry for entry in files if output_available(entry)]
+    if len(available) == len(files):
+        return result
+    if not available:
+        raise ToolError(missing_message, "file_not_found", 404)
+    visible = {f.get("inline_url") for f in available}
+    result = dict(result, files=available)
+    if result.get("preview") and result["preview"].get("url") not in visible:
+        result["preview"] = preview_for_file(available[0])
+    return result
+
+
 def result_data(
     kind: str,
     *,
@@ -316,6 +376,14 @@ def file_response(category: str, name: str, download: bool = False, *, download_
     if not candidate.is_file():
         raise ToolError("文件不存在，可能已被清理。", "file_not_found", 404)
 
+    if download and category in {"conversions", "transcriptions"}:
+        # The receipt outlives both the one-hour task and 100-entry history.
+        # Only apply its label to the exact published file and extension.
+        record = ownership.lookup(candidate, "outputs")
+        label = record.get("download_name") if record else None
+        if (isinstance(label, str) and label == _download_label(label, candidate.suffix)
+                and record["files"].get(".") and record["files"]["."] == ownership.identity(candidate)):
+            download_name = label
     mime = guess_mime(candidate.name)
     response = send_file(
         str(candidate),
@@ -591,6 +659,7 @@ def record_history(
     files: list[dict[str, Any]] | None = None,
     meta: list[dict[str, Any]] | None = None,
     preview_type: str | None = None,
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """追加一条历史记录（失败只记日志，不影响接口成功）。"""
     files = files or []
@@ -612,6 +681,8 @@ def record_history(
         "meta": meta,
         "preview_type": preview_type,
     }
+    if warnings:
+        entry["warnings"] = list(warnings)
     try:
         return history_store.append(entry)
     except Exception:  # noqa: BLE001 - 历史失败不能影响主流程
@@ -698,17 +769,42 @@ def _iter_category_entries(category: str) -> list[Path]:
     return entries
 
 
-def _scan_category(category: str) -> tuple[int, int]:
-    """统计单个分类目录：文件数 / 总字节数。"""
-    files = 0
-    total = 0
+# Each window confirms its own immutable selection. Never use "the most recent"
+# preview across windows, or fall back to deleting the current directory.
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEWS = {}
+_PREVIEW_TTL = 15 * 60
+
+
+def _scan_category(category: str):
+    snapshot = {}
     for path in _iter_category_entries(category):
         try:
-            total += path.stat().st_size
-            files += 1
+            snapshot[path] = output_guard.fingerprint(path)
         except OSError:
             continue
-    return files, total
+    return snapshot
+
+
+def _save_preview(snapshot):
+    key = uuid4().hex
+    now = time.monotonic()
+    with _PREVIEW_LOCK:
+        while _PREVIEWS:
+            first = next(iter(_PREVIEWS))
+            if len(_PREVIEWS) < 16 and _PREVIEWS[first][0] > now:
+                break
+            _PREVIEWS.pop(first)
+        _PREVIEWS[key] = (now + _PREVIEW_TTL, snapshot)
+    return key
+
+
+def _take_preview(key):
+    with _PREVIEW_LOCK:
+        saved = _PREVIEWS.pop(key, None) if isinstance(key, str) else None
+    if not saved or saved[0] <= time.monotonic():
+        raise ToolError("清理清单已失效，请刷新存储管理并重新确认。", "preview_expired", 409)
+    return saved[1]
 
 
 def _scan_plain_files(directory: Path) -> tuple[int, int]:
@@ -783,8 +879,10 @@ def storage_summary() -> dict[str, Any]:
     categories: list[dict[str, Any]] = []
     total_files = 0
     total_bytes = 0
+    snapshot = {}
     for category in _STORAGE_CATEGORY_ORDER:
-        files, bytes_ = _scan_category(category)
+        entries = snapshot[category] = _scan_category(category)
+        files, bytes_ = len(entries), sum(item[2] for item in entries.values())
         total_files += files
         total_bytes += bytes_
         categories.append(
@@ -811,6 +909,7 @@ def storage_summary() -> dict[str, Any]:
         fields=fields,
         extra={
             "categories": categories,
+            "preview_id": _save_preview(snapshot),
             "history": {"count": history_count, "missing": _history_missing_count(items)},
             "uploads": {
                 "files": upload_files,
@@ -839,16 +938,29 @@ def _delete_plain_file(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
-def _clear_category(category: str) -> tuple[list[str], int]:
-    """清空单个分类目录下的普通文件（保留目录与 .history.json）。"""
+def _clear_category(category: str, confirmed) -> tuple[list[str], int, int]:
+    """Only unlink previously shown, unchanged, unshared regular files."""
     deleted_names = []
     deleted_bytes = 0
-    for path in _iter_category_entries(category):
-        files, bytes_ = _delete_plain_file(path)
-        if files:
+    for path, expected in confirmed.items():
+        with _OUTPUT_LOCK:
+            try:
+                if (path.parent != _checked_category_dir(category)
+                        or not ownership.plain(config.OUTPUT_DIRS[category])
+                        or not ownership.plain(path)
+                        or not output_guard.delete_confirmed(path, expected)):
+                    continue
+            except OSError:
+                continue
             deleted_names.append(path.name)
-        deleted_bytes += bytes_
-    return deleted_names, deleted_bytes
+            deleted_bytes += expected[2]
+            try:
+                receipt = ownership.receipt(path, "outputs")
+                if ownership.plain(receipt):
+                    receipt.unlink()
+            except OSError:
+                _logger.warning("无法移除已删除成品的登记信息。")
+    return deleted_names, deleted_bytes, len(confirmed) - len(deleted_names)
 
 
 def _clear_temporary_files(directory: Path, *, ignore: set[str]) -> tuple[int, int]:
@@ -942,7 +1054,7 @@ def _normalize_clean_targets(targets: Any) -> list[str]:
     return normalized
 
 
-def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
+def clean_storage(targets: Any, orphan_ids: Any = None, *, preview_id=None) -> dict[str, Any]:
     """POST /api/storage/clean：按目标清理输出/上传/历史/孤儿文件。"""
     selected = _normalize_clean_targets(targets)
     if orphan_ids is not None and (
@@ -952,6 +1064,8 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
     candidates = set(orphan_ids or ())
     if "orphans" in selected and orphan_ids is None:
         candidates = {entry["id"] for entry in orphan_candidates()}
+    preview = _take_preview(preview_id) if any(t in _STORAGE_CATEGORY_ORDER for t in selected) else {}
+    skipped = 0
     deleted_files = 0
     deleted_bytes = 0
     deleted_outputs = []
@@ -966,7 +1080,8 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
             ) from exc
     for target in selected:
         if target in _STORAGE_CATEGORY_ORDER:
-            names, bytes_ = _clear_category(target)
+            names, bytes_, kept = _clear_category(target, preview[target])
+            skipped += kept
             files = len(names)
             deleted_outputs.extend({"category": target, "name": name} for name in names)
         elif target == "uploads":
@@ -993,7 +1108,9 @@ def clean_storage(targets: Any, orphan_ids: Any = None) -> dict[str, Any]:
         {"label": "释放空间", "value": _human_size(deleted_bytes)},
         {"label": "保留历史", "value": f"{remaining} 条"},
     ]
-    return result_data("fields", fields=fields, extra={"categories": [], "deleted_outputs": deleted_outputs})
+    return result_data("fields", fields=fields, extra={
+        "categories": [], "deleted_outputs": deleted_outputs, "skipped_outputs": skipped,
+    })
 
 
 def resolve_output_file(category: str, name: str) -> Path:

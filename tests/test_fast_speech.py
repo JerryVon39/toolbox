@@ -9,8 +9,98 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from toolbox import cleanup, config, fast_speech as fast, model_manager, ownership, whisper_service
+from toolbox import cleanup, config, fast_speech as fast, model_manager, ownership, speech_segments, whisper_service
 from toolbox.helpers import ToolError
+
+
+class SpeechSegmentation(unittest.TestCase):
+    def test_digital_silence_skips_inference(self):
+        audio, infer = Mock(), Mock()
+        audio.any.return_value = False
+        for split in (False, True):
+            result = speech_segments.recognize(audio, infer, "zh", split)
+            self.assertEqual(result, dict(text="", segments=[], language="zh"))
+        infer.assert_not_called()
+
+    def test_short_pause_and_short_tail_are_not_split(self):
+        for active in ([*range(200), *range(230, 500)], [*range(200), *range(240, 260)],
+                       [*range(50), *range(110, 510)], [], [1]):
+            self.assertEqual(list(speech_segments._cuts(active)), [])
+
+    def test_stronger_pause_wins_if_short_phrase_precedes_language_switch(self):
+        active = [*range(350), *range(395, 475), *range(570, 790)]
+        self.assertEqual(list(speech_segments._cuts(active)), [(475, 570)])
+        samples = Mock()
+        samples.__getitem__ = Mock(return_value=Mock())
+        samples.__getitem__.return_value.any.return_value = False
+        self.assertEqual(speech_segments._boundary(samples, 475, 570), 560 * speech_segments.FRAME)
+
+    def test_optional_split_preserves_absolute_timeline_and_language_lock(self):
+        class Samples:
+            def __len__(self):
+                return 9 * speech_segments.RATE
+
+            def __getitem__(self, key):
+                return key
+
+            def any(self):
+                return True
+
+        audio = Samples()
+        infer = Mock(return_value={"text": "whole"})
+        whole = speech_segments.recognize(audio, infer, None, False)
+        self.assertEqual(whole["text"], "whole")
+        self.assertTrue(whole["timing_adjusted"])
+        self.assertEqual(whole["segments"], [dict(start=0, end=9, text="whole")])
+        infer.assert_called_once_with(audio)
+        for language in (None, "zh"):
+            infer = Mock(side_effect=[
+                dict(text="你好", language="zh", segments=[dict(text="你好", start=-1, end=10)]),
+                dict(text="Hello", language="en", segments=[dict(text="Hello", start=.5, end=7)]),
+            ])
+            with patch.object(speech_segments, "_active_frames", return_value=[*range(200), *range(250, 450)]), \
+                    patch.object(speech_segments, "_boundary", return_value=72000):
+                result = speech_segments.recognize(audio, infer, language, True)
+            self.assertEqual([c.args[0] for c in infer.call_args_list], [slice(0, 72000), slice(72000, 144000)])
+            self.assertEqual(result["language"], language or "zh, en")
+            self.assertEqual(result["text"], "你好\nHello")
+            self.assertEqual([(s["start"], s["end"]) for s in result["segments"]], [(0, 4.5), (5, 9)])
+
+    def test_clipped_words_survive_txt_and_srt_in_their_own_chunk(self):
+        from toolbox.blueprints.transcribe import _render_transcript_outputs
+
+        audio = Mock()
+        audio.__len__ = Mock(return_value=9 * speech_segments.RATE)
+        audio.__getitem__ = Mock()
+        infer = Mock(side_effect=[
+            dict(language="en", text="first tail", segments=[
+                dict(start=0, end=4, text="first"), dict(start=4.8, end=5.1, text="tail")]),
+            dict(language="zh", text="下一句", segments=[]),
+        ])
+        with patch.object(speech_segments, "_active_frames", return_value=[*range(200), *range(250, 450)]), \
+                patch.object(speech_segments, "_boundary", return_value=76800):
+            result = speech_segments.recognize(audio, infer, None, True)
+        self.assertTrue(result["timing_adjusted"])
+        self.assertEqual(result["segments"], [
+            dict(start=0, end=4, text="first tail"), dict(start=4.8, end=9, text="下一句")])
+        txt, srt, empty = _render_transcript_outputs(result["text"], result["segments"], 9)
+        self.assertFalse(empty)
+        for output in (txt, srt):
+            self.assertEqual(output.count("first tail"), 1)
+            self.assertEqual(output.count("下一句"), 1)
+
+    def test_missing_overlapping_and_partial_timestamps(self):
+        result = dict(text="one two three four", segments=[
+            dict(text="one"), dict(start=-1, end=2, text="two"),
+            dict(start=1, end=1.9, text="three"), dict(start=1.5, end=8, text="four")])
+        _, rows, adjusted = speech_segments._timed_rows(result, 5, 9)
+        self.assertTrue(adjusted)
+        self.assertEqual(rows, [dict(start=5, end=7, text="one two three"),
+                                dict(start=7, end=9, text="four")])
+        result["text"] += " missing"
+        _, rows, adjusted = speech_segments._timed_rows(result, 5, 9)
+        self.assertTrue(adjusted)
+        self.assertEqual(rows, [dict(start=5, end=9, text=result["text"])])
 
 
 class AcceleratedSpeech(unittest.TestCase):
@@ -73,9 +163,11 @@ class AcceleratedSpeech(unittest.TestCase):
         stages = []
         success = SimpleNamespace(returncode=0, stdout=json.dumps({"device": "cpu", "text": "speech"}))
         with patch.object(fast, "worker", side_effect=[SimpleNamespace(returncode=1), success]) as run:
-            result = whisper_service.transcribe_file("x.wav", fast.MODEL, stage_callback=stages.append, device="cuda")
+            result = whisper_service.transcribe_file("x.wav", fast.MODEL, stage_callback=stages.append,
+                                                     device="cuda", split=True)
         self.assertTrue(result["fallback"])
         self.assertEqual([call.args[3] for call in run.call_args_list], ["cuda", "cpu"])
+        self.assertTrue(all(call.kwargs["split"] for call in run.call_args_list))
         self.assertIn("cpu_fallback", stages)
         with self.assertRaises(ToolError):
             fast.validate("other")

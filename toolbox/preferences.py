@@ -5,11 +5,17 @@ import os
 import re
 import tempfile
 import threading
+from uuid import uuid4
 
 from . import config
 
 _lock = threading.Lock()
 _tool_key = re.compile(r"params\.[a-z][a-z0-9-]{0,39}")
+_draft_keys = {"params.qrcode", "params.markdown"}
+
+
+class DraftConflict(Exception):
+    """A different window updated or cleared the saved draft."""
 
 
 def read():
@@ -22,6 +28,13 @@ def read():
 
 
 def valid(key, value):
+    if key in _draft_keys:
+        # Legacy clients wrote every keystroke as a parameter. Require explicit
+        # consent on new writes. An empty object clears a previous draft.
+        return isinstance(value, dict) and (not value or (
+            set(value) == {"remember_text", "text"} and value["remember_text"] == "1"
+            and isinstance(value["text"], str)
+        ))
     if key == "theme":
         return value in ("light", "dark")
     if key == "favorites":
@@ -36,7 +49,7 @@ def valid(key, value):
     )
 
 
-def save(key, value, *, only_if_missing=False):
+def save(key, value, *, only_if_missing=False, revision=None):
     path = config.DATA_DIR / "preferences.json"
     with _lock:
         values = read()
@@ -44,6 +57,12 @@ def save(key, value, *, only_if_missing=False):
             return
         if key not in values and len(values) >= 64:
             raise ValueError("Too many preference entries")
+        if key in _draft_keys:
+            old = values.get(key)
+            if revision != (old.get("revision") if isinstance(old, dict) else None):
+                raise DraftConflict()
+            if value:
+                value = dict(value, revision=uuid4().hex)
         values[key] = value
         temp_path = None
         try:
@@ -54,6 +73,8 @@ def save(key, value, *, only_if_missing=False):
                 json.dump(values, stream, ensure_ascii=True)
             os.replace(temp_path, path)
             temp_path = None
+            if key in _draft_keys:
+                return value.get("revision")
         finally:
             if temp_path is not None:
                 os.unlink(temp_path)
