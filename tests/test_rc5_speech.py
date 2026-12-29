@@ -36,7 +36,7 @@ class Isolated(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        root = self.root = Path(folder.name)
+        root = self.root = Path(folder.name).resolve()
         output = root / "output"
         history = output / ".history.json"
         for change in (

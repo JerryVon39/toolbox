@@ -25,12 +25,30 @@ def target(root, role):
     return root / "components" / ("qwen-" + role + "-" + SPEC[role]["revision"][:12])
 
 
+def _physical_directory(folder):
+    # resolve() also expands Windows 8.3 names such as RUNNER~1. Inspect each
+    # directory itself so a different spelling is allowed but links are not.
+    if ".." in folder.parts:
+        return False
+    for part in (*reversed(folder.parents), folder):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            return True  # A new installation may create the remaining directories.
+        except OSError:
+            return False
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+    return True
+
+
 def validate(folder, role):
     """Only a complete pinned set is usable. No extra Python files or alternate weights."""
     # The isolated inference interpreter has no application dependencies.
     folder = folder.absolute()
     required = SPEC[role]["files"]
-    if (folder.resolve() != folder or not folder.is_dir()
+    if (not _physical_directory(folder) or not folder.is_dir()
             or {p.name for p in folder.iterdir()} - {RECEIPT} != set(required)):
         raise ValueError(f"Unexpected or missing files in {folder}")
     for name, spec in required.items():
@@ -133,8 +151,9 @@ def main():
     root = args.root.absolute()
     if args.source and args.action != "install":
         parser.error("--source is for offline installation only")
-    if root.resolve() != root or root == Path(root.anchor) or ".." in root.parts:
+    if not _physical_directory(root) or root == Path(root.anchor):
         parser.error("Choose a physical folder, not a link or volume root")
+    root = root.resolve()  # Keep the receipt stable across short and long path spellings.
     spec = SPEC[args.role]
     print(args.action, target(root,args.role))
     print(spec["source"], spec["revision"], spec["license"], sum(v["size"] for v in spec["files"].values()), "bytes")

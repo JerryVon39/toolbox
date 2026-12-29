@@ -13,7 +13,9 @@ class Workbench(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        # Match config._resolve_data_dir(): Windows TEMP can use an 8.3 alias.
+        # Receipts and the cleanup preview must see the same spelling.
+        root = Path(temp.name).resolve()
         output = root / "output"
         history = output / ".history.json"
         for p in (patch.multiple(config, IS_PACKAGED=False, DATA_DIR=root, OUTPUT_DIR=output, HISTORY_FILE=history,

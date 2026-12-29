@@ -15,7 +15,8 @@ class Results(unittest.TestCase):
     def setUp(self):
         resources = ExitStack()
         self.addCleanup(resources.close)
-        root = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        # Use the same canonical data root as config._resolve_data_dir on Windows.
+        root = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         output = root / "output"
         history = output / ".history.json"
         resources.enter_context(patch.multiple(

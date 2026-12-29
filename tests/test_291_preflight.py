@@ -39,7 +39,7 @@ class BatchPreview(unittest.TestCase):
     def setUp(self):
         resources = ExitStack()
         self.addCleanup(resources.close)
-        root = Path(resources.enter_context(tempfile.TemporaryDirectory()))
+        root = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         output = root / "output"
         history = output / ".history.json"
         resources.enter_context(patch.multiple(

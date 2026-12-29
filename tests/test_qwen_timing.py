@@ -1,5 +1,6 @@
 """Offline acceptance rules independent of Torch and the optional Qwen runtime."""
 import hashlib
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -109,6 +110,26 @@ class WeightManagement(unittest.TestCase):
         qwen_assets.remove(self.root, "asr")
         self.assertFalse(folder.exists())
         self.assertEqual(self.original.read_bytes(), b"trial sample")
+
+    def test_short_temp_name_expansion_is_not_a_link(self):
+        folder = self.root / "RUNNER~1" / "input"
+        folder.mkdir(parents=True)
+        (folder / self.name).write_bytes(self.original.read_bytes())
+        # Some Windows volumes disable 8.3 creation. Simulate only the expanded
+        # spelling and leave the real directory and file checks in place.
+        with patch.object(Path, "resolve", return_value=self.root / "Runner Admin" / "input"):
+            verify(folder, "asr")
+
+    def test_reparse_parent_is_rejected_before_weight_validation(self):
+        original = Path.lstat
+
+        def inspect(path):
+            if path == self.root:
+                return Mock(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return original(path)
+
+        with patch.object(Path, "lstat", inspect), self.assertRaises(ValueError):
+            verify(self.source, "asr")
 
     def test_replaced_or_extra_files_block_removal(self):
         folder = qwen_assets.install(self.root, "asr", self.source)
