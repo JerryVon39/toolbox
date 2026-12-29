@@ -1,4 +1,4 @@
-"""Receipts for files created by Toolbox. Never recurse into a directory on removal."""
+"""Receipts for files created by Toolbox. Only remove verified inventory entries."""
 from __future__ import annotations
 
 import hashlib
@@ -48,7 +48,17 @@ def receipt(path, group):
 def record(path, group, **meta):
     path = path.absolute()
     directory = path.is_dir()
-    files = [p for p in path.rglob("*") if p.is_file()] if directory else [path]
+    files = [path]
+    if directory:
+        files, folders = [], []
+        for entry in path.rglob("*"):
+            if entry.is_dir():
+                folders.append(str(entry.relative_to(path)))
+            else:
+                files.append(entry)
+        meta["folders"] = folders
+        info = path.lstat()
+        meta["root_id"] = [info.st_dev, info.st_ino]
     inventory = {str(p.relative_to(path)) if directory else ".": identity(p) for p in files}
     if not inventory or not all(inventory.values()) or not plain(path):
         raise ToolError("无法确认文件归属，已保留原文件。")
@@ -62,10 +72,11 @@ def valid_root(path, group, directory):
     if group == "components":
         return directory and path.parent == config.COMPONENTS_DIR / "managed"
     if group == "runtime":
-        return directory and path.parent == config.COMPONENTS_DIR and path.name.startswith(("whisper-", "faster-whisper-"))
+        return directory and path.parent == config.COMPONENTS_DIR and path.name.startswith(("whisper-", "faster-whisper-", "qwen-runtime-", "qwen-cuda-"))
     fast = config.MODELS_DIR / "faster-whisper"
     if group == "models" and directory:
-        return path.parent == fast and path.name.startswith("base-")
+        return ((path.parent == fast and path.name.startswith("base-")) or
+                (path.parent == config.MODELS_DIR / "qwen" and path.name.startswith(("qwen-asr-", "qwen-align-"))))
     if directory:
         return False
     if group == "outputs":
@@ -74,7 +85,7 @@ def valid_root(path, group, directory):
     if group == "models":
         return cache and path.name in config.MODEL_FILENAMES.values() and path.parent != config.WHISPER_BUNDLED_DIR
     return (group == "temp" and path.match(".toolbox-*.part") and
-            (cache or path.parent in (fast, config.COMPONENTS_DIR, config.COMPONENTS_DIR / "managed")))
+            (cache or path.parent in (fast, config.MODELS_DIR / "qwen", config.COMPONENTS_DIR, config.COMPONENTS_DIR / "managed")))
 
 
 def read(source, group):
@@ -103,7 +114,87 @@ def records(group):
                 yield data
 
 
-def inspect(data):
+def _inspect_tree(data, *, quick=False, check=None):
+    """Read both sides of the inventory. Missing files can be cleaned up safely.
+
+    An unknown entry, changed object or redirected directory blocks the entire
+    removal. Never descend through an unregistered directory or a reparse point.
+    """
+    root = Path(data["path"])
+    expected = data["files"]
+    folders = data.get("folders")
+    if folders is None:  # RC4 receipts only list files.
+        folders = set()
+        for rel in expected:
+            parent = os.path.dirname(rel)
+            while parent and parent not in folders:
+                folders.add(parent)
+                parent = os.path.dirname(parent)
+    if not isinstance(folders, (list, set)) or not all(isinstance(f, str) for f in folders):
+        return [], [f"{root}（目录登记信息异常）"], []
+    folders = set(folders)
+    ready, directories = [], []
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return [], [], []
+    except OSError as exc:
+        return [], [str(exc)], []
+    if (not stat.S_ISDIR(info.st_mode) or not plain(root)
+            or data.get("root_id", [info.st_dev, info.st_ino]) != [info.st_dev, info.st_ino]):
+        return [], [f"{root}（目录已变化或为链接）"], []
+    pending = [(root, "")]
+    try:
+        while pending:
+            folder, prefix = pending.pop()
+            if check:
+                check()
+            directories.append(folder)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    rel = prefix + entry.name
+                    st = entry.stat(follow_symlinks=False)
+                    if entry.is_symlink() or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        return [], [f"{entry.path}（链接或重定向目录）"], []
+                    if stat.S_ISDIR(st.st_mode) and rel in folders:
+                        pending.append((Path(entry.path), rel + os.sep))
+                        continue
+                    if rel not in expected:
+                        return [], [f"{entry.path}（未登记的文件或目录）"], []
+                    recorded = expected[rel]
+                    if (not stat.S_ISREG(st.st_mode) or not isinstance(recorded, list)
+                            or recorded[2:] != [st.st_size, st.st_mtime_ns]
+                            or (not quick and identity(Path(entry.path)) != recorded)):
+                        return [], [f"{entry.path}（文件已变化或被共享）"], []
+                    # Windows directory enumeration does not supply a reliable
+                    # inode or link count. Only the catalog uses the quick pass.
+                    ready.append((None if quick else Path(entry.path), recorded))
+    except OSError as exc:
+        return [], [str(exc)], []
+    return ready, [], directories
+
+
+def directory_status(path, data, digest=None):
+    """A cheap catalog hint. Removal and inference always recheck identities."""
+    if not path.exists() and not path.is_symlink():
+        return {"installed": False}
+    if not data or not data.get("directory") or (digest and data.get("digest") != digest):
+        return {"installed": False, "needs_repair": True, "repairable": False,
+                    "repair_message": "安装目录没有匹配的登记信息。请检查并移走原目录后重新安装。"}
+    files, issues, _ = _inspect_tree(data, quick=True)
+    if issues:
+        return {"installed": False, "needs_repair": True, "repairable": False,
+                    "repair_message": issues[0] + "。已保留整个目录。请先移走额外文件或恢复原文件，再重试。"}
+    if not files or len(files) != len(data["files"]):
+        return {"installed": False, "needs_repair": True, "repairable": True,
+                    "repair_message": "安装文件缺失。请清理登记的残留文件，再重新安装或导入。"}
+    return {"installed": True}
+
+
+def inspect(data, *, check=None):
+    if data["directory"]:
+        ready, skipped, _ = _inspect_tree(data, check=check)
+        return ready, skipped
     root = Path(data["path"])
     ready, skipped = [], []
     for rel, expected in data["files"].items():
@@ -129,13 +220,43 @@ def inspect(data):
     return ready, skipped
 
 
+def _check_removable(paths):
+    """Check Windows sharing violations before deleting the first package file."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    open_file.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    for path in paths:
+        # DELETE permission, share read/write/delete, OPEN_EXISTING. Open the
+        # reparse point itself and allow directory handles, without writing.
+        handle = open_file(str(path), 0x10000, 7, None, 3, 0x02200000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise PermissionError(f"{path}（文件或目录被占用，或无删除权限）")
+        kernel.CloseHandle(handle)
+        if not os.access(path, os.W_OK) and path.is_file():
+            raise PermissionError(f"{path}（只读文件）")
+
+
 def erase(data):
     root = Path(data["path"])
-    ready, skipped = inspect(data)
-    if skipped and data["directory"]:
-        return 0, skipped
+    if data["directory"]:
+        ready, skipped, parents = _inspect_tree(data)
+        if skipped:
+            return 0, skipped
+        try:
+            _check_removable([*parents, *(p for p, _ in ready)])
+        except OSError as exc:
+            return 0, [str(exc)]
+    else:
+        ready, skipped = inspect(data)
+        parents = []
     freed = 0
-    parents = set()
     for path, expected in ready:
         try:
             if not plain(path) or identity(path) != expected:
@@ -143,12 +264,13 @@ def erase(data):
                 continue
             path.unlink()
             freed += expected[2]
-            if data["directory"]:
-                parents.update(p for p in path.parents if p == root or root in p.parents)
         except OSError as exc:
             skipped.append(str(exc))
-    for folder in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+    for folder in reversed(parents):
         try:
+            if not plain(folder):
+                skipped.append(f"{folder}（目录已变化）")
+                continue
             folder.rmdir()
         except OSError:
             if folder == root:

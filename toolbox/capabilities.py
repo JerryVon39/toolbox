@@ -6,10 +6,12 @@ import copy
 import os
 import platform
 import re
+import tempfile
 import threading
 import time
+from pathlib import Path
 
-from . import components, config, fast_speech, whisper_service
+from . import components, config, fast_speech, qwen_components, whisper_service
 from .helpers import ToolError
 from .subprocess_utils import run
 
@@ -52,6 +54,24 @@ def _run_version(exe: str | None, args: list[str]) -> str:
     return match.group(1) if match else ""
 
 
+def validated_version(key: str, exe: str, flag: str) -> str:
+    """Only advertise Pandoc after a real conversion, even when --version works."""
+    version = _run_version(exe, [flag])
+    if not version or key != "pandoc":
+        return version
+    try:
+        with tempfile.TemporaryDirectory(prefix="toolbox-pandoc-") as directory:
+            source = Path(directory) / "probe.md"
+            source.write_bytes(b"# Toolbox\n")
+            result = run([exe, "-f", "markdown", "-t", "html", str(source)],
+                         timeout=config.TIMEOUT_PROBE, cwd=directory)
+            if result.returncode == 0 and re.search(r"<h1(?:\s[^>]*)?>Toolbox</h1>", result.stdout or ""):
+                return version
+    except (ToolError, OSError):
+        pass
+    return ""
+
+
 def _engine(
     engine_id: str,
     name: str,
@@ -76,11 +96,14 @@ def _engine(
 def _probe_program(name: str, flag: str, hint: str) -> dict:
     key = name.lower()
     exe = _which(key)
-    version = _run_version(exe, [flag]) if exe else ""
+    version = validated_version(key, exe, flag) if exe else ""
     if exe and not version:
-        exe, version = components.fallback(key, exe, lambda path: _run_version(path, [flag]))
+        exe, version = components.fallback(key, exe, lambda path: validated_version(key, path, flag))
     if exe and not version:
-        hint = f"已找到 {name}，但版本检查失败。请检查安装和运行权限后重新检测。"
+        if key == "pandoc":
+            hint = "已找到 Pandoc，但启动或文档转换检查失败。请指定与本机兼容的版本后重新检测。"
+        else:
+            hint = f"已找到 {name}，但版本检查失败。请检查安装和运行权限后重新检测。"
     engine = _engine(key, name, bool(version), version, hint="" if version else hint)
     engine["found"] = bool(exe)
     engine["path"] = exe or components.preferences().get(key, "")
@@ -164,6 +187,7 @@ def _collect_probe_data() -> dict:
         ],
         "whisper": _whisper_block(),
         "fast_ready": fast_speech.ready(),
+        "qwen_ready": qwen_components.ready(),
         "app": {
             "version": config.VERSION,
             "python": platform.python_version(),

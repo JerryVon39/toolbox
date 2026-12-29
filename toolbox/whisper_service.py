@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+from contextlib import ExitStack, contextmanager
 import threading
 import time
 from pathlib import Path
@@ -244,16 +245,38 @@ def switch_model(name: str) -> dict:
 # ── 转写 ───────────────────────────────────────────────────
 
 
+@contextmanager
+def _model_slot(check):
+    if check is None:
+        with _use_lock:
+            yield
+        return
+    while not _use_lock.acquire(timeout=.1):
+        check()
+    try:
+        check()
+        yield
+    finally:
+        _use_lock.release()
+
+
 def transcribe_file(
     audio_path,
     model_name: str,
     language: str | None = None,
     stage_callback=None,
     device="cpu",
+    split=False,
+    check=None,
+    progress=None,
+    qwen_output="text",
+    duration=0,
 ) -> dict:
     """执行一次转写（串行使用全局模型）；返回 text/language/segments/model。"""
     from . import fast_speech as fast
-    if model_name != fast.MODEL and model_name not in config.WHISPER_MODELS:
+    from .speech_segments import recognize
+    from . import qwen_components as qwen, qwen_speech
+    if model_name not in (fast.MODEL, qwen.MODEL) and model_name not in config.WHISPER_MODELS:
         model_name = config.WHISPER_MODELS[1]  # base
 
     def stage(value: str) -> None:
@@ -263,11 +286,16 @@ def transcribe_file(
             except Exception:  # noqa: BLE001 - 进度回调失败不影响转写
                 pass
 
-    with _use_lock:
+    with _model_slot(check):
+        if model_name == qwen.MODEL:
+            return qwen_speech.transcribe(audio_path, language, device, qwen_output, split, stage,
+                                          check or (lambda: None), progress or (lambda _: None), duration)
         if model_name == fast.MODEL:
-            return fast.transcribe(audio_path, language, device, stage)
+            return fast.transcribe(audio_path, language, device, stage, split=split, check=check, progress=progress)
         stage("loading_model")
         model = ensure_model(model_name, stage)
+        if check:
+            check()
         stage("transcribing")
         whisper = _import_whisper()
         sample_rate = whisper.audio.SAMPLE_RATE
@@ -282,16 +310,25 @@ def transcribe_file(
             import numpy as np
 
             decoded = run(
-                ["ffmpeg", "-nostdin", "-v", "error", "-threads", "0", "-i", str(audio_path),
+                ["ffmpeg", "-nostdin", "-v", "error", "-threads", "0", "-i", str(audio_path), "-map", "0:a:0",
                  "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le", "-ar", str(sample_rate), "-"],
                 timeout=config.TIMEOUT_FFMPEG,
-                encoding=None,
+                encoding=None, check=check,
             )
             ensure_success(decoded, "解码转写音频")
             audio = np.frombuffer(decoded.stdout, dtype="<i2").astype(np.float32)
             del decoded  # Release the PCM buffer before inference.
             audio /= 32768.0
-            result = model.transcribe(audio, **kwargs)
+            # Only one inference holds _use_lock. Check at encoder windows and
+            # decoder tokens, and always detach hooks before reusing the model.
+            with ExitStack() as hooks:
+                if check:
+                    check()
+                    for module in (model.encoder, model.decoder):
+                        handle = module.register_forward_pre_hook(lambda *_: check())
+                        hooks.callback(handle.remove)
+                result = recognize(audio, lambda part: model.transcribe(part, **kwargs),
+                                   kwargs.get("language"), split, progress=progress)
         except ToolError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -320,4 +357,5 @@ def transcribe_file(
             "segments": segments,
             "model": model_name,
             "sample_rate": sample_rate,
+            "timing_adjusted": bool(result.get("timing_adjusted")),
         }

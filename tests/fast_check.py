@@ -9,10 +9,10 @@ import wave
 from pathlib import Path
 
 
-def test(stage, assets, audio, gpu, root, wheels=None):
+def install(stage, assets, root, wheels=None):
     sys.path.insert(0, str(stage))
     os.environ.update(TOOLBOX_DATA_DIR=str(root), TOOLBOX_WHISPER_DIR="")
-    from toolbox import create_app, config, fast_speech as fast, model_manager as manager, storage
+    from toolbox import create_app, config, fast_speech as fast, model_manager as manager
     app = create_app({"TESTING": True})
     client = app.test_client()
 
@@ -43,16 +43,23 @@ def test(stage, assets, audio, gpu, root, wheels=None):
         assert manager._job["status"] == "done", manager._job
         print("PASS import", key, flush=True)
     assert fast.ready()
+    return client, post, old
+
+
+def test(stage, assets, audio, gpu, root, wheels=None):
+    client, post, old = install(stage, assets, root, wheels)
+    from toolbox import config, fast_speech as fast, storage
+
     with wave.open(str(audio)) as wav:
         duration = wav.getnframes() / wav.getframerate()
-    states = ["cpu", "cuda", "fallback"] if gpu else ["cpu", "fallback"]
-    for mode in states:
+    def transcribe(path, mode, segmentation):
         if mode == "fallback":
             os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-        with audio.open("rb") as file:
+        with path.open("rb") as file:
             response = client.post("/api/transcribe", data={
                 "file": (file, "sample.wav"), "model": fast.MODEL, "language": "en",
                 "device": "cpu" if mode == "cpu" else "cuda",
+                "segmentation": segmentation,
             })
         assert response.status_code == 200, response.json
         job = response.json["data"]["task_id"]
@@ -68,6 +75,21 @@ def test(stage, assets, audio, gpu, root, wheels=None):
         result = row["result"]
         assert result["device"] == ("cuda" if mode == "cuda" else "cpu")
         assert result["fallback"] == (mode == "fallback")
+        assert result["segmentation"] == segmentation
+        return result
+
+    silence = root / "silence.wav"
+    with wave.open(str(silence), "wb") as empty:
+        empty.setparams((1, 2, 16000, 0, "NONE", ""))
+        empty.writeframes(bytes(320000))
+    silent = transcribe(silence, "cpu", "whole")
+    assert silent["empty"] and not silent["text"] and not silent["segments"]
+    assert len(silent["files"]) == 1 and not list(config.OUTPUT_DIRS["transcriptions"].glob("*.srt"))
+    print("PASS digital silence without subtitles", flush=True)
+
+    states = ["cpu", "cuda", "fallback"] if gpu else ["cpu", "fallback"]
+    for mode in states:
+        result = transcribe(audio, mode, "pauses" if mode == "fallback" else "whole")
         assert result["text"] and result["language"] == "en"
         assert len(result["files"]) == 3
         end = 0
@@ -79,6 +101,7 @@ def test(stage, assets, audio, gpu, root, wheels=None):
         assert subtitle.read_text("utf-8").count("-->") == len(result["segments"])
         exported = json.loads(subtitle.with_suffix(".json").read_text("utf-8"))
         assert exported["segments"] == result["segments"] and exported["device"] == result["device"]
+        assert exported["segmentation"] == result["segmentation"]
         print("PASS", mode, result["processing_time_seconds"], result["precision"], len(result["segments"]),
               "segments", round(duration, 2), "seconds", flush=True)
     for key in (fast.MODEL, fast.RUNTIME):

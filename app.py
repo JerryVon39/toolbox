@@ -50,8 +50,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--port",
-        type=int,
-        default=int(os.environ.get("TOOLBOX_PORT", "5000")),
         help="监听端口（默认 5000）",
     )
     parser.add_argument("--debug", action="store_true", help="开启 Flask 调试模式")
@@ -71,7 +69,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="启动后不自动打开浏览器（也可设置 TOOLBOX_NO_BROWSER=1）",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    try:
+        args.port = config.http_port(args.port)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def _display_url(host: str, port: int) -> str:

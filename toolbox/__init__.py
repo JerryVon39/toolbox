@@ -12,8 +12,8 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, request
-from werkzeug.exceptions import HTTPException
+from flask import Flask, Request, jsonify, request
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from . import config, storage
 
@@ -24,11 +24,43 @@ _ERROR_MESSAGES: dict[int, tuple[str, str]] = {
     400: ("请求参数有误，请检查输入后重试。", "bad_request"),
     404: ("接口或页面不存在，请检查地址是否正确。", "not_found"),
     405: ("该地址不支持此请求方法，请使用正确的请求方法。", "method_not_allowed"),
-    413: ("文件超过 500 MB 上限，请压缩或截取后再试。", "file_too_large"),
+    413: (config.UPLOAD_LIMIT_MESSAGE, "file_too_large"),
     415: ("不支持的请求内容类型，请检查上传方式。", "unsupported_media_type"),
     422: ("请求内容无法处理，请检查参数后重试。", "unprocessable_entity"),
     500: ("服务器内部错误，请稍后重试或查看终端日志。", "internal_error"),
 }
+
+
+class _UploadRequest(Request):
+    @property
+    def max_content_length(self):
+        # Werkzeug limits the entire encoded body, including all boundaries.
+        limit = super().max_content_length
+        if limit is not None and self.mimetype == "multipart/form-data":
+            return limit + config.MULTIPART_OVERHEAD
+        return limit
+
+
+def _register_upload_guard(app: Flask) -> None:
+    @app.before_request
+    def _check_upload_size():
+        limit = app.config["MAX_CONTENT_LENGTH"]
+        length = request.content_length
+        if limit is None or (length is not None and length <= limit):
+            return
+        if length is not None and length > request.max_content_length:
+            raise RequestEntityTooLarge()
+        if request.mimetype != "multipart/form-data":
+            return
+        # Only near the limit (or without a declared length) is a second
+        # check necessary. Use the actual seekable streams, including repeated
+        # form keys. Client-supplied per-part Content-Length is optional.
+        total = 0
+        for _, upload in request.files.items(multi=True):
+            total += upload.stream.seek(0, os.SEEK_END)
+            upload.stream.seek(0)
+            if total > limit:
+                raise RequestEntityTooLarge()
 
 
 def _json_error(message: str, code: str | None = None, status: int = 400):
@@ -167,6 +199,7 @@ def create_app(overrides: dict | None = None) -> Flask:
         template_folder=str(config.BASE_DIR / "templates"),
         static_folder=str(config.BASE_DIR / "static"),
     )
+    app.request_class = _UploadRequest
     app.config.update(
         SECRET_KEY=secrets.token_hex(32),
         MAX_CONTENT_LENGTH=config.MAX_CONTENT_LENGTH,
@@ -188,11 +221,14 @@ def create_app(overrides: dict | None = None) -> Flask:
         pass
 
     storage.ensure_dirs()
+    from . import preflight_cleanup
+    preflight_cleanup.startup()
 
     from .blueprints import BLUEPRINTS  # 延迟导入，避免包初始化循环
 
     for blueprint in BLUEPRINTS:
         app.register_blueprint(blueprint)
     _register_origin_guard(app)
+    _register_upload_guard(app)
     _register_error_handlers(app)
     return app

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import itertools
 import hashlib
 import io
 import json
@@ -535,9 +536,9 @@ class WhisperCheckpointTests(unittest.TestCase):
         model = mock.Mock()
         model.transcribe.return_value = {"text": "hello", "segments": []}
         whisper = types.SimpleNamespace(audio=types.SimpleNamespace(SAMPLE_RATE=16000))
-        decoded = subprocess.CompletedProcess([], 0, stdout=b"\0\0", stderr=b"")
+        decoded = subprocess.CompletedProcess([], 0, stdout=b"\1\0", stderr=b"")
         numpy = mock.Mock()
-        numpy.frombuffer.return_value.astype.return_value = 0.0
+        numpy.frombuffer.return_value.astype.return_value = mock.MagicMock()
         with (
             mock.patch.object(sys, "stderr", None),
             mock.patch.dict(sys.modules, {"numpy": numpy}),
@@ -614,6 +615,17 @@ class WhisperCheckpointTests(unittest.TestCase):
             (self.cache / "base.pt").write_bytes(b"bad")
             self.assertEqual(self.client.post("/api/model", json={"model": "base"}).json["code"], "model_checksum")
             source.assert_not_called()
+
+    def test_invalid_transcription_mode_is_rejected_before_upload(self):
+        with mock.patch.object(whisper_service, "package_available", return_value=True), \
+                mock.patch.object(whisper_service, "model_is_cached", return_value=True), \
+                mock.patch.object(storage, "save_upload") as save:
+            resp = self.client.post("/api/transcribe", data={
+                "file": (io.BytesIO(b"sample"), "sample.wav"), "model": "base", "segmentation": "other",
+            })
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(resp.json["code"], "invalid_segmentation")
+            save.assert_not_called()
 
     def test_resume_download_reports_progress_and_publishes_verified_model(self):
         self.cache.mkdir()
@@ -701,6 +713,120 @@ class WhisperCheckpointTests(unittest.TestCase):
             self.assertTrue(job["slow"])
             self.assertLessEqual(job["bytes_per_second"], 52)
             self.assertNotIn("_baseline", job)
+
+    def _slow_stream(self, body):
+        stream = self.response(body)
+        stream.headers["Accept-Ranges"] = "bytes"
+        stream.read = lambda n: io.BytesIO.read(stream, min(2, n))
+        return stream
+
+    def _slice(self, req, data):
+        lo, hi = map(int, req.get_header("Range")[6:].split("-"))
+        response = self.response(data[lo:hi + 1], 206)
+        response.headers["Content-Range"] = f"bytes {lo}-{hi}/{len(data)}"
+        return response
+
+    def _small_ranges(self):
+        # Windows 3.12 can give two in-memory reads the same timestamp.
+        # Advance only the downloader clock, leaving the test deadline real.
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.side_effect = itertools.count(1)
+        return mock.patch.multiple(model_manager, _RANGE_BLOCK=3, _RANGE_MIN=6,
+                                   _SLOW_SECONDS=1, _SLOW_RATE=64, time=clock)
+
+    def test_parallel_download_orders_writes_and_resets_offsets_between_files(self):
+        first = b"previous"
+        pieces = tuple(dict(url="https://example.org/file", size=len(b), sha256=hashlib.sha256(b).hexdigest())
+                       for b in (first, self.model))
+        item = model_manager.Asset("demo", self.cache / "download", "", "",
+                                   len(first + self.model), pieces=pieces)
+        self.cache.mkdir()
+        item.part.write_bytes(first)
+        later = threading.Event()
+
+        def serve(req, timeout):
+            requested = req.get_header("Range")
+            if not requested:
+                return self._slow_stream(self.model)
+            if requested == "bytes=5-7":
+                self.assertTrue(later.wait(3))
+            if requested == "bytes=8-10":
+                later.set()
+            return self._slice(req, self.model)
+
+        with self._small_ranges(), mock.patch.object(model_manager, "urlopen", side_effect=serve):
+            model_manager._download(item)
+        self.assertTrue(later.is_set())
+        self.assertTrue(model_manager._job["parallel"])
+        self.assertEqual(model_manager._job["done"], item.size)
+        self.assertEqual(item.part.read_bytes(), first + self.model)
+        self.assertTrue(model_manager._verify_partial(item))
+
+    def test_range_probe_rejected_stays_on_original_stream(self):
+        malformed = self.response(b"bad", 206)
+        malformed.headers["Content-Range"] = "bytes 3-5/18"
+        for probe in (malformed, self.response(self.model), HTTPError("", 416, "", {}, None),
+                      HTTPError("", 403, "", {}, None)):
+            with self.subTest(probe=probe), self._small_ranges(), mock.patch.object(
+                model_manager, "urlopen", side_effect=[self._slow_stream(self.model), probe]
+            ) as source:
+                self.cache.mkdir(exist_ok=True)
+                item = model_manager._asset("base")
+                model_manager._download(item)
+                self.assertEqual(item.part.read_bytes(), self.model)
+                self.assertFalse(model_manager._job["parallel"])
+                self.assertEqual(source.call_count, 2)
+                item.part.unlink()
+
+    def test_refused_parallel_block_resumes_only_the_contiguous_prefix(self):
+        self._check_parallel_retry(refused=True)
+
+    def test_short_parallel_block_retries_only_the_contiguous_prefix(self):
+        self._check_parallel_retry(refused=False)
+
+    def _check_parallel_retry(self, refused):
+        def serve(req, timeout):
+            requested = req.get_header("Range")
+            if not requested:
+                return self._slow_stream(self.model)
+            if requested.endswith("-"):
+                self.assertEqual(requested, "bytes=5-")
+                self.assertEqual(model_manager._asset("base").part.read_bytes(), self.model[:5])
+                tail = self.response(self.model[5:], 206)
+                tail.headers["Content-Range"] = f"bytes 5-{len(self.model) - 1}/{len(self.model)}"
+                return tail
+            part = self._slice(req, self.model)
+            if requested == "bytes=5-7":
+                if refused:
+                    raise HTTPError("", 403, "", {}, None)
+                part.truncate(1)
+            return part
+
+        with self._small_ranges(), mock.patch.object(model_manager, "urlopen", side_effect=serve), \
+                mock.patch.object(model_manager._stop, "wait") as wait:
+            self.start()
+            job = self.wait()
+            self.assertEqual(job["status"], "done", job)
+            self.assertFalse(job["parallel"])
+            wait.assert_called_once_with(1)
+            self.assertEqual((self.cache / "base.pt").read_bytes(), self.model)
+
+    def test_parallel_cancel_does_not_commit_buffered_tail(self):
+        def serve(req, timeout):
+            if not req.get_header("Range"):
+                return self._slow_stream(self.model)
+            part = self._slice(req, self.model)
+            if req.get_header("Range") == "bytes=5-7":
+                model_manager._stop.set()
+            return part
+
+        with self._small_ranges(), mock.patch.object(model_manager, "urlopen", side_effect=serve), \
+                mock.patch.object(model_manager, "_stop", threading.Event()):
+            self.start()
+            self.assertEqual(self.wait()["status"], "cancelled")
+            kept = model_manager._asset("base").part.read_bytes()
+            self.assertIn(kept, (self.model[:2], self.model[:5]))
+            self.assertFalse((self.cache / "base.pt").exists())
 
     def test_cancel_during_download_preserves_partial_until_discard(self):
         blocked = threading.Event()
@@ -1104,6 +1230,35 @@ class MediaFrameLimitTests(unittest.TestCase):
 
 
 class DocFormatsCacheTests(unittest.TestCase):
+    def test_html_io_failures_never_publish_or_record_history(self):
+        from toolbox.blueprints import documents
+
+        client = make_client()
+        pending = storage.pending_output_path("documents", "failed-cleanup.html")
+
+        def convert(*args, **kwargs):
+            pending.write_bytes(b"<p>hello</p><script>ignored</script>")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        for operation in ("read_text", "write_text"):
+            with (
+                self.subTest(operation=operation),
+                mock.patch.object(capabilities, "require_engine"),
+                mock.patch.object(documents, "run", side_effect=convert),
+                mock.patch.object(storage, "pending_output_path", return_value=pending),
+                mock.patch.object(Path, operation, side_effect=OSError("simulated failure")),
+                mock.patch.object(storage, "publish_output") as publish,
+                mock.patch.object(storage, "record_tool_history") as history,
+            ):
+                response = client.post("/api/doc/convert", data={
+                    "file": (io.BytesIO(b"hello"), "test.md"), "format": "html",
+                })
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json["code"], "html_cleanup_failed")
+                publish.assert_not_called()
+                history.assert_not_called()
+                self.assertFalse(pending.exists())
+
     def test_pandoc_formats_cached(self):
         import subprocess
 
@@ -1296,7 +1451,7 @@ class StorageCleanTests(_StorageFixture):
         self.write_file("media", "c.png")
         self.add_history(_file_ref("documents", "a.pdf"))
 
-        data = storage.clean_storage(["documents"])
+        data = storage.clean_storage(["documents"], preview_id=storage.storage_summary()["preview_id"])
         self.assertEqual(_field_map(data)["删除文件"], "2")
         self.assertEqual(list(self.dirs["documents"].iterdir()), [])
         self.assertTrue((self.dirs["media"] / "c.png").is_file())
@@ -1316,7 +1471,7 @@ class StorageCleanTests(_StorageFixture):
         self.add_history(_file_ref("documents", path.name))
         with mock.patch.object(self.store, "_write", side_effect=PermissionError("locked")):
             with self.assertRaises(ToolError) as error:
-                storage.clean_storage(["documents", "history"])
+                storage.clean_storage(["documents", "history"], preview_id=storage.storage_summary()["preview_id"])
         self.assertEqual(error.exception.code, "history_clear_failed")
         self.assertEqual(self.store.list(10)["total"], 1)
         self.assertTrue(path.is_file())
@@ -1365,7 +1520,7 @@ class StorageCleanTests(_StorageFixture):
 
     def test_clean_category_from_disk_not_referenced_kept_when_empty(self):
         self.write_file("media", "a.gif")
-        storage.clean_storage(["media"])
+        storage.clean_storage(["media"], preview_id=storage.storage_summary()["preview_id"])
         self.assertFalse((self.dirs["media"] / "a.gif").exists())
 
     def test_unknown_target_400(self):
@@ -2160,7 +2315,7 @@ class EngineDiagnosticsTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=output, stderr="")
 
         with mock.patch.object(capabilities, "_which", return_value="program"), mock.patch.object(
-            capabilities, "_run_version", return_value="1.2"
+            capabilities, "validated_version", return_value="1.2"
         ), mock.patch.object(capabilities, "run", side_effect=answer) as runner:
             first = capabilities.probe(force=True)
             self.assertFalse(capabilities.get_engine("ffmpeg")["subtitles"])

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
+from zipfile import ZipFile, ZIP_DEFLATED
 import threading
 import time
 from pathlib import Path
 
 from flask import Blueprint, request
 
-from .. import capabilities, components, config, fast_speech as fast, jobs, model_manager, storage, whisper_service
+from .. import capabilities, components, config, fast_speech as fast, jobs, media_tasks, model_manager, storage, whisper_service
 from ..helpers import (
     ToolError,
     build_srt,
@@ -24,6 +27,8 @@ from ..helpers import (
     tool_route,
 )
 from ..subprocess_utils import media_duration
+from ..speech_timing import on_media_clock
+from .. import qwen_components as qwen, qwen_speech
 
 bp = Blueprint("transcribe", __name__)
 
@@ -59,7 +64,7 @@ def prepare_cleanup():
 @bp.get("/api/models")
 @tool_route
 def list_models():
-    return ok(model_manager.catalog(), "模型列表")
+    return ok(model_manager.catalog(progress=request.args.get("progress") == "1"), "模型列表")
 
 
 @bp.post("/api/models/install")
@@ -100,7 +105,8 @@ def remove_model():
     body = json_body()
     if body.get("confirm") is not True:
         raise ToolError("请确认删除。", "confirmation_required", 400)
-    model_manager.remove(body.get("name"), body.get("partial", False), body.get("digest"))
+    model_manager.remove(body.get("name"), body.get("partial", False), body.get("digest"),
+                         remnants=body.get("remnants") is True)
     return ok({}, "已移除")
 
 
@@ -152,6 +158,7 @@ def _probe_duration(path: Path) -> float | None:
 @bp.post("/api/transcribe")
 @tool_route
 def transcribe():
+    batch_index = storage.batch_index(request.form)
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         raise ToolError("请选择要转写的音频或视频文件。", "missing_file", 400)
@@ -166,21 +173,30 @@ def transcribe():
         )
     model_name = str(request.form.get("model") or "").strip()
     device = str(request.form.get("device") or "cpu")
-    if model_name == fast.MODEL:
+    language = str(request.form.get("language") or "").strip() or None
+    if language and language.lower() in ("auto", "detect", "自动"):
+        language = None
+    qwen_output = request.form.get("qwen_output", "text")
+    if not model_name:
+        model_name = model_manager.recommended_model(language)
+    if model_name == qwen.MODEL:
+        qwen_speech.validate(device, qwen_output, language)
+    elif model_name == fast.MODEL:
         fast.validate(device)
     else:
         if not whisper_service.package_available():
             raise ToolError("未检测到 Whisper 运行库，请打开模型管理查看安装方式。", "whisper_unavailable", 503)
         if model_name and model_name not in config.WHISPER_MODELS:
             raise ToolError(f"未知的 Whisper 模型「{model_name}」。", "unknown_model", 400)
-        if not model_name:
-            model_name = whisper_service.default_model()
         if not whisper_service.model_is_cached(model_name):
             raise ToolError(f"请先在模型管理中安装 {model_name} 模型。", "model_not_installed", 409)
 
-    language = str(request.form.get("language") or "").strip() or None
-    if language and language.lower() in ("auto", "detect", "自动"):
-        language = None
+    segmentation = request.form.get("segmentation", "whole")
+    if segmentation not in ("whole", "pauses"):
+        raise ToolError("请选择整段识别或按停顿分段。", "invalid_segmentation", 400)
+
+    if model_name == qwen.MODEL and qwen_output == "subtitles":
+        segmentation = "pauses"
 
     filename = clean_basename(upload.filename)
     upload_path = storage.save_upload(upload, ext or "bin")
@@ -207,7 +223,12 @@ def transcribe():
             task_id,
             {
                 "status": "processing",
-                "stage": "loading_model",
+                "stage": "queued",
+                "tool": "transcribe",
+                "params": dict(model=model_name, device=device, language=language or "auto", segmentation=segmentation,
+                               **({"batch_index": batch_index} if batch_index is not None else {}),
+                               **({"qwen_output": qwen_output} if model_name == qwen.MODEL else {})),
+                "duration_seconds": duration,
                 "progress": 0.0,
                 "started_at": time.time(),
                 "duration": duration,
@@ -224,6 +245,8 @@ def transcribe():
                 "upload_path": upload_path,
                 "model_name": model_name,
                 "device": device,
+                "segmentation": segmentation,
+                "qwen_output": qwen_output,
                 "language": language,
                 "filename": filename,
                 "duration": duration,
@@ -248,6 +271,63 @@ def transcribe():
     )
 
 
+@bp.post("/api/transcribe/archive")
+@tool_route
+def archive_transcripts():
+    items = json_body().get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= 20:
+        raise ToolError("每批请提交 1 至 20 条转写结果。", "invalid_batch", 400)
+    entries, notes = [], []
+    for index, row in enumerate(items, 1):
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            raise ToolError("批次项目格式无效。", "invalid_batch", 400)
+        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(clean_basename(row["name"])).stem)[:80].strip(" .")
+        folder = f"{index:02d}-{stem or 'audio'}"
+        names = row.get("files")
+        if not isinstance(names, list) or len(names) > 3:
+            raise ToolError("转写文件列表无效。", "invalid_batch", 400)
+        if not names:
+            notes.append(f"{folder} · 未完成或没有可用结果")
+            continue
+        if not all(isinstance(n, str) and re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{8}\.(txt|json|srt)", n)
+                   for n in names) or len(set(names)) != len(names) or len({n.split(".")[0] for n in names}) != 1:
+            raise ToolError("请选择同一条转写的成品。", "invalid_batch", 400)
+        for name in names:
+            path = storage.resolve_output_file("transcriptions", name)
+            if not path.is_file():
+                notes.append(f"{folder} · 文件已删除 {name}")
+                continue
+            entries.append((path, f"{folder}/transcript{path.suffix}", path.stat().st_size))
+    if not entries:
+        raise ToolError("没有可打包的转写成品。", "no_results", 404)
+    target = storage.pending_output_path("transcriptions", f"transcripts_{make_id()}.zip")
+    total = sum(size for _, _, size in entries)
+    if shutil.disk_usage(target.parent).free < total + total // 100 + 1024**2:
+        raise ToolError("磁盘空间不足，请逐项下载。", "archive_space", 507)
+    try:
+        with ZipFile(target, "x", ZIP_DEFLATED) as archive:
+            for path, member, _ in entries:
+                archive.write(path, member)
+            if notes:
+                archive.writestr("未收录.txt", "\n".join(notes))
+        entry = storage.publish_output("transcriptions", target)
+    finally:
+        storage.remove_quietly(target)
+    data = storage.result_data("file", files=[entry], extra={"warnings": notes})
+    storage.record_history(tool="transcribe", tool_name="批量转写", title="转写结果 ZIP", files=[entry])
+    return ok(data, "转写文件已打包")
+
+
+@bp.delete("/api/transcribe/<task_id>")
+@tool_route
+def cancel_transcription(task_id):
+    task = jobs.get(task_id)
+    if not task or task.get("tool") != "transcribe":
+        raise ToolError("转写任务不存在或已过期。", "task_not_found", 404)
+    jobs.transition(task_id, "processing", status="cancelling")
+    return ok({"status": (jobs.get(task_id) or task)["status"]})
+
+
 @bp.get("/api/transcribe/<task_id>")
 @tool_route
 def transcribe_status(task_id: str):
@@ -263,11 +343,12 @@ def transcribe_status(task_id: str):
     if status == "done":
         # 审计 A4：完成任务保留在注册表里，交由 jobs TTL 回收（API.md：完成后保留 1 小时）；
         # 首次轮询就 remove 会让前端第二次轮询 404。
-        result = task.get("result") or {}
+        result = storage.available_result(task.get("result") or {}, "转写结果已删除。")
         return ok({"status": "done", "result": result}, "转写完成")
 
+    if status == "cancelled":
+        return ok({"status": status}, "转写已取消")
     if status == "error":
-        jobs.remove(task_id)
         return fail(
             str(task.get("error") or "转写失败：未知错误，请重试。"),
             "transcribe_failed",
@@ -278,13 +359,12 @@ def transcribe_status(task_id: str):
     elapsed = round(time.time() - started, 1)
     estimated = float(task.get("estimated_seconds") or 1.0)
     stage = str(task.get("stage") or "loading_model")
-    progress = 0.0
-    if stage == "transcribing":
-        progress = round(min(0.98, elapsed / max(estimated, 1.0)), 2)
+    progress = task.get("progress") or 0.0
     return ok(
         {
-            "status": "processing",
+            "status": status,
             "stage": stage,
+            "measured": bool(task.get("processed_seconds")),
             "progress": progress,
             "elapsed_seconds": elapsed,
             "estimated_seconds": estimated,
@@ -320,24 +400,51 @@ def _run_transcription(
     filename: str,
     duration: float = 0.0,
     device: str = "cpu",
+    segmentation: str = "whole",
+    qwen_output: str = "text",
 ) -> None:
     """后台线程：加载模型 → 转写 → 写结果文件 → 写历史。"""
-    started = time.perf_counter()
     written: list[Path] = []
-    try:
-        def on_stage(stage: str) -> None:
-            jobs.update(task_id, stage=stage)
 
+    def check():
+        if (jobs.get(task_id) or {}).get("status") != "processing":
+            raise media_tasks.Cancelled()
+
+    def on_stage(stage):
+        if model_name == qwen.MODEL and (jobs.get(task_id) or {}).get("stage") == stage:
+            return
+        jobs.update(task_id, stage=stage, progress=0.0, processed_seconds=0)
+
+    def on_progress(seconds):
+        jobs.update(task_id, processed_seconds=seconds, progress=min(0.99, seconds / duration) if duration else 0)
+
+    try:
+        while not jobs.speech_turn(task_id):
+            check()
+            time.sleep(.08)
+        check()
+
+        started = time.perf_counter()
         result = whisper_service.transcribe_file(
             upload_path,
             model_name,
             language,
-            stage_callback=on_stage,
-            **({"device": device} if model_name == fast.MODEL else {}),
+            stage_callback=on_stage, check=check, progress=on_progress,
+            split=segmentation == "pauses",
+            **({"device": device, "qwen_output": qwen_output, "duration": duration}
+               if model_name == qwen.MODEL else {"device": device} if model_name == fast.MODEL else {}),
         )
-        execution = {key: result[key] for key in ("engine", "device", "precision", "fallback") if key in result}
+        check()
+        segments, timing_notes = on_media_clock(upload_path, result.get("segments") or [], check)
+        media_tasks.begin_publish(task_id)
+        execution = {key: result[key] for key in ("engine", "device", "precision", "fallback", "alignment_device", "qwen_output", "warnings") if key in result}
+        execution["segmentation"] = segmentation
+        if result.get("timing_adjusted"):
+            execution["timing_adjusted"] = True
+            timing_notes.append("部分语句缺少有效时间戳，已合并相邻字幕或使用整段时间。请核对字幕时间轴。")
+        if timing_notes:
+            execution["warnings"] = [*execution.get("warnings", []), *timing_notes]
         processing_time = round(time.perf_counter() - started, 1)
-        segments = result.get("segments") or []
         text = str(result.get("text") or "").strip()
         detected_language = str(result.get("language") or "")
 
@@ -347,11 +454,16 @@ def _run_transcription(
         srt_name = f"{result_id}.srt"
         json_name = f"{result_id}.json"
 
-        timed_text, srt_text, is_empty = _render_transcript_outputs(text, segments, duration)
+        if model_name == qwen.MODEL:
+            timed_text, srt_text, is_empty = text, build_srt(segments) if segments else "", not text
+        else:
+            timed_text, srt_text, is_empty = _render_transcript_outputs(text, segments, duration)
         json_path = storage.pending_output_path("transcriptions", json_name)
         outputs = []
         if not is_empty:
             for name, content in ((txt_name, timed_text), (srt_name, srt_text)):
+                if not content:
+                    continue
                 path = storage.pending_output_path("transcriptions", name)
                 written.append(path)
                 path.write_text(content, encoding="utf-8")
@@ -377,8 +489,9 @@ def _run_transcription(
         )
 
         files = []
+        batch_index = (jobs.get(task_id) or {}).get("params", {}).get("batch_index")
         for path in outputs:
-            entry = storage.publish_output("transcriptions", path)
+            entry = storage.publish_output("transcriptions", path, source_name=filename, batch_index=batch_index)
             if path.suffix == ".srt" and filename:
                 entry["source_name"] = filename
             files.append(entry)
@@ -389,10 +502,22 @@ def _run_transcription(
             {"label": "耗时", "value": f"{processing_time}s"},
             {"label": "时长", "value": f"{round(float(duration or 0), 1)}s"},
         ]
-        if execution:
+        if segmentation == "pauses":
+            meta.append({"label": "识别方式", "value": "按停顿分段"})
+        if model_name == fast.MODEL:
             meta.append({"label": "引擎", "value": f"faster-whisper · {result['device'].upper()} {result['precision'].upper()}"})
             if result.get("fallback"):
                 meta.append({"label": "提示", "value": "GPU 不可用或执行失败，已改用 CPU INT8"})
+        if model_name == qwen.MODEL:
+            meta.append({"label": "引擎", "value": f"Qwen3-ASR 0.6B · {result['device'].upper()} BF16"})
+            if result.get("alignment_device"):
+                meta.append({"label": "字幕对齐", "value": result["alignment_device"].upper()})
+            elif text:
+                meta.append({"label": "输出", "value": "纯文本"})
+            for warning in result.get("warnings", []):
+                meta.append({"label": "提示", "value": warning})
+        for note in timing_notes:
+            meta.append({"label": "提示", "value": note})
         if is_empty:
             meta.append({"label": "提示", "value": "未识别到语音内容"})
         result_payload = storage.result_data(
@@ -418,20 +543,25 @@ def _run_transcription(
             title=filename or "转写结果",
             files=files,
             meta=meta,
+            warnings=execution.get("warnings"),
             preview_type="text",
         )
 
-        jobs.update(task_id, status="done", result=result_payload, progress=1.0)
+        final = dict(status="done", result=result_payload, progress=1.0)
+    except media_tasks.Cancelled:
+        final = dict(status="cancelled")
     except ToolError as exc:
         # 审计 D1：失败时清掉已写出的半成品结果文件
         storage.cleanup_paths(*written)
-        jobs.update(task_id, status="error", error=exc.message)
+        final = dict(status="error", error=exc.message, code=exc.code)
     except Exception as exc:  # noqa: BLE001
         storage.cleanup_paths(*written)
-        jobs.update(
-            task_id,
+        final = dict(
             status="error",
             error=f"转写失败：{exc}。请重试或换一个文件。",
         )
     finally:
         storage.remove_quietly(upload_path)
+    if not jobs.transition(task_id, "processing", **final):
+        if not jobs.transition(task_id, "cancelling", status="cancelled"):
+            jobs.update(task_id, **final)

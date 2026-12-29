@@ -10,6 +10,10 @@
 | `build-installer.ps1` | 用 Inno Setup 把便携版目录编译成 `Toolbox-Setup-<版本>-x64.exe` | 先构建便携版；Inno Setup 6 |
 | `install-inno.ps1` | 用户级静默安装 Inno Setup 6（无需管理员） | 网络 |
 | `normalize-encodings.ps1` | 统一脚本编码：`.ps1/.iss` → UTF-8 BOM，`.bat/.cmd` → UTF-8 无 BOM，换行统一 CRLF | 无 |
+| `verify_release.py` | 只读核对完整候选包、附件摘要、ZIP、暂存目录及源码 | Python 标准库 |
+| `build_space.py` | 按磁盘合并空间预算，只读盘点 dist | Python 标准库 |
+| `qwen_assets.py` | 独立试验权重的安装预览、续传、离线导入、校验与移除 | 项目开发环境及专用数据目录 |
+| `qwen_trial.py` | 离线文本试验，支持按语音停顿切块、单独对齐诊断及[显式导出 SRT](../docs/QWEN_SUBTITLES.md) | [独立 Python 3.12 环境、权重和测试方法](../docs/ASR_TRIAL_270.md#独立环境与权重管理) |
 | `make_icon.py` | 生成 `Toolbox.ico`（Pillow，仪器台风格橙底图标） | Pillow |
 
 ## 典型流程

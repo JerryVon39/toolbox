@@ -89,10 +89,13 @@ def _load_config_module():
 
 def _ensure_writable_dir(path: Path) -> None:
     """确认目录可创建、可写；失败抛 OSError。"""
-    path.mkdir(parents=True, exist_ok=True)
-    probe = path / ".write-test"
-    probe.write_text("ok", encoding="utf-8")
-    probe.unlink(missing_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".toolbox-probe-") as probe:
+            probe.write(b"ok")
+            probe.flush()
+    except OSError as exc:
+        raise OSError(f"数据目录不可写：{path}（{exc}）") from exc
 
 
 def _acquire_single_instance(data_dir: Path) -> bool:
@@ -111,7 +114,7 @@ def _acquire_single_instance(data_dir: Path) -> bool:
     name = f"{MUTEX_BASE}_{digest}"
     kernel32 = ctypes.windll.kernel32
     kernel32.CreateMutexW.restype = ctypes.c_void_p
-    handle = kernel32.CreateMutexW(None, False, name)
+    kernel32.CreateMutexW(None, False, name)
     already = kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
     if already:
         return False
@@ -265,7 +268,6 @@ class Tray:
         self.icon = None
 
     def _menu(self):
-        import pystray
         from pystray import Menu, MenuItem
 
         return Menu(
@@ -378,7 +380,7 @@ def reload_app_entry():
 # ── 主流程 ─────────────────────────────────────────────────
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="多媒体工具箱桌面启动器")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("TOOLBOX_PORT", 5000)))
+    parser.add_argument("--port", help="HTTP 监听端口（默认 5000）")
     parser.add_argument("--data-dir", default=None, help="数据目录（默认用户数据目录/项目目录）")
     parser.add_argument("--window", choices=("app", "browser", "none"), default="app")
     parser.add_argument("--tray", dest="tray", action="store_true", default=True)
@@ -426,6 +428,12 @@ def main(argv: list[str] | None = None) -> int:
             "多媒体工具箱",
             f"默认数据目录不可写（{exc}）。" f"本次已改用临时目录：{fallback}",
         )
+
+    if not args.desktop_pipe and not args.stop:
+        try:
+            args.port = config.http_port(args.port)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     logger = _setup_logging(config.LOG_DIR)
     state_file = config.DATA_DIR / "runtime.json"

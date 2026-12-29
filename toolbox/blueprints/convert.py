@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
-import json
-import math
 import time
 from functools import partial
 
 from flask import Blueprint, request
 
-from .. import capabilities, config, jobs, media_tasks, storage
+from .. import (
+    capabilities,
+    config,
+    conversion_plan,
+    jobs,
+    media_tasks,
+    preflight_cache,
+    storage,
+)
 from ..helpers import (
     ToolError,
     format_size,
+    json_body,
     make_id,
     ok,
     request_tool,
@@ -21,103 +28,10 @@ from ..helpers import (
     title_for,
     tool_route,
 )
-from ..subprocess_utils import ensure_success, media_duration, run
 from ..media_tasks import run_with_progress as _run_with_progress
+from ..subprocess_utils import ensure_success, media_duration, run
 
 bp = Blueprint("convert", __name__)
-
-_AUDIO_CODEC_ARGS = {
-    "mp3": ["-codec:a", "libmp3lame", "-q:a", "2"],
-    "wav": ["-codec:a", "pcm_s16le"],
-    "ogg": ["-codec:a", "libvorbis", "-q:a", "5"],
-    "flac": ["-codec:a", "flac"],
-    "m4a": ["-codec:a", "aac", "-b:a", "192k"],
-    "aac": ["-codec:a", "aac", "-b:a", "192k"],
-    "opus": ["-codec:a", "libopus", "-b:a", "128k"],
-    "wma": ["-codec:a", "wmav2", "-b:a", "192k"],
-}
-
-_VIDEO_CODEC_ARGS = {
-    "mp4": ["-codec:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-codec:a", "aac", "-b:a", "192k"],
-    "mkv": ["-codec:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-codec:a", "aac", "-b:a", "192k"],
-    "mov": ["-codec:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-codec:a", "aac", "-b:a", "192k"],
-    "avi": ["-codec:v", "mpeg4", "-q:v", "4", "-codec:a", "libmp3lame", "-q:a", "3"],
-    "webm": ["-codec:v", "libvpx", "-b:v", "1M", "-codec:a", "libopus", "-b:a", "128k"],
-    "wmv": ["-codec:v", "wmv2", "-b:v", "2M", "-codec:a", "wmav2", "-b:a", "192k"],
-}
-
-_VIDEO_SUBTITLE_ENCODERS = {"mkv": "ass", "webm": "webvtt", "mp4": "mov_text", "mov": "mov_text"}
-_MKV_COPY_SUBTITLES = {"ass", "ssa", "subrip", "dvd_subtitle", "dvb_subtitle", "hdmv_pgs_subtitle"}
-_TEXT_SUBTITLE_CODECS = {
-    "ass", "eia_608", "jacosub", "microdvd", "mov_text", "mpl2", "pjs", "realtext",
-    "sami", "srt", "ssa", "stl", "subrip", "subviewer", "subviewer1", "text", "ttml",
-    "vplayer", "webvtt",
-}
-
-
-def _probe_tracks(path, execute):
-    probe = capabilities.ffprobe_executable()
-    if not probe:
-        return None
-    result = execute(
-        [probe, "-v", "error", "-show_entries",
-         "stream=index,codec_name,codec_type:stream_tags=filename,mimetype:stream_disposition=default",
-         "-of", "json", str(path)],
-        timeout=15,
-    )
-    ensure_success(result, "读取媒体轨道")
-    return json.loads(result.stdout).get("streams", [])
-
-
-def _attachment_warning(target, dropped):
-    return f"{target.upper()} 输出省略了 {dropped} 个不兼容的附件（可能包含字幕字体）。"
-
-
-def _video_stream_args(path, target: str, execute=run) -> tuple[list[str], list[str]]:
-    args = ["-map", "0:V:0?", "-map", "0:a?"]
-    subtitle_encoder = _VIDEO_SUBTITLE_ENCODERS.get(target)
-    tracks = _probe_tracks(path, execute)
-    if tracks is None:
-        if subtitle_encoder:
-            if target == "mkv":
-                return args + ["-map", "0:s?", "-codec:s", "copy", "-map", "0:t?", "-codec:t", "copy"], []
-            return args + ["-map", "0:s?", "-codec:s", subtitle_encoder], [
-                "缺少 FFprobe，无法检查输出是否省略了源视频附件。"
-            ]
-        return args, [f"缺少 FFprobe，无法检查源视频的字幕轨和附件。{target.upper()} 输出仅包含音视频。"]
-    streams = [track for track in tracks if track.get("codec_type") == "subtitle"]
-    kept = 0
-    for stream in streams:
-        codec = stream.get("codec_name")
-        if target == "mkv" and codec in _MKV_COPY_SUBTITLES:
-            encoder = "copy"
-        elif subtitle_encoder and codec in _TEXT_SUBTITLE_CODECS:
-            encoder = subtitle_encoder
-        else:
-            continue
-        default = stream.get("disposition", {}).get("default")
-        args += [
-            "-map", f"0:{stream['index']}", f"-codec:s:{kept}", encoder,
-            f"-disposition:s:{kept}", "+default" if default else "-default",
-        ]
-        kept += 1
-    dropped = len(streams) - kept
-    warnings = [f"{target.upper()} 输出省略了 {dropped} 条不兼容的字幕轨。"] if dropped else []
-    attachments = [track for track in tracks if track.get("codec_type") == "attachment"]
-    compatible = [
-        track for track in attachments
-        if target == "mkv" and track.get("tags", {}).get("mimetype", "").strip()
-    ]
-    for track in compatible:
-        args += ["-map", f"0:{track['index']}"]
-    if compatible:
-        args += ["-codec:t", "copy"]
-    if len(attachments) > len(compatible):
-        warnings.append(_attachment_warning(target, len(attachments) - len(compatible)))
-    return args, warnings
 
 
 @bp.get("/api/ffmpeg/formats")
@@ -132,55 +46,143 @@ def formats():
     )
 
 
-def _conversion_upload():
-    upload = request.files.get("file")
-    if upload is None or not upload.filename:
-        raise ToolError("请选择要转换的音视频文件。", "missing_file", 400)
-    target = str(request.form.get("format") or "").strip().lower()
-    if not target:
-        raise ToolError("请选择输出格式后再开始转换。", "missing_field", 400)
-    if target not in config.CONVERT_FORMATS:
-        raise ToolError(
-            f"不支持的输出格式「{target}」。音频可选："
-            + "、".join(config.AUDIO_FORMATS)
-            + "；视频可选："
-            + "、".join(config.VIDEO_FORMATS)
-            + "。",
-            "unsupported_format",
-            400,
-        )
+def _inspect_upload(upload):
+    if not upload or not upload.filename:
+        raise ToolError("请选择音视频文件。", "missing_file", 400)
+    path = preflight_cache.save_upload(upload)
+    try:
+        metadata = conversion_plan.probe(path, run)
+        if metadata is None:
+            raise ToolError("需要 FFprobe 读取媒体轨道。", "engine_missing", 503)
+        return path, metadata
+    except BaseException:
+        storage.remove_quietly(path)
+        raise
 
-    capabilities.require_engine(
-        "ffmpeg",
-        "未检测到 FFmpeg，无法转换音视频。",
-    )
 
+@bp.post("/api/ffmpeg/tracks")
+@tool_route
+def list_tracks():
+    path, metadata = _inspect_upload(request.files.get("file"))
+    try:
+        return ok({"audio": [
+            {key: row[key] for key in ("codec", "language", "title")}
+            for row in metadata["streams"] if row["type"] == "audio"
+        ]})
+    finally:
+        storage.remove_quietly(path)
+
+
+@bp.after_request
+def _no_store_preflight(response):
+    if request.path.startswith("/api/ffmpeg/preflight"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _input(*, inspection=False):
+    form = json_body() if request.is_json else request.form
+    has_file = bool(request.files) or "file" in form
+    references = int("probe_id" in form) + int("summary_id" in form)
+    if (references + int(has_file) > 1 or ("summary_only" in form and references)
+            or any(key in request.files or len(request.form.getlist(key)) > 1
+                   for key in ("probe_id", "summary_id", "summary_only"))):
+        raise ToolError("原文件、预检文件和摘要不能混合提交。", "ambiguous_source", 400)
+    if not inspection and ("summary_id" in form or "summary_only" in form):
+        raise ToolError("预检摘要不含源文件，请重新提交原文件。", "summary_not_convertible", 400)
+    if "summary_only" in form and form["summary_only"] != "1":
+        raise ToolError("仅保留摘要时请将 summary_only 设为 1。", "invalid_summary_mode", 400)
+    if len(request.files.getlist("file")) > 1:
+        raise ToolError("单次只能处理一个文件。", "multiple_files", 400)
+    if request.is_json and type(form.get("batch_index")) is int:
+        form = {**form, "batch_index": str(form["batch_index"])}
+    return form, request.files.get("file")
+
+
+@bp.post("/api/ffmpeg/preflight")
+@tool_route
+def preflight():
+    form, upload = _input(inspection=True)
+    summary = "summary_only" in form or "summary_id" in form
+    field = "summary_id" if summary else "probe_id"
+    if field in form:
+        key = form[field]
+        filename, metadata = preflight_cache.get_summary(key) if summary else preflight_cache.get(key)
+        data = conversion_plan.preview(metadata, filename, form)
+    else:
+        path, metadata = _inspect_upload(upload)
+        try:
+            if summary:
+                # Never acknowledge a metadata-only preview while retaining
+                # the source, even if the cache rejects this particular item.
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise ToolError("无法释放预检文件，请检查文件占用后重试。", "preflight_busy", 409) from exc
+            data = conversion_plan.preview(metadata, upload.filename, form)
+            key = (preflight_cache.put_summary(upload.filename, metadata) if summary else
+                   preflight_cache.put(path, upload.filename, metadata))
+        except BaseException:
+            storage.remove_quietly(path)
+            raise
+    data[field] = key
+    data["expires_in"] = preflight_cache.TTL_SECONDS
+    return ok(data, "媒体预检")
+
+
+@bp.delete("/api/ffmpeg/preflight/<probe_id>")
+@tool_route
+def discard_preflight(probe_id):
+    released = preflight_cache.discard(probe_id)
+    return ok({"pending": not released}, "已释放预检文件" if released else "预检引用已关闭，临时文件待清理。")
+
+
+def _conversion_upload(form, upload):
+    if "probe_id" in form:
+        filename, metadata = preflight_cache.get(form["probe_id"])
+    else:
+        if not upload or not upload.filename:
+            raise ToolError("请选择要转换的音视频文件。", "missing_file", 400)
+        filename, metadata = upload.filename, None
+    target, params = conversion_plan.options(form, filename)
+    if metadata is not None:
+        conversion_plan.build(metadata, filename, target, params).require_valid()
+    capabilities.require_engine("ffmpeg", "未检测到 FFmpeg，无法转换音视频。")
+    if params and not capabilities.ffprobe_executable():
+        raise ToolError("裁剪、压缩和选择音轨需要 FFprobe。", "engine_missing", 503)
+    if any(key in form and not isinstance(form[key], str) for key in ("tool", "tool_name")):
+        raise ToolError("工具名称格式无效。", "invalid_field", 400)
     tool_info = request_tool("convert", "格式转换")
-    return upload.filename, target, storage.save_upload(upload, safe_ext(upload.filename, "bin")), tool_info
+    if metadata is not None:
+        # Only consume a live, unchanged file after validating all options.
+        filename, path, metadata = preflight_cache.take(form["probe_id"])
+    else:
+        path = storage.save_upload(upload, safe_ext(filename, "bin"))
+    return filename, target, path, tool_info, params, metadata
 
 
-def _convert_file(upload_path, filename, target, tool_info, task_id=None):
+def _convert_file(upload_path, filename, target, tool_info, params, task_id=None, *, metadata=None, batch_index=None):
     execute = media_tasks.monitored(task_id, run)
     out_name = f"{safe_stem(filename)}_convert_{make_id()}.{target}"
     out_path = storage.pending_output_path("conversions", out_name)
+    scratch = []
     try:
         started = time.perf_counter()
-        cmd = ["ffmpeg", "-y", "-i", str(upload_path)]
-        warnings = []
-        if target in config.AUDIO_FORMATS:
-            cmd += ["-vn", *_AUDIO_CODEC_ARGS[target]]
-            tracks = _probe_tracks(upload_path, execute)
-            attachments = sum(track.get("codec_type") == "attachment" for track in tracks or ())
-            if attachments:
-                warnings.append(_attachment_warning(target, attachments))
+        if metadata is None:
+            metadata = conversion_plan.probe(upload_path, execute)
+        if metadata is None:
+            if params:
+                raise ToolError("裁剪、压缩和选择音轨需要 FFprobe。", "engine_missing", 503)
+            cmd, warnings = conversion_plan.without_probe(upload_path, target)
+            duration = None
         else:
-            stream_args, warnings = _video_stream_args(upload_path, target, execute)
-            cmd += [*stream_args, *_VIDEO_CODEC_ARGS[target]]
+            plan = conversion_plan.build(metadata, filename, target, params)
+            cmd = conversion_plan.command(plan, upload_path, params, execute, scratch)
+            duration = plan.output["duration_seconds"]
+            warnings = plan.warnings
         cmd.append(str(out_path))
 
         if task_id:
-            duration = media_duration(upload_path, timeout=15, execute=execute)
-            duration = duration if duration and math.isfinite(duration) else None
             jobs.update(task_id, stage="converting", duration_seconds=duration, progress=0.0 if duration else None)
             result = _run_with_progress(cmd, execute, task_id, duration)
         else:
@@ -194,37 +196,56 @@ def _convert_file(upload_path, filename, target, tool_info, task_id=None):
                 500,
             )
 
+        actual = media_duration(out_path, timeout=15, execute=execute) if params else None
         elapsed = round(time.perf_counter() - started, 1)
         media_tasks.begin_publish(task_id)
-        entry = storage.publish_output("conversions", out_path)
+        label = {"source_name": filename, "batch_index": batch_index} if batch_index is not None else {}
+        entry = storage.publish_output("conversions", out_path, **label)
         meta = [
             {"label": "格式", "value": target.upper()},
             {"label": "大小", "value": format_size(entry["size_bytes"])},
             {"label": "耗时", "value": f"{elapsed}s"},
         ]
+        extra = {}
+        if params:
+            original = upload_path.stat().st_size
+            delta = round(actual - duration, 3) if actual and duration else None
+            extra.update(duration_seconds=actual, requested_duration_seconds=duration,
+                         duration_delta_seconds=delta, original_bytes=original)
+            if actual:
+                meta.append({"label": "实际时长", "value": f"{actual:.3f} 秒"})
+            if delta is not None and params.get("trim"):
+                meta.append({"label": "时长偏差", "value": f"{delta:+.3f} 秒"})
+            if original:
+                meta.append({"label": "体积变化", "value": f"{entry['size_bytes']/original-1:+.1%}"})
+        if warnings:
+            extra["warnings"] = warnings
         data = storage.result_data(
             "file",
             files=[entry],
             meta=meta,
             preview=storage.preview_for_file(entry),
-            extra={"warnings": warnings} if warnings else None,
+            extra=extra,
         )
         tool, tool_name = tool_info
         storage.record_history(
-            tool=tool, tool_name=tool_name, title=title_for(filename, [out_name]),
-            files=[entry], meta=meta,
+            tool=tool, tool_name=tool_name, title=title_for(filename, [entry.get("download_name", out_name)]),
+            files=[entry], meta=meta, warnings=warnings,
         )
         return data
     finally:
-        storage.cleanup_paths(out_path)
+        storage.cleanup_paths(out_path, *scratch)
 
 
 @bp.post("/api/ffmpeg/convert")
 @tool_route
 def convert():
-    filename, target, upload_path, tool_info = _conversion_upload()
+    form, upload = _input()
+    batch_index = storage.batch_index(form)
+    filename, target, upload_path, tool_info, params, metadata = _conversion_upload(form, upload)
     try:
-        return ok(_convert_file(upload_path, filename, target, tool_info), "转换完成")
+        return ok(_convert_file(upload_path, filename, target, tool_info, params,
+                                metadata=metadata, batch_index=batch_index), "转换完成")
     finally:
         storage.remove_quietly(upload_path)
 
@@ -232,8 +253,17 @@ def convert():
 @bp.post("/api/ffmpeg/convert/jobs")
 @tool_route
 def start_conversion():
-    filename, target, upload_path, tool_info = _conversion_upload()
-    task_id = media_tasks.start("conversion", partial(_convert_file, upload_path, filename, target, tool_info), upload_path)
+    form, upload = _input()
+    batch_index = storage.batch_index(form)
+    filename, target, upload_path, tool_info, params, metadata = _conversion_upload(form, upload)
+    retry_params = {"format": target, **params}
+    if batch_index is not None:
+        retry_params["batch_index"] = batch_index
+    task_id = media_tasks.start(
+        "conversion", partial(_convert_file, upload_path, filename, target, tool_info, params,
+                              metadata=metadata, batch_index=batch_index),
+        upload_path, tool="convert", filename=filename, params=retry_params,
+    )
     return ok({"task_id": task_id}, "已提交转换任务", status=202)
 
 

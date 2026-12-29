@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def main():
-    runtime, model_dir, audio, language, device = sys.argv[1:]
+    runtime, model_dir, audio, language, device, mode, marker = sys.argv[1:]
     sys.path.insert(0, runtime)
     os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_PROGRESS_BARS="1")
     handles = []
@@ -33,8 +33,24 @@ def main():
         raise RuntimeError("CUDA unavailable")
     if precision not in ctranslate2.get_supported_compute_types(device):
         raise RuntimeError("Unsupported compute type")
+    from faster_whisper.audio import decode_audio
+    # -I omits the script directory. Import only our sibling helper from the application.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from speech_segments import RATE, recognize
+    sys.path.pop(0)
+
     model = WhisperModel(model_dir, device=device, compute_type=precision, local_files_only=True,
                          cpu_threads=min(8, os.cpu_count() or 1))
+    def report(seconds):
+        Path(marker).write_text(str(seconds), encoding="ascii")
+
+    result = recognize(decode_audio(audio, sampling_rate=RATE),
+                       lambda part: transcribe(model, part, language), language, mode == "pauses", progress=report)
+    result.update(device=device, precision=precision, engine="faster-whisper", model="base", sample_rate=RATE)
+    print(json.dumps(result, ensure_ascii=True))
+
+
+def transcribe(model, audio, language):
     segments, info = model.transcribe(audio, language=language or None, beam_size=5, vad_filter=False)
     rows = []
     transcript = []
@@ -43,13 +59,8 @@ def main():
         if not text:
             continue
         transcript.append(segment.text)
-        start = max(0, round(segment.start, 2), rows[-1]["end"] if rows else 0)
-        end = min(round(info.duration, 2), round(segment.end, 2))
-        if end > start:
-            rows.append(dict(start=start, end=end, text=text))
-    print(json.dumps(dict(text="".join(transcript).strip(), segments=rows,
-                          language=info.language, device=device, precision=precision,
-                          engine="faster-whisper", model="base", sample_rate=16000), ensure_ascii=True))
+        rows.append(dict(start=segment.start, end=segment.end, text=text))
+    return dict(text="".join(transcript).strip(), segments=rows, language=info.language)
 
 
 if __name__ == "__main__":

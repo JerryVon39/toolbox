@@ -6,7 +6,7 @@
  */
 
 import { getTool, getGroup } from "./registry.js";
-import { markLanguages, openEngines, toolIssue, watchEngines } from "./engines.js";
+import { automaticSpeechModel, markLanguages, openEngines, toolIssue, watchEngines } from "./engines.js";
 import * as api from "./api.js";
 import {
   h,
@@ -25,17 +25,22 @@ import {
   extOf,
   pathLabel,
   copyWithToast,
-  downloadSrt,
   iconForFile,
   confirmDialog,
 } from "./ui.js";
 import { closeHistory, openHistory, getHistoryItems, renderHistoryList, invalidateHistory, refreshHistoryDrawer } from "./history.js";
 import { sanitizeHtml } from "./sanitize.js";
 import { getPreference, savePreference } from "./preferences.js";
+import { bindTextDraft } from "./text-draft.js";
+import { trackTask, cancelTask } from "./tasks.js";
+import { editButton, editLocal, editorLauncher } from "./subtitle-editor.js";
+import { videoOptions } from "./video-options.js";
+import { batchFor } from "./conversion-queue.js";
+import { batchPreflight } from "./batch-preflight.js";
 import { buildPdfPages } from "./pdf-pages.js";
 import { SUBTITLE_SELECTED_EVENT, subtitleBurnButton, subtitleDisplayName, takeSelectedSubtitle } from "./subtitle-handoff.js";
 
-const MAX_FILE_BYTES = 500 * 1024 * 1024;
+const MAX_FILE_BYTES = api.MAX_UPLOAD_BYTES;
 const MAX_QUEUE = 50;
 const RESULT_MEMORY_LIMIT = 20;
 
@@ -63,6 +68,19 @@ function rememberTask(job, id) {
     if (id) window.sessionStorage.setItem(job.key, id);
     else window.sessionStorage.removeItem(job.key);
   } catch { /* in-memory fallback */ }
+}
+
+export function selectTask(tool, id) {
+  const job = backgroundJobs.get(tool);
+  if (!job || job.start) {
+    toast("请等待当前上传完成。", { type: "info" });
+    return false;
+  }
+  rememberTask(job, id);
+  const route = "#/tool/" + tool;
+  if (location.hash === route) return true;
+  location.hash = route;
+  return false;
 }
 
 function hasBackgroundTask(ws) {
@@ -118,10 +136,13 @@ function acceptsFile(file, accept) {
   if (!accept) return true;
   const name = (file.name || "").toLowerCase();
   const type = (file.type || "").toLowerCase();
+  const media = accept.includes("audio/*") || accept.includes("video/*");
+  const generic = !type || ["application/octet-stream", "binary/octet-stream", "application/x-matroska",
+    "application/ogg", "application/x-unknown"].includes(type);
   return accept.split(",").some((raw) => {
     const rule = raw.trim().toLowerCase();
     if (!rule) return false;
-    if (rule.startsWith(".")) return name.endsWith(rule);
+    if (rule.startsWith(".")) return (!media || generic) && name.endsWith(rule);
     if (rule.endsWith("/*")) return type.startsWith(rule.slice(0, -1));
     return type === rule;
   });
@@ -155,10 +176,12 @@ function fieldValueEntries(ws) {
 }
 
 function saveParams(ws) {
+  if (ws.textDraft) return;
   savePreference("params." + ws.tool.id, fieldValueEntries(ws));
 }
 
 function applySavedParams(ws) {
+  if (ws.textDraft) return;
   const saved = readParams(ws.tool.id);
   (ws.tool.fields || []).forEach((field) => {
     if (field.type === "note" || field.type === "file") return;
@@ -183,7 +206,7 @@ function applySavedParams(ws) {
 function rememberResult(ws, data, elapsed) {
   const id = ws.tool.id;
   if (resultMemory.has(id)) resultMemory.delete(id);
-  resultMemory.set(id, { data, elapsed });
+  resultMemory.set(id, { data, elapsed, previewSource: ws.previewSource });
   while (resultMemory.size > RESULT_MEMORY_LIMIT) {
     const oldest = [...resultMemory.keys()].find((key) => !imageQueueMemory.has(key));
     if (oldest === undefined) break;
@@ -287,6 +310,7 @@ export function renderWorkspace(container, toolId) {
 
   const remembered = resultMemory.get(tool.id);
   if (remembered) {
+    ws.previewSource = remembered.previewSource;
     renderResult(ws, remembered.data, remembered.elapsed, { focus: false });
   }
   if (hasBackgroundTask(ws)) run(ws);
@@ -336,11 +360,27 @@ function buildSpecs(ws) {
   const { tool } = ws;
   const specs = [
     specItem("输入", tool.upload ? (tool.acceptLabel || "任意文件") : "无需文件"),
-    specItem("引擎", tool.engine),
+    specItem("引擎", tool.id === "transcribe" ? "Whisper / Qwen" : tool.engine),
   ];
   (tool.extraSpecs || []).forEach((spec) => specs.push(specItem(spec.label, spec.value)));
-  if (tool.upload) specs.push(specItem("上限", fmtBytes(tool.upload.maxBytes || MAX_FILE_BYTES)));
+  if (tool.upload) {
+    specs.push(specItem("每个文件", "≤ " + uploadSize(tool.upload.maxBytes || MAX_FILE_BYTES)));
+  }
   return specs;
+}
+
+function uploadSize(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  const unit = bytes < 1024 ** 2 ? 1024 : 1024 ** 2;
+  return Number((bytes / unit).toFixed(2)) + (unit === 1024 ? " KiB" : " MiB");
+}
+
+function uploadTotal(ws) {
+  // Stored subtitle references add only a name. Local sidecars travel with
+  // the video, while the conversion, speech, checksum and image queues send
+  // a separate request per item.
+  const files = [...ws.files, ...Object.values(ws.extra).filter(value => value instanceof File)];
+  return files.reduce((total, file) => total + file.size, 0);
 }
 
 function buildInputPanel(ws) {
@@ -361,6 +401,17 @@ function buildInputPanel(ws) {
 
   if (tool.fields && tool.fields.length) {
     body.appendChild(buildFields(ws));
+  }
+  if (tool.upload && !tool.upload.sequential && !batchFor(tool.id) &&
+      (tool.upload.multiple || ws.extraSlots.size)) {
+    ws.els.uploadTotal = h("p", { class: "field-note", role: "status", "data-upload-total": "" });
+    body.appendChild(ws.els.uploadTotal);
+  }
+  if (tool.id === "subtitle-convert") body.append(editorLauncher(() => ws.values.encoding));
+  if (tool.id === "convert") {
+    ws.video = videoOptions(ws, () => syncRun(ws));
+    ws.batchPreview = batchPreflight(ws, () => syncRun(ws), batchFor(tool.id));
+    body.append(ws.video.preflight.controls, ws.video.panel, ws.batchPreview.controls);
   }
   if (tool.custom === "pdf-pages") {
     ws.pdfPages = buildPdfPages(() => syncRun(ws), ws.pdfDraft, () => clearFiles(ws));
@@ -384,7 +435,7 @@ function buildInputPanel(ws) {
       onClick: () => cancelRun(ws),
     },
     tool.id === "convert" ? "取消转换" : MEDIA_JOBS[tool.id] ? "取消任务"
-      : tool.upload?.sequential ? "停止队列" : tool.id === "transcribe" ? "取消等待" : "取消");
+      : tool.upload?.sequential ? "停止队列" : tool.id === "transcribe" ? "取消转写" : "取消");
 
   const runHint = h("span", { class: "run-hint" },
     tool.outputHint ? "保存到 " + tool.outputHint : "结果不写入磁盘",
@@ -396,16 +447,39 @@ function buildInputPanel(ws) {
   ws.els.cancelBtn = cancelBtn;
   ws.els.status = status;
 
-  body.append(h("div", { class: "run-bar" }, runBtn, cancelBtn, runHint), status);
+  const pinned = Boolean(ws.job || tool.upload?.multiple || tool.custom === "pdf-pages");
+  const actions = h("div", { class: "run-bar" }, runBtn, cancelBtn);
+  if (pinned) {
+    body.append(runHint, status);
+  } else {
+    actions.appendChild(runHint);
+    body.append(actions, status);
+  }
+
+  if (ws.job) {
+    ws.els.newTask = h("button", { type: "button", class: "btn btn-ghost btn-sm", hidden: true,
+      onClick: () => {
+        if (selectTask(tool.id, null)) window.dispatchEvent(new Event("toolbox:new-task"));
+      } }, "留在后台，提交新任务");
+    body.append(ws.els.newTask);
+  }
 
   ws.els.inputTag = h("span", { class: "panel-tag" });
-  return h("section", { class: "panel panel-input" },
-    h("header", { class: "panel-head" },
-      h("h2", { class: "panel-title" }, iconEl("settings", 18), "输入与设置"),
-      ws.els.inputTag
-    ),
-    body
-  );
+  const head = h("header", { class: "panel-head" },
+    h("h2", { class: "panel-title" }, iconEl("settings", 18), "输入与设置"),
+    ws.els.inputTag, pinned && actions);
+  if (pinned) {
+    // A tab stop can be inside the viewport but behind the sticky controls.
+    body.addEventListener("focusin", ({ target }) => {
+      if (!target.matches(":focus-visible")) return;
+      requestAnimationFrame(() => {
+        if (target === document.activeElement && target.getBoundingClientRect().top < head.getBoundingClientRect().bottom) {
+          target.scrollIntoView({ block: "center", behavior: "instant" });
+        }
+      });
+    });
+  }
+  return h("section", { class: "panel panel-input" + (pinned ? " has-run-header" : "") }, head, body);
 }
 
 function buildResultPanel(ws) {
@@ -418,6 +492,9 @@ function buildResultPanel(ws) {
       h("button", { class: "panel-tag section-link", type: "button", onClick: openHistory },
         iconEl("history", 16), "历史记录")
     ),
+    ws.video?.preflight.panel,
+    ws.batchPreview?.panel,
+    batchFor(ws.tool.id)?.panel,
     body
   );
 }
@@ -427,9 +504,9 @@ function renderEmptyResult(ws) {
   clear(ws.els.resultBody);
   const hasUpload = Boolean(ws.tool.upload);
   const text = hasUpload ? "选择文件并运行工具，即可在这里查看结果。" : "填写内容并运行工具，即可在这里查看结果。";
-  ws.els.resultBody.appendChild(
-    emptyState({ icon: ws.tool.icon, title: "等待处理", text })
-  );
+  const empty = emptyState({ icon: ws.tool.icon, title: "等待处理", text });
+  empty.dataset.waiting = "";
+  ws.els.resultBody.appendChild(empty);
 }
 
 /* ------------------------------------------------------------------ *
@@ -535,17 +612,29 @@ function buildDropzone(ws) {
   const queue = h("ul", { class: "file-queue", "aria-label": "待处理文件" });
   const note = h("p", { class: "dropzone-note", hidden: true },
     tool.upload.sequential
-      ? "每批最多 " + tool.upload.maxFiles + " 张。拖拽或用上移、下移按钮排序。"
-      : "还可继续添加文件，或拖拽排序");
+      ? "逐个提交，每批最多 " + tool.upload.maxFiles + " 张。拖拽或用上移、下移按钮排序。"
+      : batchFor(tool.id) ? "逐个提交，最多 20 个文件。可拖拽排序。" : "还可继续添加文件，或拖拽排序");
   ws.els.queue = queue;
   ws.els.queueNote = note;
   ws.els.multiple = true;
-
-  return h("div", { class: "dropzone-multi" }, dropzone, queue, note);
+  if (batchFor(tool.id)) {
+    const appendInput = h("input", { type: "file", multiple: true, hidden: true, accept: tool.accept,
+      onChange() {
+        handleFiles(ws, Array.from(appendInput.files), true);
+        appendInput.value = "";
+      } });
+    const append = h("button", { type: "button", class: "btn btn-secondary btn-sm",
+      onClick: () => appendInput.click() }, "追加到批次");
+    ws.els.completedNote = h("div", { class: "bench-actions", hidden: true }, appendInput, append,
+      h("span", { class: "field-note" }, "直接选择新文件会替换已完成项。追加时会重新处理当前文件。" +
+        (tool.id === "convert" ? "更换文件会重置裁剪、选轨和压缩设置。" : "")));
+    ws.els.appendBtn = append;
+  }
+  return h("div", { class: "dropzone-multi" }, dropzone, queue, note, ws.els.completedNote);
 }
 
-function handleFiles(ws, list) {
-  if (ws.submitting || ws.destroyed) return;
+async function handleFiles(ws, list, appendCompleted = false) {
+  if (ws.submitting || ws.destroyed || ws.confirmingBatch) return;
   const incoming = (list || []).filter(Boolean);
   if (!incoming.length) return;
   if (!ws.tool.upload) return;
@@ -555,7 +644,7 @@ function handleFiles(ws, list) {
 
   for (const file of incoming) {
     if (file.size > maxBytes) {
-      toast("「" + file.name + "」超过 " + fmtBytes(maxBytes) + " 上限。", { type: "error" });
+      toast("「" + file.name + "」超过 " + uploadSize(maxBytes) + " 上限。", { type: "error" });
       continue;
     }
     if (!acceptsFile(file, ws.tool.accept)) {
@@ -566,8 +655,36 @@ function handleFiles(ws, list) {
   }
   if (!accepted.length) return;
 
+  const replace = !appendCompleted && ws.completedSource && ws.completedSource === ws.files[0];
+  if (ws.video && ws.files.length === 1 && !replace) {
+    let customized = true;
+    try {
+      const v = ws.video.values();
+      customized = v.trim !== "none" || v.audio_track !== "auto" ||
+        (v.profile && v.profile !== "default") || (v.resolution && v.resolution !== "original");
+    } catch { /* Invalid trim values will also be reset. */ }
+    if (customized) {
+      ws.confirmingBatch = true;
+      const confirmed = await confirmDialog({
+        title: "切换到批量转换？",
+        message: "批量转换将处理每个完整文件，只保留输出格式。当前的裁剪、音轨和压缩设置会重置。",
+        confirmLabel: "加入批次", cancelLabel: "保留单文件设置",
+      });
+      ws.confirmingBatch = false;
+      if (!confirmed || ws.destroyed || ws.submitting) return;
+    }
+  }
+
   // A new selection after a polling error must not resume the previous file.
-  if (ws.tool.id === "transcribe" && ws.job.id) rememberTask(ws.job, null);
+  if (ws.job?.id) rememberTask(ws.job, null);
+  if (replace) {
+    ws.files = [];
+    resultMemory.delete(ws.tool.id);
+    renderEmptyResult(ws);
+  }
+  ws.completedSource = null;
+  if (ws.tool.id === "transcribe" && ws.replaceRecording) ws.files = [];
+  ws.replaceRecording = false;
   if (!multiple) {
     ws.files = [accepted[0]];
     if (accepted.length > 1) {
@@ -604,6 +721,8 @@ function revokeThumb(ws) {
 function renderFileState(ws) {
   const multiple = Boolean(ws.els.multiple);
   const files = ws.files;
+  if (ws.completedSource !== files[0]) ws.completedSource = null;
+  if (ws.els.completedNote) ws.els.completedNote.hidden = !ws.completedSource;
 
   if (!multiple) {
     const hasFile = files.length > 0;
@@ -637,8 +756,15 @@ function renderFileState(ws) {
       ws.els.queue.appendChild(buildQueueItem(ws, file, index));
     });
     if (ws.els.queueNote) ws.els.queueNote.hidden = files.length === 0;
+    if (ws.video) {
+      ws.els.queueNote.textContent = files.length > 1
+        ? "批量转换按列表顺序处理完整文件，可拖动排序。裁剪、选轨和压缩仅用于单文件。"
+        : "可添加更多文件进行批量预检，最多 20 个。";
+    }
   }
 
+  ws.video?.refresh();
+  ws.batchPreview?.refresh();
   ws.pdfPages?.setFile(files[0] || null);
   syncRun(ws);
 }
@@ -733,6 +859,10 @@ function buildQueueItem(ws, file, index) {
       "aria-label": "重试 " + file.name,
       onClick: () => run(ws, file),
     }, "重试") : null,
+    ws.tool.id === "subtitle-convert" && /\.(srt|vtt)$/i.test(file.name) ? h("button", {
+      type: "button", class: "btn btn-secondary btn-sm",
+      onClick: () => editLocal(file, ws.values.encoding),
+    }, "校订") : null,
     sortable ? h("div", { class: "file-queue-sort" },
       moveButton("up", -1, "上移", "↑"),
       moveButton("down", 1, "下移", "↓")
@@ -856,12 +986,12 @@ function buildField(ws, field) {
     });
     ws.controls.set(field.name, { el: select, field });
 
+    const label = h("label", { class: "field-label", for: id }, field.label);
+    const isModel = field.optionsSource === "models";
     return h("div", { class: "field" },
-      h("label", { class: "field-label", for: id }, field.label),
-      select,
-      fieldNote(field),
-      field.optionsSource === "models" ? [ws.els.modelDetails,
-        h("button", { type: "button", class: "engine-link", "data-models-open": "" }, "模型管理")] : null
+      isModel ? h("div", { class: "field-head model-field-head" }, label,
+        h("button", { type: "button", class: "engine-link", "data-models-open": "" }, "模型管理")) : label,
+      select, fieldNote(field), isModel ? ws.els.modelDetails : null
     );
   }
 
@@ -950,16 +1080,19 @@ function buildField(ws, field) {
         "aria-required": field.required ? "true" : "false",
       });
     textarea.value = field.value !== undefined ? String(field.value) : "";
-    textarea.addEventListener("input", () => {
-      ws.values[field.name] = textarea.value;
-      saveParams(ws);
+    ws.textDraft = bindTextDraft(ws.tool.id, textarea, value => {
+      ws.values[field.name] = value;
       syncRun(ws);
+      if (ws.tool.id === "markdown") updatePreviewState(ws);
     });
+    ws.values[field.name] = textarea.value;
+    ws.stopFns.push(ws.textDraft.dispose);
     ws.controls.set(field.name, { el: textarea, field });
 
     return h("div", { class: "field" },
       h("label", { class: "field-label", for: id }, field.label),
       textarea,
+      ws.textDraft.panel,
       fieldNote(field)
     );
   }
@@ -1018,8 +1151,9 @@ function buildExtraFileField(ws, field) {
   input.addEventListener("change", () => {
     const file = input.files && input.files[0];
     if (!file) return;
-    if (file.size > MAX_FILE_BYTES) {
-      toast("「" + file.name + "」超过 500 MB 上限，请压缩后再试。", { type: "error" });
+    const limit = field.maxBytes || MAX_FILE_BYTES;
+    if (file.size > limit) {
+      toast("「" + file.name + "」超过 " + uploadSize(limit) + " 上限，请压缩后再试。", { type: "error" });
       input.value = "";
       return;
     }
@@ -1039,7 +1173,7 @@ function buildExtraFileField(ws, field) {
   ws.extraSlots.set(field.name, { button, input, field, defaultLabel, selectStored });
 
   return h("div", { class: "field field-file" },
-    h("label", { class: "field-label", for: id }, field.label),
+    h("label", { class: "field-label", for: id }, field.label + (field.maxBytes ? " · 上限 " + uploadSize(field.maxBytes) : "")),
     button,
     input,
     fieldNote(field)
@@ -1131,6 +1265,11 @@ function validateNumericFields(ws) {
 function missingRequirement(ws) {
   const { tool } = ws;
   if (hasBackgroundTask(ws)) return "";
+  if (ws.video?.preflight.issue) return ws.video.preflight.issue;
+  if (ws.batchPreview?.issue) return ws.batchPreview.issue;
+  if (ws.els.uploadTotal && uploadTotal(ws) > MAX_FILE_BYTES) {
+    return "本次文件合计超过 500 MiB，请移除文件或改用更小的文件。";
+  }
   if (ws.engineIssue) return ws.engineIssue;
   if (tool.upload && !ws.files.length) {
     return "请先选择要处理的文件。";
@@ -1152,30 +1291,84 @@ function missingRequirement(ws) {
 }
 
 function syncRun(ws) {
+  if (ws.els.uploadTotal) {
+    const total = uploadTotal(ws);
+    ws.els.uploadTotal.classList.toggle("field-error", total > MAX_FILE_BYTES);
+    ws.els.uploadTotal.textContent = total > MAX_FILE_BYTES
+      ? "本次提交合计 " + total.toLocaleString("zh-CN") + " B，超出 " + uploadSize(total - MAX_FILE_BYTES) +
+        "（上限 500 MiB），请移除或更换文件。"
+      : "本次提交合计 " + uploadSize(total) + " / 500 MiB";
+  }
+  if (ws.tool.id === "burn-subtitles") {
+    ws.controls.get("encoding").el.closest(".field").hidden = Boolean(ws.extra.srt && !(ws.extra.srt instanceof File));
+  }
   if (ws.els.modelSelect && ws.modelData) {
     const data = ws.modelData;
-    const name = ws.values.model || data.default || data.current || "base";
+    const auto = automaticSpeechModel(data, ws.capabilities, ws.values.language);
+    const label = auto === "qwen-asr" ? "Qwen3-ASR · 0.6B" :
+      auto === "faster-base" ? "faster-whisper · base" : auto ? "Whisper " + auto : "暂无可用模型";
+    ws.els.modelSelect.options[0].textContent = "自动（" + label + "）";
+    const name = ws.speechModel = ws.values.model || auto;
     const fast = name === "faster-base";
     const cached = data.models.some(model => model.name === name && model.cached);
+    const qwen = name === "qwen-asr";
+    const output = ws.controls.get("qwen_output")?.el;
+    const installed = key => data.qwen?.some(item => item.name === key && item.installed);
+    const captions = qwen && output?.value === "subtitles";
+    ws.els.modelSelect.closest(".field").querySelector(".field-note").hidden = qwen || fast || !name;
     const device = ws.controls.get("device")?.el;
-    if (device) device.closest(".field").hidden = !fast;
-    ws.modelReady = fast ? data.fast_ready : cached && data.package_available !== false;
+    if (output) output.closest(".field").hidden = !qwen;
+    if (device) {
+      const container = device.closest(".field");
+      container.hidden = !fast && !qwen;
+      const labels = qwen ? ["CPU · BF16", "NVIDIA GPU · BF16（失败时改用 CPU）"] : null;
+      for (const [i, opt] of [...device.options].entries()) {
+        opt.dataset.label ??= opt.textContent;
+        opt.textContent = labels?.[i] || opt.dataset.label;
+      }
+      container.querySelector(".field-note").textContent = qwen
+        ? (installed("qwen-cuda") ? "显存不足时自动切换到 CPU。" : "使用 GPU 需另装 Qwen NVIDIA 加速组件，未安装时使用 CPU。")
+        : ws.controls.get("device").field.note;
+    }
+    const language = ws.controls.get("language").el;
+    const cantonese = language.querySelector('[value="yue"]');
+    if (qwen && !cantonese) language.add(new Option("粤语", "yue"), 2);
+    if (!qwen && cantonese) {
+      if (language.value === "yue") {
+        ws.values.language = language.value = "auto";
+        saveParams(ws);
+      }
+      cantonese.remove();
+    }
+    ws.controls.get("segmentation").el.closest(".field").hidden = captions;
+    ws.modelReady = qwen ? data.qwen_ready && (!captions || installed("qwen-align"))
+      : fast ? data.fast_ready : cached && data.package_available !== false;
     ws.els.modelDetails.hidden = false;
-    ws.els.modelDetails.textContent = fast
-      ? (data.fast_ready ? "加速运行库和 base 模型已就绪。" : "请先安装 faster-whisper 运行库与专用 base 模型。")
+    const gpu = device?.value === "cuda" && (!qwen || installed("qwen-cuda"));
+    const hardware = gpu ? "NVIDIA GPU 优先" : "CPU";
+    ws.els.modelDetails.textContent = !name ? "暂无可用模型，请打开模型管理安装或导入。"
+      : qwen
+      ? (data.qwen?.[0]?.compatible === false ? "请使用 Windows x64 Python 3.12 桌面版。"
+        : !data.qwen_ready ? "请先在模型管理中安装 Qwen 运行库和识别模型。"
+        : captions && !installed("qwen-align") ? "还需安装字幕对齐模型，也可以切换到纯文本。"
+        : "Qwen3-ASR · " + hardware + (captions ? " · 文字和字幕" : " · 纯文本，不生成字幕"))
+      : fast
+      ? (data.fast_ready ? "faster-whisper · " + hardware + " · 文字和字幕" : "请先安装 faster-whisper 运行库与专用 base 模型。")
       : data.package_available === false ? "请先在模型管理中查看运行库安装方式。"
-      : cached ? "将使用本机模型 " + name + "。" : name + " 尚未安装。请先打开模型管理，安装完成后再开始转写。";
+      : cached ? "Whisper " + name + " · 自动选择设备 · 文字和字幕" : name + " 尚未安装。请先打开模型管理，安装完成后再开始转写。";
   }
   if (ws.els.engineNote) {
-    ws.engineIssue = toolIssue(ws.tool, ws.capabilities, ws.values, ws.files[0]?.name);
+    const values = ws.els.modelSelect ? { ...ws.values, model: ws.speechModel } : ws.values;
+    const input = ws.els.modelSelect ? ws.files.find(f => !/\.wav$/i.test(f.name)) || ws.files[0] : ws.files[0];
+    ws.engineIssue = toolIssue(ws.tool, ws.capabilities, values, input?.name);
     const message = ws.engineIssue || (ws.probeFailed ? "无法检测引擎状态" : "");
     ws.els.engineMessage.textContent = message;
     ws.els.engineNote.hidden = !message;
   }
   const button = ws.els.runBtn;
   if (!button) return;
-  ws.els.inputTag.textContent = ws.files.length ? "已选 " + ws.files.length + " 个文件"
-    : !ws.tool.upload ? "文本输入" : ws.tool.upload.multiple ? "支持多选" : "单个文件";
+  ws.els.inputTag.textContent = ws.batchPreview?.selectionLabel || (ws.files.length ? "已选 " + ws.files.length + " 个文件"
+    : !ws.tool.upload ? "文本输入" : ws.tool.upload.multiple ? "支持多选" : "单个文件");
   if (ws.submitting) {
     button.disabled = true;
     return;
@@ -1207,9 +1400,17 @@ function setRunBusy(ws, busy) {
   const button = ws.els.runBtn;
   const cancel = ws.els.cancelBtn;
   if (!button) return;
-  if (ws.tool.upload?.sequential) {
+  if (ws.els.appendBtn) ws.els.appendBtn.disabled = busy;
+  if (ws.video) {
+    ws.video.panel.inert = busy;
+    ws.video.preflight.controls.inert = busy;
+    ws.batchPreview.controls.inert = busy;
+  }
+  if (ws.els.newTask) ws.els.newTask.hidden = !busy || !ws.job.id;
+  if (ws.tool.upload?.sequential || ws.job) {
     ws.controls.forEach(({ el }) => { el.disabled = busy; });
     if (busy) ws.els.queue?.querySelectorAll("button").forEach((item) => { item.disabled = true; });
+    else if (ws.tool.upload?.multiple) renderFileState(ws);
   }
   if (busy) {
     button.dataset.originalLabel = ws.tool.primary;
@@ -1234,7 +1435,7 @@ function setRunBusy(ws, busy) {
 function bindRunHotkeys(ws, root) {
   root.addEventListener("keydown", (event) => {
     const mod = event.ctrlKey || event.metaKey;
-    if (!mod || event.key !== "Enter") return;
+    if (!mod || event.key !== "Enter" || event.isComposing) return;
     event.preventDefault();
     if (ws.submitting || ws.destroyed) return;
     const missing = missingRequirement(ws);
@@ -1249,15 +1450,11 @@ function bindRunHotkeys(ws, root) {
 
 function cancelRun(ws) {
   if (!ws.submitting || !ws.abort) return;
-  if (MEDIA_JOBS[ws.tool.id]) {
+  if (ws.job) {
     cancelMediaRun(ws);
     return;
   }
   ws.cancelled = true;
-  if (ws.tool.id === "transcribe") {
-    ws.job.upload?.abort();
-    rememberTask(ws.job, null);
-  }
   if (ws.els.cancelBtn) ws.els.cancelBtn.disabled = true;
   try {
     ws.abort.abort();
@@ -1269,13 +1466,20 @@ function cancelRun(ws) {
 async function cancelMediaRun(ws) {
   if (ws.conversionCancelling) return;
   ws.conversionCancelling = true;
+  ws.cancelled = true;
   ws.els.cancelBtn.disabled = true;
-  updateBusy(ws, { text: "正在请求取消…" });
+  updateBusy(ws, { text: "正在取消…" });
+  setStatusLine(ws.els.status, "正在取消…", "busy");
   try {
+    // If the native upload passed its commit point, start resolves with an ID
+    // even after abort(). In that case cancel the task and keep polling it.
+    if (ws.job.upload && !ws.job.sent) ws.job.upload.abort();
     const taskId = ws.job.id || await ws.job.start;
-    if (taskId) await api.requestJSON(MEDIA_JOBS[ws.tool.id] + "/" + encodeURIComponent(taskId), { method: "DELETE" });
+    if (taskId) await cancelTask(ws.tool.id, taskId);
   } catch (error) {
-    if (!ws.destroyed) toast(error.message || "取消失败，请重试。", { type: "error" });
+    if (!ws.destroyed && ws.job.id && error.name !== "AbortError") {
+      toast(error.message || "取消未确认，请在任务中心查看。", { type: "error" });
+    }
   } finally {
     ws.conversionCancelling = false;
   }
@@ -1329,7 +1533,9 @@ function buildMultipart(ws, files = ws.files, values = ws.values) {
   }
 
   form.append("tool", tool.id);
+  if (tool.id === "transcribe" && ws.speechModel) form.set("model", ws.speechModel);
   form.append("tool_name", tool.name);
+  if (ws.video && files.length === 1) for (const [name, value] of Object.entries(ws.video.values())) form.append(name, value);
   ws.pdfPages?.appendEdits(form);
   return form;
 }
@@ -1360,6 +1566,7 @@ async function submitMultipart(ws, form = buildMultipart(ws), label = "", {
       updateBusy(ws, { text });
     },
     onUploaded: () => {
+      if (ws.job) ws.job.sent = true;
       if (ws.destroyed || ws.conversionCancelling || signal?.aborted) return;
       const text = label + "文件已上传，正在处理…";
       setStatusLine(ws.els.status, text, "busy");
@@ -1373,18 +1580,36 @@ async function startBackgroundTask(ws, endpoint) {
   if (!job.id && !job.start) {
     // Navigation stops polling only. Explicit cancellation can also stop a pending upload.
     const upload = job.upload = new AbortController();
-    job.start = submitMultipart(ws, buildMultipart(ws), "", { endpoint, signal: upload.signal })
+    const form = buildMultipart(ws);
+    const lease = ws.video?.preflight.claim();
+    // Keep the original File for an explicit task retry. The probe ID is
+    // consumed once and must never be stored as a retry parameter.
+    let submission = form;
+    if (lease) {
+      submission = new FormData();
+      for (const [key, value] of form) if (key !== "file") submission.append(key, value);
+      submission.append("probe_id", lease);
+      updateBusy(ws, { text: "正在提交预检文件…" });
+      setStatusLine(ws.els.status, "正在提交预检文件…", "busy");
+    }
+    job.sent = Boolean(lease);
+    job.start = submitMultipart(ws, submission, "", { endpoint, signal: upload.signal })
       .then(({ task_id: id }) => {
-        upload.signal.throwIfAborted();
         if (!id) throw new Error("后端没有返回任务编号。");
         rememberTask(job, id);
+        trackTask(id, form);
         return id;
+      }).catch(error => {
+        if (lease && error.code !== "network") ws.video.preflight.release(lease);
+        throw error;
       }).finally(() => {
         job.upload = null;
         job.start = null;
       });
   }
-  return job.id || await job.start;
+  const id = job.id || await job.start;
+  if (!ws.destroyed) ws.els.newTask.hidden = false;
+  return id;
 }
 
 async function runMediaJob(ws) {
@@ -1409,8 +1634,8 @@ async function runMediaJob(ws) {
       throw new DOMException("Cancelled", "AbortError");
     }
     const progress = task.progress == null ? null : Math.floor(task.progress * 100);
-    const text = task.status === "cancelling" || ws.conversionCancelling ? "正在取消转换…"
-      : task.status === "publishing" ? "正在保存结果…"
+    const text = task.status === "publishing" ? "正在保存结果，成品将保留…"
+      : task.status === "cancelling" || ws.conversionCancelling ? "正在取消转换…"
       : task.stage === "preparing" ? "正在读取媒体信息…"
       : progress === null ? "正在转换 · 已处理 " + fmtSeconds(task.processed_seconds)
       : "正在转换… " + progress + "%";
@@ -1431,31 +1656,50 @@ async function runTranscribe(ws) {
       signal: ws.abort.signal,
       onUpdate: (data) => {
         if (ws.destroyed) return;
+        if (Number.isFinite(data.elapsed_seconds)) {
+          ws.conversionElapsed = data.elapsed_seconds;
+          ws.els.busyElapsed.textContent = "已用 " + fmtSeconds(data.elapsed_seconds);
+        }
         const estimate = Number(data.estimated_seconds) || 0;
         const progress = Number(data.progress) || 0;
         const percent = Math.max(0, Math.min(100, progress * 100));
-        if (data.stage === "cpu_fallback") {
-          updateBusy(ws, { text: "GPU 执行失败，正在使用 CPU INT8 转写…", progress: null, hint: "" });
+        ws.els.cancelBtn.disabled = data.status !== "processing" || ws.conversionCancelling;
+        if (ws.conversionCancelling || data.status === "cancelling" || data.status === "publishing" || data.stage === "queued") {
+          const text = data.status === "publishing" ? "正在保存结果，成品将保留…" :
+            ws.conversionCancelling || data.status === "cancelling" ? "正在取消转写…" : "正在排队，等待上一项识别完成…";
+          updateBusy(ws, { text, hint: "", progress: null });
+          setStatusLine(ws.els.status, text, "busy");
+        } else if (data.stage === "aligning" || data.stage === "preparing") {
+          const text = data.stage === "aligning" ? "正在对齐字幕…" : "正在检查组件并解码音频…";
+          updateBusy(ws, { text, progress: data.measured ? percent : null, hint: "" });
+          setStatusLine(ws.els.status, text, "busy");
+        } else if (data.stage === "cpu_fallback") {
+          updateBusy(ws, { text: "GPU 不可用，正在切换到 CPU…", progress: null, hint: "" });
         } else if (data.stage === "loading_model") {
           updateBusy(ws, {
-            text: "正在加载 Whisper 模型…",
+            text: "正在加载语音模型…",
             progress: null,
             hint: "模型加载完成后会自动开始转写。",
           });
           setStatusLine(ws.els.status, "正在准备模型…", "busy");
         } else {
-          updateBusy(ws, {
-            text: "正在转写音频… " + Math.round(percent) + "%",
-            progress: percent,
-            hint: estimate ? "预计转写时间约 " + fmtSeconds(estimate) + "，实际用时取决于设备。" : "",
-          });
-          setStatusLine(ws.els.status, "正在转写… " + Math.round(percent) + "%", "busy");
+          const measured = data.measured ?? percent > 0;
+          const text = measured ? "正在转写… " + Math.round(percent) + "%" : "正在转写音频…";
+          updateBusy(ws, { text, progress: measured ? percent : null,
+            hint: estimate ? "预计总耗时约 " + fmtSeconds(estimate) + "，实际用时取决于设备。" : "" });
+          setStatusLine(ws.els.status, text, "busy");
         }
       },
     });
     if (!ws.destroyed) rememberTask(ws.job, null);
     return result;
   } catch (error) {
+    if (!ws.destroyed && error.code === "task_cancelled") {
+      ws.replaceRecording = true;
+      rememberTask(ws.job, null);
+      ws.cancelled = true;
+      throw new DOMException("Cancelled", "AbortError");
+    }
     if (!ws.destroyed && (error.status === 404 || error.code === "transcribe_failed")) {
       rememberTask(ws.job, null);
     }
@@ -1527,6 +1771,20 @@ async function run(ws, retryFile = null) {
   if (!hasBackgroundTask(ws) && !validateNumericFields(ws)) return;
 
   const { tool } = ws;
+  const batch = batchFor(tool.id);
+  if (batch && ws.files.length > 1 && !hasBackgroundTask(ws)) {
+    const params = fieldValueEntries(ws);
+    if (tool.id === "transcribe") params.model = ws.speechModel;
+    if (params.model === "qwen-asr" && params.qwen_output === "subtitles") params.segmentation = "pauses";
+    if (batch.start(ws.files, params, ws.batchPreview?.selection())) {
+      clearFiles(ws);
+      resultMemory.delete(tool.id);
+      renderEmptyResult(ws);
+      batch.panel.scrollIntoView({ block: "nearest" });
+      setStatusLine(ws.els.status, "", "");
+    }
+    return;
+  }
   ws.submitting = true;
   ws.conversionElapsed = null;
   ws.deletedDuringRun.clear();
@@ -1545,7 +1803,7 @@ async function run(ws, retryFile = null) {
     hint: "处理在本机完成，请保持页面打开。",
     progress: tool.custom === "transcribe" ? 0 : null,
   });
-  if (!MEDIA_JOBS[tool.id]) startElapsedTimer(ws, startedAt);
+  if (!ws.job) startElapsedTimer(ws, startedAt);
 
   try {
     if (tool.upload?.sequential) {
@@ -1558,9 +1816,23 @@ async function run(ws, retryFile = null) {
     } else if (tool.custom === "transcribe") {
       data = await runTranscribe(ws);
     } else if (tool.body === "json") {
-      data = await api.postJSON(tool.endpoint, buildJsonPayload(ws), {
+      const payload = buildJsonPayload(ws);
+      data = await api.postJSON(tool.endpoint, payload, {
         signal: ws.abort.signal,
       });
+      if (tool.id === "markdown" && !ws.destroyed) {
+        if (payload.text !== ws.values.text) {
+          // Never replace the visible preview with a response for an older edit.
+          const previous = resultMemory.get(tool.id);
+          if (previous) renderResult(ws, previous.data, previous.elapsed, { focus: false });
+          else {
+            renderEmptyResult(ws);
+            setStatusLine(ws.els.status, "输入已更改，请重新渲染预览。", "info");
+          }
+          return;
+        }
+        ws.previewSource = payload.text;
+      }
     } else {
       data = await submitMultipart(ws);
     }
@@ -1574,12 +1846,16 @@ async function run(ws, retryFile = null) {
       remaining = ws.files.length;
       renderFileState(ws);
     }
+    if (batch && ws.files.length === 1) {
+      ws.completedSource = ws.files[0];
+      ws.els.completedNote.hidden = false;
+    }
     renderResult(ws, data, elapsed);
-    const status = remaining
+    const status = ws.job && ws.cancelled ? "任务已完成，成品已保留。" : remaining
       ? "已完成 · " + remaining + " 个文件待重试"
       : "已完成 · 用时 " + fmtSeconds(elapsed);
     setStatusLine(ws.els.status, status, "ok");
-    toast((data && data.__message) || "已完成", { type: "ok" });
+    if (tool.id !== "markdown") toast((data && data.__message) || "已完成", { type: "ok" });
     announce(tool.name + " 已完成");
     invalidateHistory();
     loadToolRecent(ws, { force: true });
@@ -1589,13 +1865,16 @@ async function run(ws, retryFile = null) {
     if (error && error.name === "AbortError" && !cancelled) return;
     const elapsed = ws.conversionElapsed ?? (performance.now() - startedAt) / 1000;
     if (cancelled) {
-      const stopped = Boolean(MEDIA_JOBS[tool.id]);
-      const message = stopped ? "转换已取消，未完成文件已清理。" : "已取消等待，服务器可能仍在处理。";
+      const stopped = Boolean(ws.job);
+      const message = stopped ? (tool.id === "transcribe" ? "转写已取消" : "转换已取消，未完成文件已清理。") : "已取消等待，服务器可能仍在处理。";
       renderCancelled(ws, elapsed, { stopped });
       setStatusLine(ws.els.status, message, "error");
       toast(message, { type: "info" });
       announce(message);
     } else {
+      if (ws.job && ws.cancelled && (error.code === "network" || error.code === "desktop_unavailable")) {
+        error.message = "取消状态待确认，请检查任务中心和历史记录后再提交。";
+      }
       renderError(ws, error, elapsed);
       setStatusLine(ws.els.status, error.message || "处理失败", "error");
       toast(error.message || "处理失败，请重试。", { type: "error" });
@@ -1663,7 +1942,8 @@ function resultTitle(ws, data) {
   const files = Array.isArray(data.files) ? data.files : [];
   const inputName = ws.files[0] ? ws.files[0].name : "";
   if (data.kind === "transcript") {
-    return (data.filename || inputName || "转写结果") + " · 文本与字幕";
+    const label = data.empty ? "未检测到语音" : data.segments?.length ? "文本与字幕" : "纯文本";
+    return (data.filename || inputName || "转写结果") + " · " + label;
   }
   if (data.kind === "html") return "Markdown 渲染结果";
   if (data.kind === "fields") return "校验结果";
@@ -1773,7 +2053,7 @@ function buildResultFiles(files, { toolId, onDelete }) {
     if (preview || burn) {
       wrap.append(h("div", { class: preview ? "result-file-with-preview" : null },
         row,
-        burn ? h("div", { class: "result-file-actions" }, burn) : null,
+        burn ? h("div", { class: "result-file-actions" }, editButton(file), burn) : null,
         preview ? h("details", { class: "result-file-preview" },
           h("summary", {}, "字幕预览 · " + name),
           metaChips(file.meta || []),
@@ -1800,13 +2080,14 @@ function buildToolbar(ws, data) {
       "复制文本"));
   }
 
-  if (data.kind === "transcript" && !data.empty && Array.isArray(data.segments) && data.segments.length) {
-    const filename = (data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : "transcript") + ".srt";
-    toolbar.appendChild(h("button",
+  const srt = data.kind === "transcript" && !data.empty &&
+    data.files?.find(file => /\.srt$/i.test(file.name) && file.url && file.available !== false);
+  if (srt) {
+    toolbar.appendChild(h("a",
       {
         class: "btn btn-ghost btn-sm",
-        type: "button",
-        onClick: () => downloadSrt(data.segments, filename),
+        href: srt.url,
+        download: subtitleDisplayName(srt),
       },
       iconEl("download", 14),
       "下载 SRT"));
@@ -1902,6 +2183,18 @@ function buildFieldRows(fields) {
     wrap.appendChild(row);
   });
   return wrap;
+}
+
+function updatePreviewState(ws) {
+  const card = ws.els.resultBody?.querySelector(".result-card .prose")?.closest(".result-card");
+  if (!card) return;
+  const stale = ws.values.text !== ws.previewSource;
+  if (card.classList.contains("is-stale") === stale && !ws.els.status.classList.contains("is-busy")) return;
+  card.classList.toggle("is-stale", stale);
+  const badge = card.querySelector(".result-badge");
+  badge.classList.toggle("is-ok", !stale);
+  badge.textContent = stale ? "预览已过期" : "完成";
+  setStatusLine(ws.els.status, stale ? "内容已更改，点击「渲染预览」更新结果。" : "预览已与输入一致", stale ? "info" : "ok");
 }
 
 function renderResult(ws, data, elapsed, { focus = true } = {}) {
@@ -2038,6 +2331,7 @@ function renderResult(ws, data, elapsed, { focus = true } = {}) {
 
   body.appendChild(card);
   rememberResult(ws, data, elapsed);
+  if (ws.tool.id === "markdown") updatePreviewState(ws);
   if (focus) {
     window.requestAnimationFrame(() => {
       if (ws.destroyed) return;
@@ -2073,7 +2367,8 @@ function renderError(ws, error, elapsed) {
         },
         iconEl("refresh", 14),
         "重试"),
-      h("span", { class: "muted" }, "输入内容已保留，修复问题后可直接重试。")
+      h("span", { class: "muted" }, hasBackgroundTask(ws) ? "重试将继续查询原任务。" :
+        ws.tool.upload && !ws.files.length ? "请重新选择文件，或从任务中心按原参数重试。" : "输入内容已保留，修复问题后可直接重试。")
     )
   );
   body.appendChild(card);
@@ -2090,14 +2385,12 @@ function renderCancelled(ws, elapsed, { stopped = false } = {}) {
     { class: "result-card is-cancelled", tabindex: "-1", role: "status" },
     h("div", { class: "result-head" },
       h("span", { class: "result-badge is-cancelled" }, "已取消"),
-      h("span", { class: "result-title" }, stopped ? "转换已取消" : "已取消等待"),
+      h("span", { class: "result-title" }, stopped ? (ws.tool.id === "transcribe" ? "转写已取消" : "转换已取消") : "已取消等待"),
       h("span", { class: "result-time" }, fmtSeconds(elapsed))
     ),
     h("p", { class: "result-cancelled" },
       stopped ? "未完成文件已清理，可以重新提交。" :
-      ws.tool.id === "transcribe"
-        ? "已停止等待。已提交的转写可能仍在运行，完成后可在历史记录中查看。重新运行会提交新任务。"
-        : "已停止等待，服务器可能仍在后台处理本次请求。输入与文件已保留，可以直接重试。"),
+      "已停止等待，服务器可能仍在后台处理本次请求。输入与文件已保留，可以直接重试。"),
     h("div", { class: "result-actions" },
       h("button",
         {
@@ -2139,6 +2432,8 @@ function resetForAnotherRun(ws) {
     ws.els.modelSelect.value = "";
   }
   resultMemory.delete(ws.tool.id);
+  ws.previewSource = undefined;
+  ws.textDraft?.changed();
   saveParams(ws);
   setStatusLine(ws.els.status, "", "");
   renderFileState(ws);
@@ -2153,7 +2448,7 @@ function resetForAnotherRun(ws) {
 
 function showHelp(ws) {
   const tool = ws.tool;
-  const parts = [tool.desc, "引擎 " + tool.engine];
+  const parts = [tool.desc, "引擎 " + (tool.id === "transcribe" ? "Whisper / Qwen" : tool.engine)];
   if (tool.acceptLabel) parts.push("输入 " + tool.acceptLabel);
   if (tool.outputHint) parts.push("输出 " + tool.outputHint);
   toast(parts.join(" · "), { type: "info", duration: 6000 });
@@ -2201,22 +2496,31 @@ async function loadModelOptions(ws) {
     const data = await api.fetchModels();
     if (ws.destroyed || !select.isConnected) return;
     const models = Array.isArray(data && data.models) ? data.models : [];
-    const current = data && data.current ? data.current : "";
     ws.modelData = { ...data, models };
     select.replaceChildren();
-    select.appendChild(h("option", { value: "" }, "自动（" + (data.default || current || "base") + "）"));
+    select.appendChild(h("option", { value: "" }, "自动"));
+    const saved = readParams(ws.tool.id);
+    const savedModel = saved.model;
     models.forEach((model) => {
       const label = model.name + (model.cached
         ? " · 已缓存"
         : " · 未安装" + (model.size_mb ? " " + modelSizeLabel(model.size_mb) : ""));
       select.appendChild(h("option", { value: model.name }, label));
     });
-    if (data.fast?.length) {
+    if (data.qwen?.length || data.qwen_ready || savedModel === "qwen-asr") {
+      select.appendChild(h("option", { value: "qwen-asr" },
+        "Qwen3-ASR · 0.6B" + (data.qwen_ready ? " · 可用" : " · 未安装")));
+    }
+    if (data.fast?.length || data.fast_ready || savedModel === "faster-base") {
       select.appendChild(h("option", { value: "faster-base" },
         "faster-whisper · base" + (data.fast_ready ? " · 可用" : " · 未安装")));
     }
-    select.disabled = false;
-    const savedModel = readParams(ws.tool.id).model;
+    select.disabled = ws.submitting;
+    if ((!savedModel || savedModel === "qwen-asr") && saved.language === "yue") {
+      const lang = ws.controls.get("language").el;
+      if (!lang.querySelector('[value="yue"]')) lang.add(new Option("粤语", "yue"), 2);
+      ws.values.language = lang.value = "yue";
+    }
     const canRestore = savedModel &&
       Array.from(select.options).some((option) => option.value === savedModel);
     select.value = canRestore ? savedModel : "";

@@ -59,7 +59,7 @@ def manifest(stage: Path, voice: bool) -> None:
         raise ValueError("Expected the base model in the Whisper edition only")
     for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "installer/ChineseSimplified.LICENSE.txt"):
         shutil.copy2(ROOT / filename, stage)
-    for required in ("Toolbox.exe", "runtime/LICENSE.txt", "runtime/pythonw.exe",
+    for required in ("Toolbox.exe", "runtime/LICENSE.txt", "runtime/pythonw.exe", "toolbox/speech_segments.py",
                      "prerequisites/WebView2-LICENSE.txt", "prerequisites/WebView2-NOTICE.txt",
                      "prerequisites/MicrosoftEdgeWebview2Setup.exe"):
         if not (stage / required).is_file():
@@ -164,12 +164,16 @@ def main() -> None:
         parser.add_argument(f"--{edition}-runtime", type=Path, help="Trusted standalone runtime with dependencies")
     args = parser.parse_args()
     work = args.out.resolve()
+    from build_space import preflight
+    editions = ("Whisper", "Core") if args.edition == "Both" else (args.edition,)
+    preflight(work, [(getattr(args, name.lower() + "_runtime"), 150 if name == "Whisper" else 0)
+                     for name in editions], public=True)
     work.mkdir(parents=True, exist_ok=False)
     assets = work / "pending"
     assets.mkdir()
     if args.fast_dir:
         fast_packages(args.fast_dir, assets)
-    for edition in (("Whisper", "Core") if args.edition == "Both" else (args.edition,)):
+    for edition in editions:
         build(work, assets, edition, getattr(args, edition.lower() + "_runtime"), args.fast_dir)
     lines = []
     for path in sorted(assets.iterdir()):

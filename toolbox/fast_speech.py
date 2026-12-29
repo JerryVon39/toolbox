@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from . import components, config, ownership
@@ -35,14 +36,14 @@ def installed(name):
         return False
     path = location(name)
     receipt = ownership.lookup(path, group(name))
-    return bool(receipt and receipt.get("digest") == ASSETS[name]["sha256"] and ownership.plain(path))
+    return ownership.directory_status(path, receipt, ASSETS[name]["sha256"])["installed"]
 
 
 def ready():
     return installed(RUNTIME) and installed(MODEL)
 
 
-def worker(runtime, audio="", language="", device="check", model=""):
+def worker(runtime, audio="", language="", device="check", model="", *, split=False, check=None, progress=None):
     # pythonw can omit console streams. Use the paired interpreter with CREATE_NO_WINDOW.
     exe = Path(sys.executable)
     if exe.name.lower() == "pythonw.exe":
@@ -52,8 +53,19 @@ def worker(runtime, audio="", language="", device="check", model=""):
     if device == "cuda" and (directory := components.preferences().get("cuda")):
         env = os.environ.copy()
         env["TOOLBOX_CUDA_DIR"] = os.pathsep.join([directory, env.get("TOOLBOX_CUDA_DIR", "")])
-    return run([str(exe), "-I", "-B", str(script), str(runtime), str(model), str(audio),
-                language or "", device], env=env, timeout=60 if device == "check" else 6 * 3600)
+    with tempfile.TemporaryDirectory(prefix="toolbox-speech-") as directory:
+        marker = Path(directory) / "seconds"
+
+        def tick():
+            if progress:
+                try:
+                    progress(float(marker.read_text("ascii")))
+                except (OSError, ValueError):
+                    pass
+
+        return run([str(exe), "-I", "-B", str(script), str(runtime), str(model), str(audio),
+                    language or "", device, "pauses" if split else "whole", str(marker)],
+                   env=env, timeout=60 if device == "check" else 6 * 3600, check=check, on_tick=tick)
 
 
 def verify(stage, name):
@@ -71,7 +83,7 @@ def validate(device):
         raise ToolError("请先在模型管理中安装 faster-whisper 运行库和 base 模型。", "model_not_installed", 409)
 
 
-def transcribe(path, language, device, stage):
+def transcribe(path, language, device, stage, *, split=False, check=None, progress=None):
     validate(device)
     stage("loading_model")
     runtime, model = location(RUNTIME), location(MODEL)
@@ -86,7 +98,11 @@ def transcribe(path, language, device, stage):
     stage("transcribing")
     fallback = False
     for target in (["cuda", "cpu"] if device == "cuda" else ["cpu"]):
-        result = worker(runtime, path, language, target, model)
+        if check:
+            check()
+        result = worker(runtime, path, language, target, model, split=split, check=check, progress=progress)
+        if check:
+            check()
         if result.returncode == 0:
             data = json.loads(result.stdout)
             data["fallback"] = fallback

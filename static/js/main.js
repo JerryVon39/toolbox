@@ -21,7 +21,8 @@ import { fetchCapabilities } from "./api.js";
 import { openEngines, toolIssue, watchEngines } from "./engines.js";
 import { renderHome, favorites } from "./home.js";
 import { openModels } from "./models.js";
-import { renderWorkspace } from "./workspace.js";
+import { initTasks } from "./tasks.js";
+import { renderWorkspace, selectTask } from "./workspace.js";
 import { initHistory, openHistory, closeHistory, isHistoryOpen } from "./history.js";
 import { initPalette, openPalette, closePalette, isPaletteOpen } from "./palette.js";
 import { migratePreferences, savePreference } from "./preferences.js";
@@ -366,6 +367,7 @@ function bindShellEvents() {
 
   document.addEventListener("keydown", (event) => {
     const mod = event.ctrlKey || event.metaKey;
+    if (document.querySelector(".bench-dialog[open]")) return;
     const key = (event.key || "").toLowerCase();
 
     if (mod && !event.altKey && key === "k") {
@@ -409,6 +411,10 @@ function init() {
   applyTheme(currentTheme(), { persist: false });
   renderSideNav();
   bindShellEvents();
+  initTasks((tool, id) => {
+    if (selectTask(tool, id)) renderRoute();
+  });
+  window.addEventListener("toolbox:new-task", renderRoute);
   loadEngineSummary();
   renderRoute();
   syncNavA11y();

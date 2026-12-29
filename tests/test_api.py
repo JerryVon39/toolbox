@@ -1145,7 +1145,7 @@ def check_pdf_document_structure(ctx: Ctx):
         writer = PdfWriter()
         for _ in range(3):
             writer.add_blank_page(width=150, height=200)
-        writer.add_outline_item(label, 2)
+        writer.add_outline_item(title=label, page_number=2)
         link = writer.add_annotation(1, Link(rect=(10, 10, 30, 30), target_page_index=2))
         link["/Dest"][0] = writer.pages[2].indirect_reference
         widget = writer.add_annotation(1, DictionaryObject({
@@ -1211,8 +1211,8 @@ def check_pdf_page_management(ctx: Ctx):
     writer = PdfWriter()
     for width in (100, 150, 200):
         writer.add_blank_page(width=width, height=250)
-    writer.add_outline_item("keep", 2)
-    writer.add_outline_item("remove", 0)
+    writer.add_outline_item(title="keep", page_number=2)
+    writer.add_outline_item(title="remove", page_number=0)
     for target in (2, 0):
         link = writer.add_annotation(1, Link(rect=(10, 10, 30, 30), target_page_index=target))
         link["/Dest"][0] = writer.pages[target].indirect_reference
@@ -1304,7 +1304,7 @@ def check_pdf_compress(ctx: Ctx):
     stream.set_data(content)
     page[NameObject("/Contents")] = writer._add_object(stream)
     writer.add_metadata({"/Title": "Toolbox compression test"})
-    writer.add_outline_item("First page", 0)
+    writer.add_outline_item(title="First page", page_number=0)
 
     def compress(pdf):
         response = ctx.post("/api/pdf/compress", fields=tool_fields("pdf-compress"), files=[
@@ -1384,7 +1384,7 @@ def check_csv_to_json(ctx: Ctx):
         raise AssertionError("CSV 3 行数据应转出 3 个对象，实际 %r" % (parsed,))
     if parsed[0].get("name") != "张三" or str(parsed[0].get("score")) != "92":
         raise AssertionError("CSV 转 JSON 字段/值错误：%r" % (parsed[0],))
-    labels = expect_meta(data, "csv-to-json", ("行数", "列数"))
+    expect_meta(data, "csv-to-json", ("行数", "列数"))
     rows_value = meta_value(data, "csv-to-json", "行数")
     if digits_of(rows_value) != 3:
         raise AssertionError("meta 行数应为 3，实际 %r" % rows_value)
@@ -1475,6 +1475,25 @@ def check_csv_options(ctx: Ctx):
     ):
         response = ctx.post(route, fields=fields, files=[("file", "invalid.csv", body, "text/csv")])
         assert jerr(response, "无效 CSV 参数或单元格", allowed=(400,))["code"] == code
+
+
+def check_csv_precision(ctx: Ctx):
+    from decimal import Decimal
+
+    number = "1234567890.123456789012345678"
+    source = ('[{"a":%s,"b":[-1.123456789012345678e-80,{"c":%s}],"d":"%s"}]'
+              % (number, number, number)).encode()
+    for mode in ("text", "json"):
+        export = ctx.post("/api/text/json-to-csv", fields={"values": mode},
+                          files=[("file", "precision.json", source, "application/json")])
+        _, output = expect_file_result(ctx, "高精度小数导出", jdata(export, "高精度小数导出"))
+        row = next(csv.DictReader(io.StringIO(output.text)))
+        assert row["a"] == number and number in row["b"]
+        if mode == "json":
+            response = ctx.post("/api/text/csv-to-json", fields={"values": mode},
+                                files=[("file", "precision.csv", output.body, "text/csv")])
+            _, restored = expect_file_result(ctx, "高精度小数往返", jdata(response, "高精度小数往返"))
+            assert json.loads(restored.body, parse_float=Decimal) == json.loads(source, parse_float=Decimal)
 
 
 def check_csv_large_values(ctx: Ctx):
@@ -1733,7 +1752,7 @@ def check_extract_frames(ctx: Ctx):
         "application/x-zip-compressed",
     ):
         raise AssertionError("截帧输出应为 zip：%r" % first)
-    labels = expect_meta(data, "extract-frames", ("帧数",))
+    expect_meta(data, "extract-frames", ("帧数",))
     frame_value = meta_value(data, "extract-frames", "帧数")
     frame_count = digits_of(frame_value)
     if frame_count is None or frame_count < 2:
@@ -1779,6 +1798,13 @@ def check_subtitle_convert(ctx: Ctx):
         "Dialogue: invalid,时间错误,0:00:02.00\r\n"
     )
     body = tool_fields("subtitle-convert", encoding="auto")
+    # This original fixture is valid both as GB18030 and Big5. Require a choice,
+    # then add a disambiguating ASS comment to exercise mixed automatic detection.
+    conflict = ctx.post("/api/media/subtitle-convert", fields=body, files=[
+        ("file", "ambiguous.ass", source.encode("gb18030"), "text/plain"),
+    ])
+    assert jerr(conflict, "字幕旧编码歧义", allowed=(400,))["code"] == "ambiguous_encoding"
+    source = source.replace("WrapStyle:", "; 简体中文内容\r\nWrapStyle:")
     basename = "第 01 話 [简体] & 100%#"
     data = jdata(ctx.post("/api/media/subtitle-convert", fields=body, files=[
         ("file", basename + ".ASS", source.encode("gb18030"), "text/plain"),
@@ -2105,10 +2131,14 @@ def check_transcribe(ctx: Ctx):
     if not base.get("cached"):
         raise H.SkipTest("Whisper base 模型未缓存（离线环境不下载 139MB）")
 
+    spoken = os.environ.get("TOOLBOX_TEST_SPEECH_WAV")
+    sample = Path(spoken) if spoken else fixture("sample.wav")
+    with wave.open(str(sample), "rb") as wav:
+        expected_duration = wav.getnframes() / wav.getframerate()
     resp = ctx.post(
         "/api/transcribe",
         fields=tool_fields("transcribe", model="base", language="en"),
-        files=[H.file_part("file", fixture("sample.wav"))],
+        files=[H.file_part("file", sample)],
         timeout=300,
     )
     if resp.status == 503:
@@ -2118,8 +2148,8 @@ def check_transcribe(ctx: Ctx):
     if not isinstance(task_id, str) or not task_id.strip():
         raise AssertionError("transcribe 未返回 task_id：%r" % data)
     duration = data.get("duration_seconds")
-    if not isinstance(duration, (int, float)) or abs(duration - 2.0) > 0.4:
-        raise AssertionError("duration_seconds 应约 2s，实际 %r" % (duration,))
+    if not isinstance(duration, (int, float)) or abs(duration - expected_duration) > 0.4:
+        raise AssertionError("duration_seconds 应约 %.2fs，实际 %r" % (expected_duration, duration))
     estimated = data.get("estimated_seconds")
     if not isinstance(estimated, (int, float)) or estimated <= 0:
         raise AssertionError("estimated_seconds 非法：%r" % (estimated,))
@@ -2142,6 +2172,8 @@ def check_transcribe(ctx: Ctx):
             if not isinstance(result, dict):
                 raise AssertionError("转写 done 但缺少 result：%s" % H.short_json(poll_data))
             _validate_transcript(ctx, result)
+            if spoken:
+                assert result.get("text") and result.get("segments"), "指定的语音样本未生成字幕"
             print(
                 "      [transcribe] 完成，耗时 %.1fs，文件 %d 个"
                 % (time.time() - started, len(result.get("files") or []))
@@ -2152,7 +2184,7 @@ def check_transcribe(ctx: Ctx):
         if status not in ("processing", "pending"):
             raise AssertionError("未知轮询状态 %r：%s" % (status, H.short_json(poll_data)))
         stage = poll_data.get("stage")
-        if stage not in ("loading_model", "downloading_model", "transcribing", None):
+        if stage not in ("queued", "loading_model", "downloading_model", "transcribing", "publishing", None):
             raise AssertionError("stage 非法：%r" % (stage,))
         progress = poll_data.get("progress")
         if not isinstance(progress, (int, float)) or not (0 <= progress <= 0.99):
@@ -2214,6 +2246,48 @@ def _validate_transcript(ctx: Ctx, result: dict):
 
 
 # ================================================================== 文件服务 / 历史 / 错误
+def check_task_registry(ctx: Ctx):
+    response = ctx.get("/api/tasks")
+    rows = jdata(response, "任务摘要")["items"]
+    assert "no-store" in response.header("cache-control")
+    assert rows and len(rows) <= 20
+    assert all("result" not in r and "segments" not in r for r in rows)
+    ids = [r["task_id"] for r in rows]
+    assert len(ids) == len(set(ids))
+    if getattr(ctx, "transcribe_task_url", None):
+        transcribed = next(r for r in rows if r["task_id"] == ctx.transcribe_task_url.split("/")[-1])
+        assert transcribed["tool"] == "transcribe" and transcribed["params"]["language"] == "en"
+    assert any(r["tool"] == "convert" and r["status"] == "done" for r in rows)
+
+
+def check_edit_srt(ctx: Ctx):
+    route = "/api/media/subtitles/edit"
+    samples = "1\n00:00:00,010 --> 00:00:01,120\n第一条\nEnglish\n\n2\n00:00:01,100 --> 00:00:01,990\n第二条\n"
+    def send(content, **fields):
+        return ctx.post(route, fields=fields, files=[("file", "校订.srt", content, "text/plain")])
+    parsed = jdata(send(samples.encode("utf-16")), "校订打开")["cues"]
+    assert len(parsed) == 2 and parsed[0]["text"] == "第一条\nEnglish"
+    assert parsed[1]["start"] == "00:00:01,100"
+    payload = samples.replace("第一条", "修订版").encode()
+    first = jdata(send(payload, mode="save", count="2"), "校订另存")["files"][0]
+    second = jdata(send(payload, mode="save", count="2"), "校订另存副本")["files"][0]
+    assert first["name"] != second["name"] and first["category"] == "media"
+    assert ctx.get(first["url"]).body == ctx.get(second["url"]).body == payload
+    history = jdata(ctx.get("/api/history?limit=100"), "校订历史")["items"]
+    assert {first["name"], second["name"]} <= {f["name"] for row in history for f in row["files"]}
+    ctx.created.extend([first, second])
+    _check_burn_saved(ctx, first)
+
+
+def check_invalid_edits(ctx: Ctx):
+    route = "/api/media/subtitles/edit"
+    for value in (b"", b"1\n00:00:02,000 --> 00:00:01,000\ninvalid",
+                  b"1\n00:00:00,000 --> 00:00:01,000\ntext\n\n2\nbad"):
+        response = ctx.post(route, fields={"mode": "save", "count": "1"},
+                            files=[("file", "bad.srt", value, "text/plain")])
+        assert jerr(response, "校订拒绝无效时间和丢行", allowed=(400,))["code"] == "invalid_srt"
+
+
 def check_files_missing(ctx: Ctx):
     resp = ctx.get("/api/files/documents/__qa_missing_file__.png")
     jerr(resp, "files 404", allowed=(404,), require_cjk=True)
@@ -2446,7 +2520,7 @@ def check_empty_qrcode(ctx: Ctx):
 
 
 def check_file_too_large_413(ctx: Ctx):
-    """用 raw socket 声明 >500MB 的 Content-Length 且不发送请求体。
+    """用 raw socket 声明超过 501 MiB 的 multipart 请求，且不发送请求体。
 
     标准 Werkzeug/Flask 会在读取 body 前直接返回 413（可无损验证，无需真的上传 500MB）。
     若服务端选择先读 body（WSGI 实现差异），则记为 SKIP 而非 FAIL。
@@ -2456,7 +2530,7 @@ def check_file_too_large_413(ctx: Ctx):
         raise H.SkipTest("仅对 http 服务用 raw socket 验证 413")
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
-    declared = 500 * 1024 * 1024 + 1
+    declared = 501 * 1024 * 1024 + 1
     request = (
         "POST /api/image/convert HTTP/1.1\r\n"
         "Host: %s:%d\r\n"
@@ -2509,7 +2583,7 @@ def check_file_too_large_413(ctx: Ctx):
         raise AssertionError("413 响应 code 应为 'file_too_large'：%r" % (payload,))
     error = payload.get("error") or ""
     if not H.has_cjk(error) or "500" not in error:
-        raise AssertionError("413 error 应为中文 500 MB 提示：%r" % (error,))
+        raise AssertionError("413 error 应为中文 500 MiB 提示：%r" % (error,))
 
 
 def check_reveal_route(ctx: Ctx):
@@ -3301,6 +3375,7 @@ def build_checks():
                 ("CSV 分隔符、BOM 与 JSON 类型往返", check_csv_options),
                 ("CSV 长字段往返与稀疏表展开限制", check_csv_large_values),
                 ("text/json-to-csv", check_json_to_csv),
+                ("CSV 高精度小数往返", check_csv_precision),
                 ("doc/convert MD→DOCX", check_doc_convert_md_to_docx),
                 ("doc/convert DOCX→MD", check_doc_convert_docx_to_md),
                 ("文档转换保留内嵌图片并报告缺少的资源", check_docx_to_html_images),
@@ -3316,6 +3391,9 @@ def build_checks():
                 ("烧录字幕转换生成的 SRT", check_burn_converted_subtitle),
                 ("SRT 转 ASS 保留原名和基础样式，偏移后直接烧录", check_ass_conversion_and_burn),
                 ("烧录语音识别生成的 SRT", check_burn_transcription_subtitle),
+                ("后台任务摘要与参数", check_task_registry),
+                ("校订 SRT 另存、历史与烧录", check_edit_srt),
+                ("字幕校订无效条目保护", check_invalid_edits),
                 ("拒绝无效或缺失的字幕引用", check_burn_invalid_reference),
             ],
         ),

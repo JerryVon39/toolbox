@@ -48,14 +48,20 @@ namespace ToolboxDesktop
                 bool first;
                 using (var activate = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".activate"))
                 using (var shutdown = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".shutdown"))
+                using (var maintenance = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".maintenance"))
+                using (var quiet = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".maintenanceSilent"))
+                using (var declined = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".declined"))
                 using (var mutex = new Mutex(true, instance, out first))
                 {
                     if (stop)
                     {
                         if (!first)
                         {
-                            shutdown.Set();
-                            try { first = mutex.WaitOne(TimeSpan.FromSeconds(12)); }
+                            var request = Array.IndexOf(args, "--maintenance") < 0 ? shutdown :
+                                (Array.IndexOf(args, "--silent") >= 0 ? quiet : maintenance);
+                            declined.Reset();
+                            request.Set();
+                            try { first = WaitHandle.WaitAny(new WaitHandle[] { mutex, declined }, 12000) == 0; }
                             catch (AbandonedMutexException) { first = true; }
                             if (!first)
                                 return 1;
@@ -83,7 +89,7 @@ namespace ToolboxDesktop
                         return 1;
 
                     string[] selected;
-                    using (var window = new Workbench(dataDir, activate, shutdown, args))
+                    using (var window = new Workbench(dataDir, activate, shutdown, maintenance, quiet, declined, args))
                     {
                         Application.Run(window);
                         selected = window.CleanupKeys;
@@ -171,8 +177,9 @@ namespace ToolboxDesktop
             var info = new ProcessStartInfo
             {
                 FileName = Path.Combine(AppDir, "runtime", "pythonw.exe"),
-                // Disable bytecode before Python imports even the startup modules.
-                Arguments = "-B \"" + Path.Combine(AppDir, "launcher.py") + "\" " + arguments,
+                // Ignore uv's Python home and external imports. The launcher adds
+                // its app directory explicitly, and -B keeps the bundle read-only.
+                Arguments = "-I -B \"" + Path.Combine(AppDir, "launcher.py") + "\" " + arguments,
                 WorkingDirectory = AppDir,
                 UseShellExecute = false,
                 CreateNoWindow = true
@@ -242,10 +249,14 @@ namespace ToolboxDesktop
         private DesktopConnection connection;
         private readonly Dictionary<string, NativeUpload> nativeUploads = new Dictionary<string, NativeUpload>();
         private bool exiting;
+        private bool usedPreflight;
+        private bool pendingDraft;
+        private bool pendingText;
         private bool startupFailed;
         private bool disposed;
 
-        internal Workbench(string dataDir, EventWaitHandle activate, EventWaitHandle shutdown, string[] args)
+        internal Workbench(string dataDir, EventWaitHandle activate, EventWaitHandle shutdown,
+            EventWaitHandle maintenance, EventWaitHandle quiet, EventWaitHandle declined, string[] args)
         {
             this.dataDir = dataDir;
             this.activate = activate;
@@ -285,10 +296,18 @@ namespace ToolboxDesktop
             }
 
             signals = new System.Windows.Forms.Timer { Interval = 150 };
-            signals.Tick += delegate
+            signals.Tick += async delegate
             {
+                if (exiting) return;
                 if (shutdown.WaitOne(0))
+                {
                     ExitWorkbench();
+                    if (!exiting) declined.Set();
+                }
+                else if (quiet.WaitOne(0))
+                    await StopForMaintenance(true, declined);
+                else if (maintenance.WaitOne(0))
+                    await StopForMaintenance(false, declined);
                 else if (activate.WaitOne(0))
                     RestoreWindow();
             };
@@ -413,6 +432,16 @@ namespace ToolboxDesktop
             {
                 var json = new JavaScriptSerializer();
                 var message = json.Deserialize<NativeUploadMessage>(args.WebMessageAsJson);
+                if (message != null && (message.kind == "text-pending" || message.kind == "text-clear"))
+                {
+                    pendingText = message.kind == "text-pending";
+                    return;
+                }
+                if (message != null && (message.kind == "draft-pending" || message.kind == "draft-clear"))
+                {
+                    pendingDraft = message.kind == "draft-pending";
+                    return;
+                }
                 if (message != null && (message.kind == "toolbox-pick-path" ||
                     message.kind == "toolbox-cleanup" || message.kind == "toolbox-remove-runtime"))
                 {
@@ -421,10 +450,21 @@ namespace ToolboxDesktop
                     return;
                 }
                 Guid key;
-                if (message == null || message.kind != "toolbox-upload" || !Guid.TryParseExact(message.key, "N", out key))
+                if (message == null || !Guid.TryParseExact(message.key, "N", out key))
                     return;
+                if (message.kind == "toolbox-upload-cancel")
+                {
+                    NativeUpload upload;
+                    if (nativeUploads.TryGetValue(message.key, out upload))
+                    {
+                        upload.Cancelled = true;
+                        if (!upload.Claimed) nativeUploads.Remove(message.key);
+                    }
+                    return;
+                }
+                if (message.kind != "toolbox-upload") return;
                 foreach (var previous in new List<string>(nativeUploads.Keys))
-                    if (nativeUploads[previous].ExpiresAt < DateTime.UtcNow)
+                    if (!nativeUploads[previous].Claimed && nativeUploads[previous].ExpiresAt < DateTime.UtcNow)
                         nativeUploads.Remove(previous);
                 var accepted = false;
                 try
@@ -454,10 +494,13 @@ namespace ToolboxDesktop
             var environment = web.CoreWebView2.Environment;
             var deferral = args.GetDeferral();
             PipeResponse response = null;
+            string claimedUploadKey = null;
             try
             {
                 var url = new Uri(args.Request.Uri);
                 var method = args.Request.Method;
+                if (method == "POST" && url.AbsolutePath == "/api/ffmpeg/preflight")
+                    usedPreflight = true;
                 var headers = new List<string[]>();
                 string uploadKey = null;
                 foreach (var header in args.Request.Headers)
@@ -472,12 +515,13 @@ namespace ToolboxDesktop
                 if (uploadKey != null)
                 {
                     if (method != "POST" || !url.AbsolutePath.StartsWith("/api/", StringComparison.Ordinal)
-                        || !nativeUploads.TryGetValue(uploadKey, out native) || native.ExpiresAt < DateTime.UtcNow)
+                        || !nativeUploads.TryGetValue(uploadKey, out native) || native.Claimed || native.ExpiresAt < DateTime.UtcNow)
                     {
                         SetRequestError(args, environment, 409, "Conflict", "本机文件已失效，请重新选择。", "native_upload_missing");
                         return;
                     }
-                    nativeUploads.Remove(uploadKey);
+                    native.Claimed = true;
+                    claimedUploadKey = uploadKey;
                     headers.RemoveAll(header => header[0].Equals("Content-Type", StringComparison.OrdinalIgnoreCase));
                     headers.Add(new[] { "Content-Type", native.ContentType });
                     var key = uploadKey;
@@ -490,7 +534,7 @@ namespace ToolboxDesktop
                         if (!exiting)
                             BeginInvoke((Action)(() =>
                             {
-                                if (!exiting && IsWorkbenchUri(web.CoreWebView2.Source))
+                                if (!exiting && !native.Cancelled && IsWorkbenchUri(web.CoreWebView2.Source))
                                     web.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {
                                         kind = "toolbox-upload-progress", key, bytes, done,
                                     }));
@@ -506,10 +550,16 @@ namespace ToolboxDesktop
                     response.stream, response.status, response.reason, response.HeaderBlock());
                 response = null; // WebView2 owns the stream until EOF.
             }
+            catch (NativeUploadCancelledException)
+            {
+                if (!exiting)
+                    SetRequestError(args, environment, 409, "Conflict", "本机文件上传已取消。", "native_upload_cancelled");
+            }
             catch (UploadLimitException)
             {
                 if (!exiting)
-                    SetRequestError(args, environment, 413, "Payload Too Large", "所选文件超过工具箱允许的大小。", "file_too_large");
+                    SetRequestError(args, environment, 413, "Payload Too Large",
+                        "每次提交的文件合计不能超过 500 MiB，含表单的请求不能超过 501 MiB。", "file_too_large");
             }
             catch (Exception error)
             {
@@ -521,6 +571,7 @@ namespace ToolboxDesktop
             }
             finally
             {
+                if (claimedUploadKey != null) nativeUploads.Remove(claimedUploadKey);
                 if (response != null)
                     response.Dispose();
                 deferral.Complete();
@@ -586,6 +637,52 @@ namespace ToolboxDesktop
             }
         }
 
+        public sealed class TaskList
+        {
+            public sealed class Entry { public string status { get; set; } }
+            public sealed class Snapshot { public Entry[] items { get; set; } }
+            public Snapshot data { get; set; }
+        }
+
+        private bool TasksFinished()
+        {
+            try
+            {
+                using (var response = connection.Request("GET", "/api/tasks", new List<string[]>(), null, 1000))
+                using (var reader = new StreamReader(response.stream))
+                {
+                    if (response.status != 200) return false;
+                    var result = new JavaScriptSerializer().Deserialize<TaskList>(reader.ReadToEnd());
+                    foreach (var task in result.data.items)
+                        if (task.status != "done" && task.status != "cancelled" && task.status != "error")
+                            return false;
+                    return true;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!exiting) Program.WriteDiagnostic(dataDir, error);
+                return false;
+            }
+        }
+
+        private async Task StopForMaintenance(bool silent, EventWaitHandle declined)
+        {
+            // A failed status check must not turn an upgrade or uninstall into
+            // a forced cancellation. Ordinary tray/CLI exit remains explicit.
+            signals.Stop();
+            var check = Task.Run((Func<bool>)TasksFinished);
+            var ready = await Task.WhenAny(check, Task.Delay(2500)) == check && await check;
+            if (exiting || disposed) return;
+            if (ready && nativeUploads.Count == 0 && !(silent && (pendingDraft || pendingText)))
+                ExitWorkbench();
+            if (!exiting)
+            {
+                declined.Set();
+                signals.Start();
+            }
+        }
+
         private void ExitWorkbench()
         {
             exiting = true;
@@ -600,12 +697,45 @@ namespace ToolboxDesktop
                 Hide();
                 return;
             }
+            if ((pendingDraft || pendingText) && !startupFailed && MessageBox.Show(this,
+                (pendingDraft ? "仍有未保存的字幕。" : "") +
+                (pendingText ? "正文保存或清除尚未确认，退出后可能保留旧稿。" : "") +
+                "要继续退出吗？", "未保存的更改",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                e.Cancel = true;
+                exiting = false;
+                CleanupKeys = null;
+                RestoreWindow();
+                return;
+            }
             exiting = true;
             cancellation.Cancel();
             signals.Stop();
             if (tray != null)
                 tray.Visible = false;
             base.OnFormClosing(e);
+        }
+
+        private void ReleasePreflightCopies()
+        {
+            // Closing the job terminates Python without running atexit. The
+            // hidden helper checks OS leases and never delays the UI on exit.
+            var info = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Program.AppDir, "runtime", "pythonw.exe"),
+                Arguments = "-I -B \"" + Path.Combine(Program.AppDir, "toolbox", "preflight_cleanup.py") + "\"",
+                WorkingDirectory = Program.AppDir,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            info.EnvironmentVariables["TOOLBOX_DATA_DIR"] = dataDir;
+            try
+            {
+                using (var helper = Process.Start(info)) { }
+            }
+            catch (System.ComponentModel.Win32Exception error) { Program.WriteDiagnostic(dataDir, error); }
+            catch (InvalidOperationException error) { Program.WriteDiagnostic(dataDir, error); }
         }
 
         protected override void Dispose(bool disposing)
@@ -628,6 +758,8 @@ namespace ToolboxDesktop
                     else if (!backend.HasExited)
                         backend.Kill();
                     backend.Dispose();
+                    if (usedPreflight)
+                        ReleasePreflightCopies();
                 }
             }
             base.Dispose(disposing);

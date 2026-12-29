@@ -10,7 +10,7 @@ from urllib.parse import unquote
 
 from flask import Blueprint, current_app, render_template, request
 
-from .. import capabilities, config, preferences, storage, subtitles
+from .. import capabilities, config, jobs, preferences, storage, subtitles
 from ..helpers import ToolError, json_body, ok, title_for, tool_route
 
 bp = Blueprint("pages", __name__)
@@ -32,10 +32,13 @@ def save_preference(key):
     if not isinstance(payload, dict) or not preferences.valid(key, payload.get("value")):
         raise ToolError("工作台偏好格式无效。", "invalid_preference", 400)
     try:
-        preferences.save(key, payload["value"], only_if_missing=request.method == "POST")
+        revision = preferences.save(key, payload["value"], only_if_missing=request.method == "POST",
+                                    revision=payload.get("revision"))
+    except preferences.DraftConflict as exc:
+        raise ToolError("其他窗口已更新或清除正文，请复制当前输入后刷新页面。", "draft_conflict", 409) from exc
     except ValueError as exc:
         raise ToolError("工作台偏好项目数超出限制。", "invalid_preference", 400) from exc
-    return ok({}, "工作台偏好已保存")
+    return ok({"revision": revision} if revision else {}, "工作台偏好已保存")
 
 
 @bp.get("/api/health")
@@ -63,6 +66,14 @@ def capabilities_view():
 # ── 历史记录 ───────────────────────────────────────────────
 
 
+@bp.get("/api/tasks")
+@tool_route
+def tasks():
+    response, status = ok({"items": jobs.summaries()})
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
 @bp.get("/api/history")
 @tool_route
 def history_list():
@@ -79,11 +90,7 @@ def history_list():
         for file in files:
             if not isinstance(file, dict) or not file.get("category") or not file.get("name"):
                 continue
-            try:
-                path = storage.resolve_output_file(file.get("category", ""), file.get("name", ""))
-                if not path.is_file():
-                    file["available"] = False
-            except (ToolError, OSError):
+            if not storage.output_available(file):
                 file["available"] = False
         if item.get("tool") != "subtitle-convert":
             continue
@@ -157,7 +164,8 @@ def storage_clean():
             "missing_targets",
             400,
         )
-    return ok(storage.clean_storage(payload.get("targets"), payload.get("orphan_ids")), "已清理")
+    options = {"preview_id": payload["preview_id"]} if "preview_id" in payload else {}
+    return ok(storage.clean_storage(payload["targets"], payload.get("orphan_ids"), **options), "已清理")
 
 
 # ── 统一文件服务 ───────────────────────────────────────────
@@ -170,7 +178,7 @@ def files(category: str, name: str):
     suggested = request.args.get("download_name", "")
     download_name = None
     extension = Path(name).suffix.lower().lstrip(".")
-    if download and category == "media" and extension in {"srt", "ass"}:
+    if download and category == "media" and extension in {"srt", "ass", "vtt"}:
         if subtitles.valid_download_name(suggested, extension):
             download_name = suggested
     return storage.file_response(category, name, download=download, download_name=download_name)

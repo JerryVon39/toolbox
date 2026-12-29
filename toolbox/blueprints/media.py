@@ -346,7 +346,10 @@ def video_to_gif():
 @tool_route
 def start_gif():
     args = _gif_upload()
-    task_id = media_tasks.start("media", partial(_make_gif, *args), args[0])
+    task_id = media_tasks.start(
+        "media", partial(_make_gif, *args), args[0], tool="video-gif", filename=args[1],
+        params=dict(zip(("start", "duration", "fps", "width"), args[2:6])),
+    )
     return ok({"task_id": task_id}, "已提交 GIF 转换任务", status=202)
 
 
@@ -452,7 +455,7 @@ def subtitle_convert():
         (index, item) for index, item in enumerate(request.files.getlist("file")) if item.filename
     ]
     if not uploads:
-        raise ToolError("请至少选择一个 ASS、SSA 或 SRT 字幕文件。", "missing_file", 400)
+        raise ToolError("请至少选择一个 ASS、SSA、SRT 或 WebVTT 字幕文件。", "missing_file", 400)
     if len(uploads) > config.SUBTITLE_BATCH_LIMIT:
         raise ToolError(
             f"一次最多转换 {config.SUBTITLE_BATCH_LIMIT} 个字幕文件，请分批处理。",
@@ -462,6 +465,9 @@ def subtitle_convert():
     encoding = (request.form.get("encoding") or "auto").strip().lower()
     if encoding not in subtitles.ENCODINGS:
         raise ToolError("请选择支持的字幕编码。", "invalid_encoding", 400)
+    srt_target = request.form.get("srt_target", "ass")
+    if srt_target not in ("ass", "vtt"):
+        raise ToolError("SRT 输出请选择 ASS 或 WebVTT。", "unsupported_format", 400)
     font_size = parse_int(request.form.get("font_size"), "ASS 字号", default=48, minimum=16, maximum=120)
 
     files = []
@@ -474,10 +480,15 @@ def subtitle_convert():
             name = upload.filename.replace("\\", "/").rsplit("/", 1)[-1]
             extension = safe_ext(name, "")
             try:
-                if extension not in subtitles.SUPPORTED_FORMATS:
-                    raise ToolError("请选择 .ass、.ssa 或 .srt 字幕。", "unsupported_format", 400)
+                if extension not in subtitles.SUPPORTED_FORMATS and extension != "vtt":
+                    raise ToolError("请选择 ASS、SSA、SRT 或 WebVTT 字幕。", "unsupported_format", 400)
                 raw = read_upload_bytes(upload, limit=config.SUBTITLE_FILE_LIMIT)
-                if extension == "srt":
+                if extension == "vtt" or (extension == "srt" and srt_target == "vtt"):
+                    result, lossy = subtitles.convert_webvtt(raw, encoding, extension)
+                    output_format = "srt" if extension == "vtt" else "vtt"
+                    if lossy:
+                        warnings.append(f"「{name}」中的样式、定位、标识或注释无法完整保留，请复核预览。")
+                elif extension == "srt":
                     result = subtitles.convert_srt(raw, encoding, font_size)
                     output_format = "ass"
                 else:
@@ -533,6 +544,49 @@ def subtitle_convert():
     return ok(data, f"已转换 {len(files)} 个字幕文件")
 
 
+@bp.post("/api/media/subtitles/edit")
+@tool_route
+def edit_subtitle():
+    upload = _require_file("SRT 字幕")
+    extension = safe_ext(upload.filename, "")
+    if extension not in ("srt", "vtt"):
+        raise ToolError("校订支持 SRT 和 WebVTT。", "unsupported_format", 400)
+    raw = read_upload_bytes(upload, limit=config.SUBTITLE_FILE_LIMIT)
+    mode = request.form.get("mode", "open")
+    if mode == "open":
+        encoding = request.form.get("encoding", "auto")
+        if encoding not in subtitles.ENCODINGS:
+            raise ToolError("请选择有效编码。", "invalid_encoding", 400)
+        if extension == "vtt":
+            result, lossy = subtitles.convert_webvtt(raw, encoding, extension)
+            return ok({"cues": subtitles.editable_srt(result.text.encode(), "utf-8"), "lossy": lossy})
+        return ok({"cues": subtitles.editable_srt(raw, encoding)})
+    if mode != "save" or extension != "srt":
+        raise ToolError("请选择打开或另存字幕。", "invalid_mode", 400)
+    cues = subtitles.editable_srt(raw, "utf-8")
+    if request.form.get("count", type=int) != len(cues):
+        raise ToolError("字幕条数与编辑内容不一致，请检查空行。", "invalid_srt", 400)
+    text = "\n\n".join(
+        f"{i}\n{cue['start']} --> {cue['end']}{cue['suffix']}\n{cue['text']}"
+        for i, cue in enumerate(cues, 1)
+    ) + "\n"
+    if len(text.encode("utf-8")) > config.SUBTITLE_FILE_LIMIT:
+        raise ToolError("另存字幕超过 4 MiB，请分批处理。", "file_too_large", 413)
+    source = clean_basename(upload.filename)
+    name = f"{safe_stem(source, 'subtitle')}_edited_{make_id()}.srt"
+    path = storage.pending_output_path("media", name)
+    try:
+        path.write_text(text, encoding="utf-8", newline="\n")
+        entry = storage.publish_output("media", path)
+    finally:
+        storage.remove_quietly(path)
+    entry["source_name"] = source
+    data = storage.result_data("file", files=[entry], meta=[{"label": "字幕", "value": f"{len(cues)} 条"}])
+    storage.record_history(tool="subtitle-convert", tool_name="字幕校订", title=f"{source} · 校订版",
+                           files=[entry], meta=data["meta"])
+    return ok(data, "已另存新的 SRT 字幕")
+
+
 def _burn_upload():
     video = _require_file("视频文件")
     upload = request.files.get("srt")
@@ -547,8 +601,8 @@ def _burn_upload():
 
     subtitle_name = upload.filename if has_upload else stored_name
     extension = safe_ext(subtitle_name, "")
-    if extension not in subtitles.SUPPORTED_FORMATS:
-        raise ToolError("请选择 .srt、.ass 或 .ssa 字幕。", "unsupported_format", 400)
+    if extension not in subtitles.SUPPORTED_FORMATS and extension != "vtt":
+        raise ToolError("请选择 SRT、WebVTT、ASS 或 SSA 字幕。", "unsupported_format", 400)
     offset = parse_int(request.form.get("offset_ms"), "字幕偏移", default=0, minimum=-86_400_000, maximum=86_400_000)
     stored_path = None
     if has_reference:
@@ -564,7 +618,8 @@ def _burn_upload():
 
     video_path = None
     # Copy to private working storage with a filter-safe ASCII filename.
-    subtitle_path = storage.temporary_upload_path(f"subtitle_{make_id()}.{extension}")
+    burn_format = "srt" if extension == "vtt" else extension
+    subtitle_path = storage.temporary_upload_path(f"subtitle_{make_id()}.{burn_format}")
     try:
         if stored_path is None:
             raw = read_upload_bytes(upload, "字幕文件")
@@ -578,7 +633,14 @@ def _burn_upload():
                 "1", "00:00:00,000 --> 00:00:01,000", "（未识别到语音内容，请确认音频中包含清晰人声。）",
             ]:
                 raise ToolError("该转写没有识别到语音，无法用于字幕烧录。请选择含有效字幕的文件。", "no_speech_subtitle", 422)
-        subtitle_path.write_text(subtitles.prepare_burn_subtitles(raw, extension, offset), encoding="utf-8-sig", newline="")
+        encoding = request.form.get("encoding", "auto") if has_upload else "auto"
+        if encoding not in subtitles.ENCODINGS:
+            raise ToolError("请选择有效的字幕编码。", "invalid_encoding", 400)
+        if extension == "vtt":
+            raw = subtitles.convert_webvtt(raw, encoding, "vtt")[0].text.encode("utf8")
+            encoding = "utf-8"
+        subtitle_path.write_text(subtitles.prepare_burn_subtitles(raw, burn_format, offset, encoding),
+                                 encoding="utf-8-sig", newline="")
         video_path = storage.save_upload(video, safe_ext(video.filename, "mp4"))
     except Exception:
         storage.remove_quietly(video_path, subtitle_path)
@@ -647,7 +709,15 @@ def burn_subtitles():
 @tool_route
 def start_burn():
     args = _burn_upload()
-    task_id = media_tasks.start("media", partial(_burn_file, *args), *args[:2])
+    params = {"offset_ms": args[4]}
+    if "srt_name" in request.form:
+        params.update(srt_name=args[3], srt_category=request.form["srt_category"])
+    elif request.form.get("encoding", "auto") != "auto":
+        params["encoding"] = request.form["encoding"]
+    task_id = media_tasks.start(
+        "media", partial(_burn_file, *args), *args[:2],
+        tool="burn-subtitles", filename=args[2], params=params,
+    )
     return ok({"task_id": task_id}, "已提交字幕烧录任务", status=202)
 
 

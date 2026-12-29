@@ -86,10 +86,11 @@ def _worker(app, task_id, work, paths):
                 jobs.update(task_id, **final)
 
 
-def start(kind, work, *paths):
+def start(kind, work, *paths, tool, filename, params):
     task_id = uuid4().hex
     try:
         jobs.create(task_id, {
+            "tool": tool, "filename": Path(filename).name, "params": params,
             "kind": kind, "stage": "preparing", "progress": None, "processed_seconds": 0,
         })
         threading.Thread(
@@ -117,11 +118,7 @@ def status(task_id, kind):
         "status", "stage", "progress", "processed_seconds", "duration_seconds", "error", "code",
     )}
     if task["status"] == "done":
-        result = task["result"]
-        file = result["files"][0]
-        if not storage.resolve_output_file(file["category"], file["name"]).is_file():
-            raise ToolError("媒体处理结果已被删除。", "file_not_found", 404)
-        data["result"] = result
+        data["result"] = storage.available_result(task["result"], "媒体处理结果已被删除。")
     data["elapsed_seconds"] = round((task.get("finished_at") or time.time()) - task["created_at"], 1)
     return data
 

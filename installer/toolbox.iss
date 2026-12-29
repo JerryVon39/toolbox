@@ -1,13 +1,13 @@
 ﻿; 多媒体工具箱 — Windows 安装程序（Inno Setup 6）
 ; 由 scripts/build-installer.ps1 调用：
-;   ISCC.exe /DMyAppVersion=2.5.0 /DStageDir=..\dist\Toolbox-Portable-2.5.0-x64 installer\toolbox.iss
+;   ISCC.exe /DMyAppVersion=2.9.1 /DStageDir=..\dist\Toolbox-Portable-2.9.1-x64 installer\toolbox.iss
 ; 也可用 Inno Setup IDE 打开本文件（先确保 dist\Toolbox-Portable-<版本>-x64 已构建）。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.5.0"
+  #define MyAppVersion "2.9.1"
 #endif
 #ifndef StageDir
-  #define StageDir "..\dist\Toolbox-Portable-2.5.0-x64"
+  #define StageDir "..\dist\Toolbox-Portable-2.9.1-x64"
 #endif
 
 #define MyAppName "多媒体工具箱"
@@ -71,16 +71,24 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
-[UninstallRun]
-; 卸载前尽量停掉正在运行的服务（脚本为静默版）
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopToolbox"
-
 [UninstallDelete]
 Type: files; Name: "{app}\runtime.json"
 ; Leave unregistered files and directories untouched.
 
 [Code]
 #include "webview2.iss"
+
+function StopForMaintenance(AppDir: String; Silent: Boolean): Boolean;
+var
+  Args: String;
+  ExitCode: Integer;
+begin
+  Args := '--stop --maintenance';
+  if Silent then Args := Args + ' --silent';
+  Result := Exec(AppDir + '\Toolbox.exe', Args, AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode)
+            and (ExitCode = 0);
+  if not Result then Log('Toolbox did not confirm shutdown. Maintenance cancelled.');
+end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -94,11 +102,11 @@ begin
   begin
     if FileExists(AppDir + '\Toolbox.exe') then
     begin
-      if not Exec(AppDir + '\Toolbox.exe', '--stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-        Result := '无法关闭正在运行的 Toolbox。请从托盘退出后重新安装。';
+      if not StopForMaintenance(AppDir, WizardSilent) then
+        Result := 'Toolbox 尚未退出。请先保存更改，等待任务结束后从托盘退出，再重新安装。';
     end
     else if FileExists(AppDir + '\runtime\python.exe') then
-      Exec(AppDir + '\runtime\python.exe', '-B "' + AppDir + '\launcher.py" --stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode);
+      Exec(AppDir + '\runtime\python.exe', '-I -B "' + AppDir + '\launcher.py" --stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode);
   end;
 end;
 
@@ -108,14 +116,16 @@ var
   AppDir: String;
   ExitCode: Integer;
 begin
-  if (CurUninstallStep <> usUninstall) or UninstallSilent then Exit;
+  if CurUninstallStep <> usUninstall then Exit;
   AppDir := ExpandConstant('{app}');
   if not FileExists(AppDir + '\Toolbox.exe') then Exit;
-  if not Exec(AppDir + '\Toolbox.exe', '--stop', AppDir, SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+  if not StopForMaintenance(AppDir, UninstallSilent) then
   begin
-    MsgBox('无法停止 Toolbox，已保留本机数据。', mbInformation, MB_OK);
-    Exit;
+    if not UninstallSilent then
+      MsgBox('Toolbox 尚未退出，已取消卸载。请先保存更改，等待任务结束后从托盘退出，再重新卸载。', mbInformation, MB_OK);
+    Abort;
   end;
+  if UninstallSilent then Exit;
   if not Exec(AppDir + '\Toolbox.exe', '--uninstall-cleanup', AppDir, SW_SHOW, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
     MsgBox('清理流程未完成，请检查数据目录中的保留文件。', mbInformation, MB_OK);
 end;

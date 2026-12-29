@@ -16,6 +16,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from http.client import HTTPResponse, IncompleteRead
@@ -27,11 +29,17 @@ from zipfile import ZipFile
 
 from . import capabilities, components, config, fast_speech as fast, ownership, whisper_service as speech
 from .component_catalog import PACKAGES
+from . import qwen_components as qwen
 from .helpers import ToolError
 
 CHUNK = 4 * 1024 * 1024
 _RETRY_DELAYS = (1, 3, 6)
 _RETRY_CODES = {408, 429, 500, 502, 503, 504}
+_SLOW_SECONDS = 15
+_SLOW_RATE = 64 * 1024
+_RANGE_MIN = 8 * 1024**2
+_RANGE_BLOCK = 1024**2
+_RANGE_WORKERS = 4
 _RUNTIME = "whisper-runtime"
 _manifest = Path(__file__).with_name("speech-runtime.json")
 _runtime = json.loads(_manifest.read_text("ascii")) if _manifest.is_file() else None
@@ -56,6 +64,8 @@ class Asset:
 
 
 def _asset(name) -> Asset:
+    if isinstance(name, str) and name in qwen.LABELS:
+        return qwen.asset(name)
     if isinstance(name, str) and name in fast.ASSETS:
         spec = fast.ASSETS[name]
         release = f"https://github.com/JerryVon39/toolbox/releases/download/v{config.VERSION}"
@@ -85,10 +95,18 @@ def _asset(name) -> Asset:
 
 def activate_runtime():
     if _runtime:
-        path = _asset(_RUNTIME).path
-        if (path / "whisper/__init__.py").is_file() and str(path) not in sys.path:
-            sys.path.append(str(path))
-            importlib.invalidate_caches()
+        item = _asset(_RUNTIME)
+        path = item.path
+        if str(path) in sys.path or not (path / "whisper/__init__.py").is_file():
+            return
+        data = ownership.lookup(path, "runtime")
+        if not data or data.get("digest") != item.digest:
+            return
+        files, issues = ownership.inspect(data)
+        if issues or not files or len(files) != len(data["files"]):
+            return
+        sys.path.append(str(path))
+        importlib.invalidate_caches()
 
 
 def _size(path):
@@ -116,14 +134,17 @@ def component_catalog():
     for name, spec in PACKAGES.items():
         item = _asset(name)
         current = ownership.lookup(item.path, "components")
+        state = ownership.directory_status(item.path, current, item.digest)
         packages.append(dict(spec, name=name, directory=str(item.path), partial_bytes=_size(item.part),
-                             installed=current if item.path.is_dir() else None,
+                             installed=current if state.pop("installed") else None,
+                             bytes=current["bytes"] if current else 0, **state,
                              older=[v for v in versions if v.get("name") == name and
                                     Path(v["path"]) != item.path and Path(v["path"]).is_dir()]))
     for row in packages:
         for entry in [row["installed"], *row["older"]]:
             if entry:
                 entry.pop("files", None)
+                entry.pop("folders", None)
     return dict(packages=packages, choices=components.preferences(),
                 paths={name: list(components.options(name)) for name in components.PROGRAMS},
                 languages={k: str(v) for k, v in components.languages().items()})
@@ -138,12 +159,33 @@ def _fast_catalog():
         receipt = ownership.lookup(item.path, fast.group(name))
         result.append(dict(name=name, label=fast.LABELS[name], directory=str(item.path),
                            size=item.size, unpacked=item.unpacked, url=item.url, fast=True, pieces=item.pieces,
-                           bytes=receipt["bytes"] if receipt else 0, installed=fast.installed(name),
+                           bytes=receipt["bytes"] if receipt else 0,
+                           **ownership.directory_status(item.path, receipt, item.digest),
                            partial_bytes=_size(item.part)))
     return result
 
 
-def catalog():
+def recommended_model(language=None, *, ready=None):
+    """Resolve automatic selection without loading a model or downloading files."""
+    if language == "yue":
+        return qwen.MODEL  # Only Qwen offers an explicit Cantonese option.
+    original = speech.default_model()
+    if speech.package_available() and speech.model_is_cached(original) and components.resolve("ffmpeg"):
+        return original
+    fast_ready = fast.ready() if ready is None else {fast.RUNTIME, fast.MODEL} <= ready
+    if fast_ready:
+        return fast.MODEL
+    qwen_ready = qwen.ready() if ready is None else {qwen.RUNTIME, qwen.MODEL} <= ready
+    if qwen_ready:
+        return qwen.MODEL
+    return original
+
+
+def catalog(*, progress=False):
+    job = _job_snapshot()
+    if progress and job.get("status") in _ACTIVE_STATES:
+        # The progress dialog needs no directory scans while an install runs.
+        return {"job": job}
     rows = speech.models_info()
     for row in rows:
         item = _asset(row["name"])
@@ -156,7 +198,24 @@ def catalog():
         item = _asset(_RUNTIME)
         runtime = dict(name=item.name, bytes=item.size, unpacked=item.unpacked,
                        partial_bytes=_size(item.part), directory=str(item.path),
-                       installed=bool(ownership.lookup(item.path, "runtime")))
+                       **ownership.directory_status(item.path, ownership.lookup(item.path, "runtime"), item.digest))
+    qwen_rows, fast_rows = qwen.catalog(), _fast_catalog()
+    ready = {r["name"] for r in qwen_rows + fast_rows if r["installed"] and r.get("compatible", True)}
+    return {
+        "models": rows, "qwen": qwen_rows, "qwen_ready": {qwen.RUNTIME, qwen.MODEL} <= ready,
+        "fast": fast_rows, "fast_ready": {fast.RUNTIME, fast.MODEL} <= ready,
+        "default": recommended_model(ready=ready), "current": speech.current_model(),
+        "package_available": speech.package_available(),
+        "free_bytes": speech.cache_free_bytes(), "cache_directory": str(config.WHISPER_CACHE_DIR),
+        "runtime": runtime, "job": job or None,
+        "directory_locked": bool(os.environ.get("TOOLBOX_WHISPER_DIR")),
+    }
+
+
+_ACTIVE_STATES = {"downloading", "importing", "verifying", "extracting", "migrating", "cancelling"}
+
+
+def _job_snapshot():
     with _lock:
         job = _job.copy()
     retry_at = job.pop("_retry_at", None)
@@ -168,15 +227,12 @@ def catalog():
             job["retry_in"] = max(0, math.ceil(retry_at - now))
         elif started is not None and now - started >= 1:
             speed = int((job["done"] - baseline) / (now - started))
-            job.update(bytes_per_second=speed, slow=now - started >= 15 and speed < 64 * 1024)
-    return dict(models=rows, fast=_fast_catalog(), fast_ready=fast.ready(), default=speech.default_model(), current=speech.current_model(), package_available=speech.package_available(),
-                free_bytes=speech.cache_free_bytes(), cache_directory=str(config.WHISPER_CACHE_DIR),
-                runtime=runtime, job=job or None,
-                directory_locked=bool(os.environ.get("TOOLBOX_WHISPER_DIR")))
+            job.update(bytes_per_second=speed, slow=now - started >= _SLOW_SECONDS and speed < _SLOW_RATE)
+    return job
 
 
 def _busy():
-    return _job.get("status") in {"downloading", "importing", "verifying", "extracting", "migrating", "cancelling"}
+    return _job.get("status") in _ACTIVE_STATES
 
 
 def _idle():
@@ -238,10 +294,11 @@ def _download_with_retries(item, url, start, expected):
         _check_cancel()
         _check_part(item)
         done = _size(item.part)
-        _update(done=done, _baseline=done, _started=time.monotonic(), _retry_at=None, retry=attempt)
+        _update(done=done, _baseline=done, _started=time.monotonic(), _retry_at=None, retry=attempt,
+                parallel=False)
         delay = 0
         try:
-            return _download_file(item, url, start, expected)
+            return _download_file(item, url, start, expected, allow_parallel=attempt == 0)
         except HTTPError as error:
             error.close()
             if error.code not in _RETRY_CODES:
@@ -264,7 +321,91 @@ def _download_with_retries(item, url, start, expected):
         _stop.wait(delay)
 
 
-def _download_file(item, url, start=0, expected=None):
+def _open_range(url, begin, end, total):
+    """Request [begin, end) within a single upstream file. Never trust a 200 as a slice."""
+    _check_cancel()
+    try:
+        response = urlopen(Request(url, headers={"Range": f"bytes={begin}-{end - 1}"}), timeout=20)
+    except HTTPError as error:
+        # Only the additional bounded request was refused. Initial downloads
+        # and ordinary resume requests still report HTTP 403 to the user.
+        if error.code not in (400, 403, 416):
+            raise
+        error.close()
+        return None
+    length = response.headers.get("Content-Length")
+    if (response.status != 206 or response.headers.get("Content-Range") != f"bytes {begin}-{end - 1}/{total}"
+            or (length is not None and length != str(end - begin))):
+        response.close()
+        return None
+    return response
+
+
+def _read_range(response, size, abort):
+    data = bytearray()
+    read = response.read1 if isinstance(response, HTTPResponse) else response.read
+    while not abort.is_set():
+        _check_cancel()
+        chunk = read(min(128 * 1024, size + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > size:
+            break
+    if len(data) != size:
+        raise ToolError("分段长度不符，将以单连接重试。", "download_incomplete", 502)
+    return data
+
+
+def _parallel_tail(response, url, out, start, offset, total):
+    # Keep the original stream usable if the first bounded range is ignored.
+    first_end = min(offset + _RANGE_BLOCK, total)
+    first = _open_range(url, offset, first_end, total)
+    if first is None:
+        return False
+    abort = threading.Event()
+
+    def fetch(begin):
+        end = min(begin + _RANGE_BLOCK, total)
+        part = _open_range(url, begin, end, total)
+        if part is None:
+            raise ToolError("服务器未返回所需分段，将以单连接重试。", "download_incomplete", 502)
+        with part:
+            return _read_range(part, end - begin, abort)
+
+    def append(data):
+        _check_cancel()
+        out.write(data)
+        _update(done=out.tell())
+
+    with first, ThreadPoolExecutor(max_workers=_RANGE_WORKERS) as pool:
+        response.close()
+        _update(parallel=True)
+        # Only the coordinator writes. Limit outstanding buffers even if the first range stalls.
+        blocks = iter(range(first_end, total, _RANGE_BLOCK))
+        pending = deque()
+        try:
+            for _ in range(_RANGE_WORKERS - 1):
+                begin = next(blocks, None)
+                if begin is not None:
+                    pending.append(pool.submit(fetch, begin))
+            append(_read_range(first, first_end - offset, abort))
+            while pending:
+                _check_cancel()
+                begin = next(blocks, None)
+                if begin is not None:
+                    pending.append(pool.submit(fetch, begin))
+                append(pending.popleft().result())
+        finally:
+            abort.set()
+            for task in pending:
+                task.cancel()
+    if out.tell() != start + total:
+        raise ToolError("下载中断，可继续下载。", "download_incomplete", 502)
+    return True
+
+
+def _download_file(item, url, start=0, expected=None, *, allow_parallel=True):
     """Resume only if the server acknowledges the exact range. Verify the whole file afterwards."""
     offset = _size(item.part) - start
     request = Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
@@ -303,7 +444,11 @@ def _download_file(item, url, start=0, expected=None):
             raise ToolError("文件大小超出预期。", "invalid_size", 502)
         whole = item.size if expected else total
         _check_space(item, (whole or item.size) - start - offset)
-        _update(done=start + offset, total=whole, _baseline=start + offset)
+        began = time.monotonic()
+        baseline = offset
+        supports_ranges = response.status == 206 or response.headers.get("Accept-Ranges", "").lower() == "bytes"
+        can_split = allow_parallel and bool(total) and supports_ranges
+        _update(done=start + offset, total=whole, _baseline=start + offset, _started=began)
         with item.part.open("r+b" if item.part.exists() else "xb") as out:
             out.seek(start + offset)
             out.truncate()
@@ -321,6 +466,12 @@ def _download_file(item, url, start=0, expected=None):
                     raise ToolError("下载内容超过预期长度。", "invalid_size", 502)
                 out.write(chunk)
                 _update(done=start + offset)
+                if can_split and total - offset >= _RANGE_MIN:
+                    elapsed = time.monotonic() - began
+                    if elapsed >= _SLOW_SECONDS and offset - baseline < elapsed * _SLOW_RATE:
+                        can_split = False
+                        if _parallel_tail(response, url, out, start, offset, total):
+                            return
         if total and offset != total:
             raise ToolError("下载中断，可继续下载。", "download_incomplete", 502)
 
@@ -360,14 +511,18 @@ def _publish(item, dependency=False):
     if not _verify_partial(item):
         item.part.unlink(missing_ok=True)
         raise ToolError("SHA-256 校验失败，已丢弃不完整的文件。请核对版本后重试。", "model_checksum", 502)
-    if item.name == _RUNTIME or item.name in PACKAGES or item.name in fast.ASSETS:
+    if item.name == _RUNTIME or item.name in PACKAGES or item.name in fast.ASSETS or item.name in qwen.LABELS:
         _update(status="extracting")
         runtime = item.name == _RUNTIME
         accelerated = item.name in fast.ASSETS
-        group = fast.group(item.name) if accelerated else ("runtime" if runtime else "components")
+        is_qwen = item.name in qwen.LABELS
+        group = (qwen.group(item.name) if is_qwen else fast.group(item.name) if accelerated
+                 else "runtime" if runtime else "components")
         with tempfile.TemporaryDirectory(dir=item.path.parent) as tmp:
             stage = Path(tmp) / "packages"
-            if runtime or accelerated:
+            if is_qwen:
+                qwen.extract(item, stage, _check_cancel)
+            elif runtime or accelerated:
                 _unpack(item, stage)
                 if accelerated:
                     fast.verify(stage, item.name)
@@ -389,9 +544,10 @@ def _publish(item, dependency=False):
                         time.sleep(0.15)
                 try:
                     ownership.record(item.path, group, name=item.name, source=_job["source"],
-                                     version=config.VERSION if runtime or accelerated else PACKAGES[item.name]["version"],
+                                     version=config.VERSION if runtime or accelerated or is_qwen else PACKAGES[item.name]["version"],
                                      url=item.url, digest=item.digest,
-                                     dependencies=([fast.RUNTIME] if item.name == fast.MODEL else
+                                     dependencies=([qwen.RUNTIME] if is_qwen and item.name != qwen.RUNTIME else
+                                                   [fast.RUNTIME] if item.name == fast.MODEL else
                                                    ["ocr-helper"] if item.name == "tesseract" else
                                                    ["tesseract"] if item.name.startswith("ocr-") and item.name != "ocr-helper" else []))
                 except Exception:
@@ -465,13 +621,17 @@ def start(name, source, size):
     item = _asset(name)
     if source not in ("download", "file"):
         raise ToolError("请选择下载或导入。", "invalid_source", 400)
+    if name in qwen.LABELS:
+        qwen.interpreter()
+        if source == "file" and size != item.size:
+            raise ToolError("请按清单选择该 Qwen 组件的全部原始文件。", "invalid_size", 400)
     if source == "file" and item.pieces and size != item.size:
         raise ToolError("请同时选择运行库 ZIP 和两个匹配的 WHL 文件。", "invalid_size", 400)
     if source == "file" and (type(size) is not int or not 0 < size <= item.size + 64 * 1024**2):
         raise ToolError("文件大小与所选组件不符。", "invalid_size", 400)
     with _lock:
         _idle()
-        if name in PACKAGES or name in fast.ASSETS:
+        if name in PACKAGES or name in fast.ASSETS or name in qwen.LABELS:
             if item.path.exists():
                 raise ToolError("目标已存在，请先检查安装目录或卸载旧副本。", "already_installed", 409)
             if name == "tesseract" and source == "file" and not _asset("ocr-helper").path.exists():
@@ -491,7 +651,7 @@ def start(name, source, size):
             ownership.record(item.part, "temp", name=item.name)
         _stop.clear()
         _job.clear()
-        _job.update(id=secrets.token_hex(16), name=name, source=source, label=fast.LABELS.get(name) or PACKAGES.get(name, {}).get("label"),
+        _job.update(id=secrets.token_hex(16), name=name, source=source, label=qwen.LABELS.get(name) or fast.LABELS.get(name) or PACKAGES.get(name, {}).get("label"),
                     status="importing" if source == "file" else "downloading",
                     done=0, total=size if source == "file" else None)
         if source == "download":
@@ -619,13 +779,23 @@ def migrate(parent):
         return _job.copy()
 
 
-def remove(name, partial, version=None):
+def remove(name, partial, version=None, *, remnants=False):
     item = _asset(name)
     with _lock:
         _idle()
+        if remnants:
+            if partial or version or name not in (*qwen.LABELS, *fast.ASSETS, *PACKAGES):
+                raise ToolError("请重新检查要清理的组件。", "invalid_remnants", 400)
+            group = qwen.group(name) if name in qwen.LABELS else fast.group(name) if name in fast.ASSETS else "components"
+            state = ownership.directory_status(item.path, ownership.lookup(item.path, group), item.digest)
+            if not state.get("repairable"):
+                raise ToolError("组件状态已变化，未清理。请重新检查。", "component_changed", 409)
         if partial is True:
             _check_part(item)
             ownership.remove(item.part, "temp")
+        elif name in qwen.LABELS:
+            with components.changing():
+                ownership.remove(item.path, qwen.group(name))
         elif name in fast.ASSETS:
             with components.changing():
                 ownership.remove(item.path, fast.group(name))

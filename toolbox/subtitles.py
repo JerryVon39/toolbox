@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import codecs
+import html
 import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
-from .helpers import ToolError
+from .helpers import ToolError, decode_legacy
 
 ENCODINGS = {
     "auto": None,
@@ -49,7 +50,7 @@ def set_download_name(file: dict[str, Any]) -> None:
         return
     stem, _, source_extension = source_name.rpartition(".")
     extension = str(file.get("name", "")).rpartition(".")[2].lower()
-    allowed = {"srt": {"ass", "ssa"}, "ass": {"srt"}}
+    allowed = {"srt": {"ass", "ssa", "vtt"}, "ass": {"srt"}, "vtt": {"srt"}}
     name = f"{stem}.{extension}"
     if source_extension.lower() not in allowed.get(extension, ()) or not valid_download_name(name, extension):
         return
@@ -85,14 +86,15 @@ def _decode(data: bytes, encoding: str) -> tuple[str, str]:
             encoding = "utf-16le"
         elif even >= 4 and even > 3 * odd:
             encoding = "utf-16be"
-    codecs_to_try = ("utf-8", "gb18030") if encoding == "auto" else (encoding,)
-    for candidate in codecs_to_try:
-        try:
-            text = data.decode(ENCODINGS[candidate])
-        except UnicodeDecodeError:
-            continue
+    candidate = "utf-8" if encoding == "auto" else encoding
+    try:
+        text = data.decode(ENCODINGS[candidate])
         if "\0" not in text:
             return text, candidate
+    except UnicodeDecodeError:
+        if encoding == "auto" and b"\0" not in data:
+            text, detected = decode_legacy(data, preview=True)
+            return text, detected.replace("shift-jis", "shift_jis")
     raise ToolError("无法按所选编码读取字幕，请手动选择原文件编码。", "invalid_subtitle_encoding", 400)
 
 
@@ -237,6 +239,76 @@ def _read_srt(text: str):
     return cues, invalid
 
 
+def convert_webvtt(data: bytes, encoding: str, source_format: str):
+    """Convert ordinary cues, preserving millisecond timing and supported inline emphasis."""
+    text, detected = _decode(data, encoding)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    vtt = source_format == "vtt"
+    lossy = False
+    if vtt:
+        blocks = re.split(r"\n[ \t]*\n+", text)
+        header = blocks.pop(0)
+        if not re.fullmatch(r"WEBVTT(?:[ \t][^\n]*)?(?:\n[^\n]*)*", header) or "-->" in header:
+            raise ToolError("WebVTT 文件头无效，请检查 WEBVTT 标记和空行。", "invalid_subtitle", 400)
+        lossy = header != "WEBVTT"
+        cues = []
+        for block in blocks:
+            if re.match(r"^(?:NOTE|STYLE|REGION)(?:\s|$)", block):
+                lossy = True
+                continue
+            lines = block.split("\n")
+            if "-->" not in lines[0] and len(lines) > 1:
+                lines.pop(0)
+                lossy = True
+            match = _SRT_TIMING.fullmatch(lines.pop(0))
+            if not match or not lines:
+                raise ToolError("WebVTT 包含缺少时间或正文的条目。", "invalid_subtitle", 400)
+            def millis(value):
+                return _milliseconds(("00:" if value.count(":") == 1 else "") + value)
+            start, end = millis(match[1]), millis(match[2])
+            if start is None or end is None or end <= start:
+                raise ToolError("WebVTT 时间轴无效。", "invalid_subtitle", 400)
+            cues.append((start, end, match[3], lines))
+    else:
+        cues, invalid = _read_srt(text)
+        if invalid:
+            raise ToolError("SRT 包含无效条目，请检查时间和正文。", "invalid_srt", 400)
+    if not cues:
+        raise ToolError("没有可转换的字幕。", "invalid_subtitle", 400)
+    rendered = []
+    for i, (start, end, settings, lines) in enumerate(cues, 1):
+        timing = f"{_srt_time(start)} --> {_srt_time(end)}"
+        if not vtt:
+            timing = timing.replace(",", ".")
+        body = "\n".join(lines)
+        cleaned = re.sub(r"<(?!/?(?:b|i|u)>)(?:/?[A-Za-z][^>\n]*|[0-9][^>\n]*)>", "", body, flags=re.I)
+        lossy |= bool(settings) or cleaned != body
+        if vtt:
+            cleaned = html.unescape(cleaned)
+        else:
+            cleaned = "".join(piece if re.fullmatch(r"</?[biu]>", piece, re.I)
+                              else html.escape(piece, quote=False)
+                              for piece in re.split(r"(</?[biu]>)", cleaned, flags=re.I))
+        if not cleaned.strip():
+            raise ToolError(f"第 {i} 条没有可显示的文字。", "invalid_subtitle", 400)
+        rendered.append(f"{i}\n{timing}\n{cleaned}" if vtt else f"{timing}\n{cleaned}")
+    output = ("" if vtt else "WEBVTT\n\n") + "\n\n".join(rendered) + "\n"
+    preview = "\n\n".join(rendered[:_PREVIEW_CUES])[:_PREVIEW_CHARS]
+    return SubtitleResult(output, preview, len(cues), 0, 0, detected), lossy
+
+
+def editable_srt(data: bytes, encoding: str):
+    if encoding not in ENCODINGS:
+        raise ToolError("请选择可用的字幕编码。", "invalid_encoding", 400)
+    text, _ = _decode(data, encoding)
+    cues, invalid = _read_srt(text)
+    if invalid or not cues:
+        raise ToolError(f"有 {invalid} 条字幕缺少有效时间或正文，请检查 SRT 后重试。",
+                        "invalid_srt", 400)
+    return [dict(start=_srt_time(start), end=_srt_time(end), suffix=suffix, text="\n".join(lines))
+            for start, end, suffix, lines in cues]
+
+
 def _ass_time(value: int, *, round_up=False) -> str:
     seconds, centiseconds = divmod((value + (9 if round_up else 0)) // 10, 100)
     minutes, seconds = divmod(seconds, 60)
@@ -287,8 +359,8 @@ def convert_srt(data: bytes, encoding: str, font_size: int) -> SubtitleResult:
     return SubtitleResult(ass, preview, len(cues), invalid, 0, detected_encoding)
 
 
-def prepare_burn_subtitles(data: bytes, extension: str, offset_ms: int) -> str:
-    source, _ = _decode(data, "auto")
+def prepare_burn_subtitles(data: bytes, extension: str, offset_ms: int, encoding: str = "auto") -> str:
+    source, _ = _decode(data, encoding)
     if not offset_ms:
         return source
     if extension == "srt":

@@ -14,7 +14,8 @@ namespace ToolboxDesktop
     {
         internal static readonly Uri Origin = new Uri("https://toolbox.invalid/");
         internal const int ChunkSize = 64 * 1024;
-        private const long MaxUpload = 500L * 1024 * 1024;
+        internal const long MaxFileBytes = 500L * 1024 * 1024;
+        private const long MaxUpload = MaxFileBytes + 1024 * 1024; // multipart framing and fields
         private readonly string pipeName = "Toolbox-" + Guid.NewGuid().ToString("N");
         private readonly string token;
         private readonly CancellationToken shutdown;
@@ -71,9 +72,10 @@ namespace ToolboxDesktop
                     throw new IOException("桌面请求头过大。");
                 pipe.Write(header, 0, header.Length);
 
+                PipeUploadStream upload = null;
                 if (native != null || input != null)
                 {
-                    var upload = new PipeUploadStream(pipe, progress);
+                    upload = new PipeUploadStream(pipe, progress);
                     if (native != null)
                         native.Write(upload);
                     else
@@ -84,9 +86,12 @@ namespace ToolboxDesktop
                         while ((count = input.Read(chunk, 0, chunk.Length)) > 0)
                             upload.Write(chunk, 0, count);
                     }
-                    upload.Complete();
                 }
+                // The final frame commits the request. Before it, closing the pipe
+                // discards the upload. Afterwards, return the task ID for DELETE.
+                if (native != null) native.CheckCancelled();
                 pipe.Write(new byte[1], 0, 1);
+                if (upload != null) upload.Complete();
                 var responseHeader = new byte[ReadFrameLength(pipe)];
                 ReadExactly(pipe, responseHeader, 0, responseHeader.Length);
                 var response = json.Deserialize<PipeResponse>(Encoding.UTF8.GetString(responseHeader));

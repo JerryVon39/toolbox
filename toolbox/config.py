@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "2.5.0"
+VERSION = "2.9.1"
 APP_NAME = "多媒体工具箱"
 
 # ── 运行形态 ───────────────────────────────────────────────
@@ -58,7 +58,9 @@ CATEGORIES = ("transcriptions", "conversions", "documents", "media")
 OUTPUT_DIRS = {name: OUTPUT_DIR / name for name in CATEGORIES}
 
 # ── 限制 ───────────────────────────────────────────────────
-MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 500 MB
+MAX_CONTENT_LENGTH = 500 * 1024 * 1024  # 每次提交的文件总量，或非 multipart 请求体。
+MULTIPART_OVERHEAD = 1024 * 1024  # 仅给表单头、边界与参数额外预留 1 MiB。
+UPLOAD_LIMIT_MESSAGE = "每次提交的文件合计不能超过 500 MiB，含表单的请求不能超过 501 MiB。"
 HISTORY_LIMIT = 100
 HISTORY_VERSION = 1
 TEXT_FILE_LIMIT = 32 * 1024 * 1024  # 文本 / JSON / CSV 类工具单文件上限（32 MB）
@@ -70,6 +72,15 @@ IMAGE_PDF_PIXEL_LIMIT = 96_000_000  # 单次图片转 PDF 的累计解码像素
 IMAGE_BATCH_LIMIT = 20
 SUBTITLE_BATCH_LIMIT = 20
 SUBTITLE_FILE_LIMIT = 4 * 1024 * 1024
+
+
+def http_port(explicit=None) -> int:
+    """Read the environment only when an HTTP endpoint needs a default port."""
+    raw = os.environ.get("TOOLBOX_PORT", "5000") if explicit is None else str(explicit)
+    raw = raw.strip()
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 5 or not 1 <= int(raw) <= 65535:
+        raise ValueError("监听端口应为 1 到 65535 的整数。请检查 TOOLBOX_PORT 或使用 --port 5055 指定端口。")
+    return int(raw)
 
 # ── Whisper ────────────────────────────────────────────────
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3", "turbo"]

@@ -25,12 +25,16 @@ namespace ToolboxDesktop
         public NativeUploadField[] fields { get; set; }
     }
 
+    internal sealed class NativeUploadCancelledException : OperationCanceledException { }
+
     internal sealed class NativeUpload
     {
         private readonly NativeUploadField[] fields;
         private readonly List<FileInfo> files;
         internal readonly DateTime ExpiresAt = DateTime.UtcNow.AddMinutes(5);
         internal readonly string ContentType;
+        internal bool Claimed; // Only accessed on the WebView2 thread.
+        internal volatile bool Cancelled;
         private readonly string boundary;
 
         internal NativeUpload(NativeUploadMessage message, IReadOnlyList<object> objects)
@@ -64,10 +68,21 @@ namespace ToolboxDesktop
 
         private static byte[] Encode(string text) { return Encoding.UTF8.GetBytes(text); }
 
+        internal void CheckCancelled()
+        {
+            if (Cancelled) throw new NativeUploadCancelledException();
+        }
+
         internal void Write(Stream stream)
         {
+            long remaining = DesktopConnection.MaxFileBytes;
+            foreach (var field in fields)
+                if (field.filename != null && (remaining -= field.size) < 0)
+                    throw new UploadLimitException();
+            var buffer = new byte[DesktopConnection.ChunkSize];
             foreach (var field in fields)
             {
+                CheckCancelled();
                 string disposition = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + Quote(field.name) + "\"";
                 if (field.filename == null)
                 {
@@ -83,7 +98,12 @@ namespace ToolboxDesktop
                 {
                     if (file.Length != field.size)
                         throw new IOException("The file changed before upload.");
-                    file.CopyTo(stream, DesktopConnection.ChunkSize);
+                    int count;
+                    while ((count = file.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        CheckCancelled();
+                        stream.Write(buffer, 0, count);
+                    }
                 }
                 Send(stream, "\r\n");
             }

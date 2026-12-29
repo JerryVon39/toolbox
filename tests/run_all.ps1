@@ -19,6 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -65,14 +66,8 @@ foreach ($js in Get-ChildItem -Path 'static/js' -Filter '*.js' -File) {
 }
 
 if (-not $SkipUnit) {
-    if (Test-Path 'tests/test_unit_hardening.py') {
-        Write-Host "--- 单元测试：tests/test_unit_hardening.py" -ForegroundColor DarkGray
-        & $Python tests/test_unit_hardening.py
-        $unitExit = $LASTEXITCODE
-    }
-    else {
-        Write-Host "--- 未找到 tests/test_unit_hardening.py，跳过单元测试" -ForegroundColor DarkGray
-    }
+    & $Python -m unittest discover -s tests -p "test_*.py"
+    $unitExit = $LASTEXITCODE
 }
 
 Write-Host ""

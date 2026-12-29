@@ -108,12 +108,17 @@ def convert_encoding():
     data = read_upload_bytes(upload, "文本文件")
 
     if from_raw == "auto":
-        text, actual = decode_bytes(data)
+        text, actual = decode_bytes(data, strict=True)
     else:
         from_codec = _lookup_codec(from_raw)
+        if from_codec == "utf-16" and (not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+                                      or data.startswith(codecs.BOM_UTF32_LE)):
+            raise ToolError("缺少有效的 UTF-16 标记，请检查原编码或指定 UTF-16 LE / BE。", "decode_failed", 400)
+        if from_codec in ("utf-16-le", "utf-16-be") and data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            raise ToolError("文件带有编码标记，请改用自动检测。", "decode_failed", 400)
         try:
-            text = data.decode(from_codec)
-        except UnicodeDecodeError:
+            text = data.decode("utf-8-sig" if from_codec == "utf-8" else from_codec)
+        except UnicodeError:
             raise ToolError(
                 f"无法按 {display_encoding(from_raw)} 解码该文件："
                 "文件内容不是有效的该编码文本。"
@@ -243,11 +248,27 @@ def _reject_json_constant(token):
     raise ValueError(token)
 
 
+class _JsonNumber(str):
+    """A numeric token validated by the JSON decoder, distinct from a quoted string."""
+
+
 def _finite_json_float(token):
-    value = float(token)
-    if not math.isfinite(value):
+    if not math.isfinite(float(token)):
         raise ValueError(token)
-    return value
+    return _JsonNumber(token)
+
+
+def _table_json(value):
+    # Preserve every decimal digit, including inside arrays and objects. Only
+    # tokens from parse_float may be emitted without quoting or escaping.
+    if isinstance(value, _JsonNumber):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(_table_json(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _table_json(v)
+                              for k, v in value.items()) + "}"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 def _parse_json_value(text):
@@ -273,7 +294,7 @@ def _typed_csv_row(row: dict, extra_column: str, line: int) -> dict:
 
 def _csv_cell(value, typed: bool):
     if typed or isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return _table_json(value)
     return value
 
 
@@ -355,7 +376,7 @@ def csv_to_json():
                     extra_rows += 1
                 if row_count:
                     output.write(",\n")
-                output.write("  " + json.dumps(row, ensure_ascii=False))
+                output.write("  " + (_table_json(row) if typed else json.dumps(row, ensure_ascii=False)))
                 row_count += 1
             if not row_count:
                 raise ToolError(
@@ -530,7 +551,7 @@ def qrcode_generate():
     )
     storage.record_tool_history(
         data,
-        f"二维码：{text[:40]}{'…' if len(text) > 40 else ''}",
+        f"二维码 · {len(text)} 字符",
         "qrcode",
         "二维码",
     )
@@ -559,6 +580,7 @@ def checksum():
     data = storage.result_data(
         "fields",
         fields=fields,
+        extra={"size_bytes": total, "digests": digests},
         meta=[{"label": "算法", "value": "MD5 / SHA-256"}],
     )
     return ok(data, "校验和计算完成")
